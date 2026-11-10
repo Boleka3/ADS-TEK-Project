@@ -1,0 +1,9 @@
+# Core runtime dependencies for the Juice Shop pentest agent.
+# Pinned to the versions this project was built and tested against.
+ollama==0.6.3
+chromadb==1.5.9
+requests==2.34.2
+
+# Required by the bundled XSStrike tool (see XSStrike/requirements.txt).
+tld==0.13.2
+fuzzywuzzy==0.18.0

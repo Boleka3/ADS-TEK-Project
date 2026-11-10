@@ -1,0 +1,1039 @@
+"""Security-tool wrappers for the local Juice Shop pentest agent.
+
+All URL/host wrappers enforce loopback-only scope. Commands are invoked without
+shell=True. The wrappers return dictionaries using a consistent record schema.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+import requests
+
+PROJECT_DIR = Path(__file__).resolve().parent
+XSSTRIKE_SCRIPT = PROJECT_DIR / "XSStrike" / "xsstrike.py"
+ZAP_API = "http://127.0.0.1:8080"
+REQUEST_TIMEOUT = 15
+ZAP_SPIDER_TIMEOUT = 180
+ZAP_AJAX_SPIDER_TIMEOUT = 180
+ZAP_ACTIVE_SCAN_TIMEOUT = 1200
+WILDCARD_MATCH_STATUSES = {200, 204, 301, 302, 307, 401, 403}
+
+# All 17 wrappers are registered. Some are intentionally excluded from the
+# localhost profile (e.g. subdomain enumeration has no meaningful localhost use).
+TOOL_CATEGORIES: dict[str, dict[str, Any]] = {
+    "recon": {
+        "description": "Discover subdomains and external attack-surface assets for an authorized domain.",
+        "tools": ["subfinder", "amass", "assetfinder"],
+    },
+    "port_scan": {
+        "description": "Identify open ports and services on the authorized target host.",
+        "tools": ["naabu", "nmap"],
+    },
+    "crawl": {
+        "description": "Discover application pages, routes, forms, and endpoints.",
+        "tools": ["katana", "hakrawler"],
+    },
+    "param_discovery": {
+        "description": "Find hidden HTTP query parameters on a discovered endpoint so injection tools have an input to test.",
+        "tools": ["arjun"],
+    },
+    "directory_discovery": {
+        "description": "Discover common web paths and files using a local wordlist.",
+        "tools": ["ffuf", "gobuster"],
+    },
+    "vuln_scan": {
+        "description": "Identify known web-application vulnerabilities and configuration issues.",
+        "tools": ["nuclei", "nikto"],
+    },
+    "deep_scan": {
+        "description": "Crawl and actively scan the application through the running OWASP ZAP API.",
+        "tools": ["zap"],
+    },
+    "exploit_confirm_sqli": {
+        "description": "Test a discovered parameterized local URL for SQL injection; do not invent parameters.",
+        "tools": ["sqlmap", "ghauri"],
+    },
+    "exploit_confirm_xss": {
+        "description": "Test a discovered parameterized local URL for cross-site scripting.",
+        "tools": ["dalfox", "xsstrike"],
+    },
+    "exploit_confirm_cmdi": {
+        "description": "Test a discovered parameterized local URL for command injection.",
+        "tools": ["commix"],
+    },
+}
+
+# Explicit argument contracts. Qwen may select only arguments generated from
+# discovered local endpoints; this schema is checked again immediately before
+# execution, independently of the action-option builder.
+TOOL_ARGUMENT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "subfinder": {"required": ["domain"], "optional": []},
+    "amass": {"required": ["domain"], "optional": []},
+    "assetfinder": {"required": ["domain"], "optional": []},
+    "naabu": {"required": ["hosts"], "optional": []},
+    "nmap": {"required": ["host"], "optional": []},
+    "katana": {"required": ["url"], "optional": []},
+    "hakrawler": {"required": ["url"], "optional": []},
+    "arjun": {"required": ["url"], "optional": []},
+    "ffuf": {"required": ["url", "wordlist"], "optional": []},
+    "gobuster": {"required": ["url", "wordlist"], "optional": []},
+    "nuclei": {"required": ["url"], "optional": []},
+    "nikto": {"required": ["url"], "optional": []},
+    "zap": {"required": ["url"], "optional": []},
+    "sqlmap": {"required": ["url", "param"], "optional": []},
+    "ghauri": {"required": ["url", "param"], "optional": []},
+    "dalfox": {"required": ["url"], "optional": []},
+    "xsstrike": {"required": ["url"], "optional": []},
+    "commix": {"required": ["url", "param"], "optional": []},
+}
+
+TOOL_DESCRIPTIONS: dict[str, str] = {
+    "subfinder": "Passive subdomain discovery (disabled for localhost).",
+    "amass": "Passive attack-surface/subdomain discovery (disabled for localhost).",
+    "assetfinder": "Subdomain discovery (disabled for localhost).",
+    "naabu": "Find open TCP ports on the target loopback host.",
+    "nmap": "Identify services on the target loopback host/port.",
+    "katana": "Crawl same-origin pages and extract reachable URLs.",
+    "hakrawler": "Crawl links from the local web application.",
+    "arjun": "Brute-force hidden HTTP query parameters on a discovered endpoint; emits parameterized URLs the SQLi/XSS/CMDi tools can then test.",
+    "ffuf": "Discover common paths using the approved local wordlist.",
+    "gobuster": "Discover common directories using the approved local wordlist.",
+    "nuclei": "Match the local application against installed vulnerability templates.",
+    "nikto": "Check the local web server for common configuration and server issues.",
+    "zap": "Spider and actively scan the exact local target context through ZAP API.",
+    "sqlmap": "Test an observed HTTP query parameter for SQL injection.",
+    "ghauri": "Independently test an observed HTTP query parameter for SQL injection.",
+    "dalfox": "Test an observed query-string URL for XSS candidates.",
+    "xsstrike": "Test an observed query-string URL for XSS candidates.",
+    "commix": "Test an observed HTTP query parameter for command injection.",
+}
+
+
+def _record(
+    tool: str,
+    *,
+    kind: str = "finding",
+    name: str,
+    severity: str | None = None,
+    confidence: str | None = None,
+    url: str | None = None,
+    method: str | None = None,
+    parameter: str | None = None,
+    evidence: str | None = None,
+    root_cause: str | None = None,
+    remediation: str | None = None,
+    reference: Any = None,
+    cvss_vector: str | None = None,
+    cvss_score: float | None = None,
+    verified: bool = False,
+    raw_output: str | None = None,
+) -> dict[str, Any]:
+    """Create the common record shape used by every tool wrapper."""
+    return {
+        "kind": kind,
+        "tool": tool,
+        "name": name,
+        "severity": severity or "Unclassified",
+        "confidence": confidence or "Not supplied",
+        "verified": bool(verified),
+        "url": url,
+        "method": method,
+        "parameter": parameter,
+        "evidence": evidence,
+        "root_cause": root_cause,
+        "remediation": remediation,
+        "reference": reference,
+        "cvss_vector": cvss_vector,
+        "cvss_score": cvss_score,
+        "dread_score": None,
+        "raw_output": raw_output,
+    }
+
+
+def ensure_local_url(url: str) -> str:
+    if not isinstance(url, str) or not url or "\\" in url or any(ord(ch) < 0x20 for ch in url):
+        raise ValueError(f"Invalid URL: {url!r}")
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Invalid URL: {url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Credentials are not allowed inside target URLs.")
+    if parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(f"Out-of-scope URL rejected: {url!r}; localhost only.")
+    # Reject stack-trace/source-location pseudo-URLs that some scanner output
+    # places after JavaScript filenames (for example /app.js:280:10).
+    if re.search(r":\d+:\d+$", parsed.path):
+        raise ValueError(f"Invalid source-location value, not an HTTP route: {url!r}")
+    return url
+
+
+def is_valid_discovered_url(url: Any, target: str) -> bool:
+    """Return True only for a well-formed HTTP URL on the exact target origin."""
+    if not isinstance(url, str):
+        return False
+    candidate = url.strip()
+    if not candidate or candidate != url or "\\" in candidate:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in candidate):
+        return False
+    try:
+        target_parts = urlsplit(ensure_local_url(target))
+        safe = ensure_local_url(candidate)
+        candidate_parts = urlsplit(safe)
+        if re.search(r":\d+:\d+$", candidate_parts.path):
+            return False
+        return (
+            candidate_parts.scheme,
+            candidate_parts.hostname,
+            candidate_parts.port,
+        ) == (
+            target_parts.scheme,
+            target_parts.hostname,
+            target_parts.port,
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def ensure_local_host(host: str) -> str:
+    candidate = host.strip().strip("[]").lower()
+    if candidate not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(f"Out-of-scope host rejected: {host!r}; loopback only.")
+    return candidate
+
+
+def validate_tool_arguments(tool: str, arguments: dict[str, Any], target: str) -> dict[str, Any]:
+    """Validate exact wrapper arguments against schemas and the local target.
+
+    The agent deliberately cannot pass arbitrary shell flags or arbitrary file
+    paths. URL/parameter values must come from the discovered local endpoint set.
+    """
+    schema = TOOL_ARGUMENT_SCHEMAS.get(tool)
+    if schema is None:
+        raise ValueError(f"No argument schema registered for tool: {tool}")
+    required = set(schema["required"])
+    optional = set(schema.get("optional", []))
+    supplied = set(arguments)
+    if not required.issubset(supplied) or not supplied.issubset(required | optional):
+        missing = sorted(required - supplied)
+        extra = sorted(supplied - required - optional)
+        raise ValueError(f"Invalid arguments for {tool}; missing={missing}, unexpected={extra}")
+
+    target_parts = urlsplit(ensure_local_url(target))
+    if "url" in arguments:
+        safe_url = ensure_local_url(str(arguments["url"]))
+        parts = urlsplit(safe_url)
+        if (parts.scheme, parts.hostname, parts.port) != (target_parts.scheme, target_parts.hostname, target_parts.port):
+            raise ValueError(f"URL is not on the original target origin: {safe_url}")
+    if "host" in arguments:
+        host = ensure_local_host(str(arguments["host"]))
+        if host != target_parts.hostname:
+            raise ValueError("Nmap host must be the original target host.")
+    if "hosts" in arguments:
+        hosts = arguments["hosts"]
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError("Naabu hosts must be a non-empty list.")
+        safe_hosts = [ensure_local_host(str(host)) for host in hosts]
+        if any(host != target_parts.hostname for host in safe_hosts):
+            raise ValueError("Naabu hosts must contain only the original target host.")
+    if "domain" in arguments:
+        raise ValueError("Subdomain reconnaissance is disabled in the localhost-only profile.")
+    if "param" in arguments:
+        param = arguments["param"]
+        if not isinstance(param, str) or not param.strip():
+            raise ValueError(f"{tool} requires a non-empty parameter name.")
+        from urllib.parse import parse_qs
+        query_params = parse_qs(urlsplit(str(arguments["url"])).query, keep_blank_values=True)
+        if param not in query_params:
+            raise ValueError(f"Parameter {param!r} was not observed in the URL query string.")
+    if tool in {"dalfox", "xsstrike"}:
+        from urllib.parse import parse_qs
+        if not parse_qs(urlsplit(str(arguments["url"])).query, keep_blank_values=True):
+            raise ValueError(f"{tool} requires a discovered URL with an HTTP query parameter.")
+    if "wordlist" in arguments:
+        selected = Path(str(arguments["wordlist"])).expanduser().resolve()
+        approved = Path(resolve_wordlist()).resolve()
+        if selected != approved or not selected.is_file():
+            raise ValueError("Wordlist must be the configured local project/SecLists wordlist.")
+    return arguments
+
+
+def _run(cmd: list[str], *, input_data: str | None = None, timeout: int = 180, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Execute a tool safely, capture both streams, and enforce a timeout."""
+    executable = shutil.which(cmd[0]) if cmd else None
+    if not executable:
+        raise FileNotFoundError(f"Required executable not found on PATH: {cmd[0] if cmd else '(empty command)'}")
+    cmd = [executable, *cmd[1:]]
+    return subprocess.run(
+        cmd,
+        input=input_data,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd=str(cwd) if cwd else None,
+        check=False,
+    )
+
+
+
+def _positive_detection(output: str, positive_markers: tuple[str, ...], negative_markers: tuple[str, ...] = ("not vulnerable", "not injectable", "no injection point", "no vulnerabilities found", "not susceptible")) -> bool:
+    """Avoid treating negated scanner messages as positive detections."""
+    lowered = output.lower()
+    if any(marker in lowered for marker in negative_markers):
+        return False
+    return any(marker in lowered for marker in positive_markers)
+
+
+def _check_process(tool: str, proc: subprocess.CompletedProcess[str]) -> None:
+    if proc.returncode != 0 and not (proc.stdout or "").strip():
+        error = (proc.stderr or proc.stdout or "No diagnostic output").strip()
+        raise RuntimeError(f"{tool} exited with status {proc.returncode}: {error[-1500:]}")
+
+
+def resolve_wordlist() -> str:
+    candidates = [
+        PROJECT_DIR / "wordlists" / "quick-web.txt",
+        Path.home() / "SecLists" / "Discovery" / "Web-Content" / "common.txt",
+        Path("/opt/homebrew/share/seclists/Discovery/Web-Content/common.txt"),
+        Path("/usr/share/seclists/Discovery/Web-Content/common.txt"),
+        Path("/usr/share/wordlists/dirb/common.txt"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise FileNotFoundError("No web wordlist found. Expected the project's wordlists/quick-web.txt or a SecLists/dirb wordlist.")
+
+
+def tool_availability() -> dict[str, tuple[bool, str]]:
+    """Check installed binaries and service dependencies without executing scans."""
+    binary_for = {
+        "subfinder": "subfinder", "amass": "amass", "assetfinder": "assetfinder",
+        "naabu": "naabu", "nmap": "nmap", "katana": "katana", "hakrawler": "hakrawler",
+        "arjun": "arjun",
+        "ffuf": "ffuf", "gobuster": "gobuster", "nuclei": "nuclei", "nikto": "nikto",
+        "sqlmap": "sqlmap", "ghauri": "ghauri", "dalfox": "dalfox", "commix": "commix",
+    }
+    status: dict[str, tuple[bool, str]] = {}
+    for name, binary in binary_for.items():
+        found = shutil.which(binary)
+        status[name] = (bool(found), found or f"'{binary}' not found on PATH")
+
+    try:
+        import requests as _requests  # noqa: F401
+        if not XSSTRIKE_SCRIPT.is_file():
+            status["xsstrike"] = (False, f"XSStrike script not found: {XSSTRIKE_SCRIPT}")
+        elif importlib.util.find_spec("tld") is None or importlib.util.find_spec("fuzzywuzzy") is None:
+            status["xsstrike"] = (False, "XSStrike dependencies missing; install XSStrike/requirements.txt in the venv")
+        else:
+            status["xsstrike"] = (True, str(XSSTRIKE_SCRIPT))
+    except Exception as exc:
+        status["xsstrike"] = (False, str(exc))
+
+    try:
+        response = requests.get(f"{ZAP_API}/JSON/core/view/version/", timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        version = response.json().get("version", "unknown")
+        status["zap"] = (True, f"ZAP API {version} at {ZAP_API}")
+    except Exception as exc:
+        status["zap"] = (False, f"ZAP API unavailable at {ZAP_API}: {exc}")
+
+    try:
+        resolve_wordlist()
+        wordlist_ok = True
+        wordlist_msg = "wordlist available"
+    except FileNotFoundError as exc:
+        wordlist_ok = False
+        wordlist_msg = str(exc)
+    for name in ("ffuf", "gobuster"):
+        available, detail = status[name]
+        status[name] = (available and wordlist_ok, detail if wordlist_ok else wordlist_msg)
+    return status
+
+
+# ---------------------------- Reconnaissance ----------------------------
+
+def run_subfinder(domain: str) -> list[dict[str, Any]]:
+    if domain.lower() in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Subdomain enumeration is not meaningful for a localhost target.")
+    proc = _run(["subfinder", "-d", domain, "-silent"], timeout=180)
+    _check_process("subfinder", proc)
+    return [_record("subfinder", kind="observation", name="Discovered subdomain", url=f"https://{line.strip()}", evidence=line.strip()) for line in proc.stdout.splitlines() if line.strip()]
+
+
+def run_amass(domain: str) -> list[dict[str, Any]]:
+    if domain.lower() in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Subdomain enumeration is not meaningful for a localhost target.")
+    proc = _run(["amass", "enum", "-passive", "-d", domain], timeout=300)
+    _check_process("amass", proc)
+    return [_record("amass", kind="observation", name="Discovered subdomain", url=f"https://{line.strip()}", evidence=line.strip()) for line in proc.stdout.splitlines() if line.strip()]
+
+
+def run_assetfinder(domain: str) -> list[dict[str, Any]]:
+    if domain.lower() in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Subdomain enumeration is not meaningful for a localhost target.")
+    proc = _run(["assetfinder", "--subs-only", domain], timeout=180)
+    _check_process("assetfinder", proc)
+    return [_record("assetfinder", kind="observation", name="Discovered subdomain", url=f"https://{line.strip()}", evidence=line.strip()) for line in proc.stdout.splitlines() if line.strip()]
+
+
+# ------------------------------ Port scan -------------------------------
+
+def run_naabu(hosts: list[str]) -> list[dict[str, Any]]:
+    safe_hosts = [ensure_local_host(host) for host in hosts]
+    if not safe_hosts:
+        return []
+    proc = _run(["naabu", "-host", ",".join(safe_hosts), "-silent"], timeout=240)
+    _check_process("naabu", proc)
+    results = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line:
+            results.append(_record("naabu", kind="observation", name="Open TCP port", severity="Informational", url=None, evidence=line))
+    return results
+
+
+def run_nmap(host: str) -> list[dict[str, Any]]:
+    safe_host = ensure_local_host(host)
+    proc = _run(["nmap", "-sV", "--reason", safe_host], timeout=360)
+    _check_process("nmap", proc)
+    output = (proc.stdout or "").strip()
+    return [_record("nmap", kind="observation", name="Nmap service-detection output", severity="Informational", evidence=output[:12000], raw_output=output)] if output else []
+
+
+# -------------------------------- Crawl ----------------------------------
+
+def _discovered_url_records(tool: str, output: str, target: str) -> list[dict[str, Any]]:
+    """Normalize plain-text or JSONL crawler output into clean same-origin URLs."""
+    candidates: list[str] = []
+    for line in (output or "").splitlines():
+        value = line.strip()
+        if not value:
+            continue
+        try:
+            item = json.loads(value)
+        except json.JSONDecodeError:
+            item = None
+        if isinstance(item, dict):
+            request = item.get("request") if isinstance(item.get("request"), dict) else {}
+            response = item.get("response") if isinstance(item.get("response"), dict) else {}
+            endpoint = request.get("endpoint") or request.get("url") or item.get("endpoint")
+            if isinstance(endpoint, str):
+                candidates.append(endpoint)
+            xhr_requests = response.get("xhr_requests") or response.get("xhrRequests") or item.get("xhr_requests") or []
+            if isinstance(xhr_requests, list):
+                for xhr in xhr_requests:
+                    if isinstance(xhr, str):
+                        candidates.append(xhr)
+                    elif isinstance(xhr, dict):
+                        xhr_endpoint = xhr.get("endpoint") or xhr.get("url")
+                        if isinstance(xhr_endpoint, str):
+                            candidates.append(xhr_endpoint)
+            continue
+        candidates.append(value)
+
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        absolute_url = urljoin(target.rstrip("/") + "/", candidate)
+        if absolute_url in seen or not is_valid_discovered_url(absolute_url, target):
+            continue
+        seen.add(absolute_url)
+        records.append(_record(tool, kind="observation", name="Discovered URL", url=absolute_url, evidence=absolute_url))
+    return records
+
+
+def run_katana(url: str) -> list[dict[str, Any]]:
+    """Run Katana with JavaScript parsing, forms, headless rendering and XHR capture.
+
+    XHR endpoints are emitted inside JSONL response metadata, so JSONL mode is
+    mandatory for the headless pass. Older builds fall back to simpler modes.
+    """
+    safe_url = ensure_local_url(url)
+    attempts = [
+        (
+            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-hl", "-xhr", "-j"],
+            240,
+            "headless JavaScript/XHR crawl",
+        ),
+        (
+            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-j"],
+            180,
+            "JavaScript/form crawl without headless browser",
+        ),
+        (
+            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-j"],
+            180,
+            "JavaScript endpoint parsing",
+        ),
+    ]
+    proc: subprocess.CompletedProcess[str] | None = None
+    errors: list[str] = []
+    for index, (command, timeout, label) in enumerate(attempts):
+        try:
+            proc = _run(command, timeout=timeout)
+            if proc.returncode != 0:
+                diagnostic = (proc.stderr or proc.stdout or f"Katana exited with status {proc.returncode}").strip()
+                raise RuntimeError(diagnostic[-1200:])
+            break
+        except (subprocess.TimeoutExpired, RuntimeError) as exc:
+            errors.append(f"{label}: {exc}")
+            if index < len(attempts) - 1:
+                print(f"  -> Katana {label} unavailable; trying a simpler mode: {exc}", flush=True)
+    if proc is None or proc.returncode != 0:
+        raise RuntimeError("Katana crawl failed in all supported modes: " + " | ".join(errors))
+    return _discovered_url_records("katana", proc.stdout, safe_url)
+
+
+def run_hakrawler(url: str) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    proc = _run(["hakrawler"], input_data=safe_url + "\n", timeout=240)
+    _check_process("hakrawler", proc)
+    return _discovered_url_records("hakrawler", proc.stdout, safe_url)
+
+
+# ------------------------- Parameter discovery --------------------------
+
+def run_arjun(url: str) -> list[dict[str, Any]]:
+    """Discover hidden HTTP query parameters on one endpoint using Arjun.
+
+    Each discovered parameter is emitted as a same-origin observation URL carrying
+    that single parameter (e.g. ``<endpoint>?id=1``). Those parameterized URLs then
+    become valid candidates for the SQLi/XSS/command-injection wrappers, which only
+    run against a parameter that is actually present in the URL query string.
+    """
+    safe_url = ensure_local_url(url)
+    import tempfile
+
+    discovered_params: list[str] = []
+    with tempfile.NamedTemporaryFile("r", suffix=".json", delete=True) as handle:
+        proc = _run(["arjun", "-u", safe_url, "-oJ", handle.name, "-m", "GET"], timeout=600)
+        _check_process("arjun", proc)
+        try:
+            handle.seek(0)
+            payload = json.load(handle)
+        except (json.JSONDecodeError, ValueError):
+            payload = {}
+    # Arjun's JSON maps each tested URL to a record that includes a "params" list.
+    for record in (payload.values() if isinstance(payload, dict) else []):
+        if not isinstance(record, dict):
+            continue
+        params = record.get("params")
+        if isinstance(params, list):
+            discovered_params.extend(str(param) for param in params if isinstance(param, str) and param.strip())
+
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    base = safe_url.split("?", 1)[0].split("#", 1)[0]
+    for param in dict.fromkeys(discovered_params):
+        separator = "&" if "?" in base else "?"
+        param_url = f"{base}{separator}{param}=1"
+        if param_url in seen or not is_valid_discovered_url(param_url, safe_url):
+            continue
+        seen.add(param_url)
+        records.append(_record(
+            "arjun",
+            kind="observation",
+            name="Discovered HTTP parameter",
+            url=param_url,
+            parameter=param,
+            evidence=f"Arjun identified query parameter '{param}' on {base}",
+        ))
+    return records
+
+
+# ------------------------- Directory discovery --------------------------
+
+def _probe_wildcard_response(base_url: str) -> dict[str, Any]:
+    """Probe two random paths to identify SPA/custom wildcard responses.
+
+    A matching status and body fingerprint on independent random paths means
+    directory enumeration would report the fallback page as every path.
+    """
+    signatures: list[dict[str, Any]] = []
+    for _ in range(2):
+        # Use a plain alphanumeric segment (no leading dot). A dot-prefixed path
+        # is treated as a dotfile by many static handlers (Juice Shop included)
+        # and 404s, which would hide the SPA catch-all that returns 200 + index
+        # for ordinary wordlist words and cause the whole wordlist to "match".
+        probe_url = f"{base_url}/pentestagent{uuid.uuid4().hex}nonexistent"
+        response = requests.get(
+            probe_url,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=False,
+            headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"},
+        )
+        body = response.content or b""
+        signatures.append({
+            "status": int(response.status_code),
+            "length": len(body),
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "content_type": response.headers.get("Content-Type", "").split(";", 1)[0].lower(),
+            "location": response.headers.get("Location", ""),
+        })
+    first, second = signatures
+    same_fallback = (
+        first["status"] == second["status"]
+        and first["status"] in WILDCARD_MATCH_STATUSES
+        and first["length"] == second["length"]
+        and first["content_type"] == second["content_type"]
+        and first["location"] == second["location"]
+    )
+    return {"is_wildcard": same_fallback, "probes": signatures}
+
+
+def _wildcard_skip_record(tool: str, baseline: dict[str, Any]) -> dict[str, Any]:
+    first = baseline["probes"][0]
+    second = baseline["probes"][1]
+    return _record(
+        tool,
+        kind="tool_output",
+        name=f"{tool} skipped: wildcard response detected",
+        severity="Informational",
+        confidence="Two independent random paths returned the same fallback fingerprint",
+        evidence=(
+            f"Directory brute-forcing was skipped to prevent SPA/custom-404 false positives. "
+            f"Baseline status={first['status']}; body length={first['length']}; "
+            f"SHA-256={first['sha256']}; content-type={first['content_type']}."
+        ),
+    )
+
+
+def run_ffuf(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url).rstrip("/")
+    selected_wordlist = str(Path(wordlist).expanduser().resolve()) if wordlist else resolve_wordlist()
+    if not Path(selected_wordlist).is_file():
+        raise FileNotFoundError(f"FFUF wordlist does not exist: {selected_wordlist}")
+    baseline = _probe_wildcard_response(safe_url)
+    if baseline["is_wildcard"]:
+        print("  -> FFUF skipped: random nonexistent paths return the same wildcard page.", flush=True)
+        return [_wildcard_skip_record("ffuf", baseline)]
+    proc = _run(["ffuf", "-u", f"{safe_url}/FUZZ", "-w", selected_wordlist, "-mc", "200,204,301,302,307,401,403", "-s"], timeout=360)
+    _check_process("ffuf", proc)
+    results = []
+    for line in proc.stdout.splitlines():
+        value = line.strip()
+        if value:
+            found_url = value if value.startswith(("http://", "https://")) else f"{safe_url}/{value.lstrip('/')}"
+            if is_valid_discovered_url(found_url, safe_url):
+                results.append(_record("ffuf", kind="observation", name="Discovered web path", url=found_url, evidence=value))
+    return results
+
+
+def run_gobuster(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url).rstrip("/")
+    selected_wordlist = str(Path(wordlist).expanduser().resolve()) if wordlist else resolve_wordlist()
+    if not Path(selected_wordlist).is_file():
+        raise FileNotFoundError(f"Gobuster wordlist does not exist: {selected_wordlist}")
+    baseline = _probe_wildcard_response(safe_url)
+    if baseline["is_wildcard"]:
+        print("  -> Gobuster skipped: random nonexistent paths return the same wildcard page.", flush=True)
+        return [_wildcard_skip_record("gobuster", baseline)]
+    proc = _run(["gobuster", "dir", "-u", safe_url, "-w", selected_wordlist, "-q", "--no-color"], timeout=360)
+    # Gobuster has its own server-side wildcard detector. If our probe did not
+    # catch the fallback page but gobuster does, treat it as a clean skip rather
+    # than a hard error, mirroring the ffuf behaviour above.
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0 and "wildcard" in combined.lower():
+        print("  -> Gobuster skipped: server returns a wildcard response for nonexistent paths.", flush=True)
+        return [_wildcard_skip_record("gobuster", baseline)]
+    _check_process("gobuster", proc)
+    results = []
+    for line in proc.stdout.splitlines():
+        value = line.strip()
+        if not value:
+            continue
+        path_match = re.match(r"^(?P<path>/[^\s]+)", value)
+        found_url = f"{safe_url}{path_match.group('path')}" if path_match else None
+        if found_url and not is_valid_discovered_url(found_url, safe_url):
+            found_url = None
+        results.append(_record(
+            "gobuster", kind="observation", name="Discovered web path",
+            url=found_url, evidence=value,
+        ))
+    return results
+
+
+# ------------------------- Vulnerability scanning -----------------------
+
+def run_nuclei(url: str) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    proc = _run(["nuclei", "-u", safe_url, "-jsonl", "-silent", "-no-color"], timeout=600)
+    _check_process("nuclei", proc)
+    findings = []
+    for line in proc.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        info = item.get("info") if isinstance(item.get("info"), dict) else {}
+        classification = info.get("classification") if isinstance(info.get("classification"), dict) else {}
+        references = info.get("reference")
+        findings.append(_record(
+            "nuclei",
+            kind="finding",
+            name=info.get("name") or item.get("template-id") or "Nuclei finding",
+            severity=info.get("severity") or item.get("severity"),
+            confidence=item.get("matcher-name") or "Not supplied",
+            url=item.get("matched-at") or item.get("host") or safe_url,
+            method=item.get("type"),
+            parameter=None,
+            evidence="; ".join(map(str, item.get("extracted-results") or [])) or item.get("matcher-name") or line,
+            root_cause=info.get("description"),
+            remediation=info.get("remediation"),
+            reference=references,
+            cvss_vector=classification.get("cvss-metrics"),
+            cvss_score=classification.get("cvss-score"),
+            raw_output=line,
+        ))
+    return findings
+
+
+def run_nikto(url: str) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    proc = _run(["nikto", "-h", safe_url, "-nointeractive"], timeout=600)
+    _check_process("nikto", proc)
+    output = (proc.stdout or "").strip()
+    # Nikto's text output is retained as a scanner observation; severity is not
+    # invented when the output does not expose a consistent machine-readable field.
+    return [_record("nikto", kind="tool_output", name="Nikto scan output", severity="Unclassified", evidence=output[:12000], raw_output=output)] if output else []
+
+
+# ---------------------------- OWASP ZAP API -----------------------------
+def zap_health_check() -> str:
+    try:
+        response = requests.get(f"{ZAP_API}/JSON/core/view/version/", timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        return str(response.json().get("version", "unknown"))
+    except requests.RequestException as exc:
+        raise RuntimeError(f"ZAP API is not reachable at {ZAP_API}: {exc}") from exc
+
+
+def _zap_poll_status(endpoint: str, scan_id: str, timeout_seconds: int, label: str) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        response = requests.get(
+            f"{ZAP_API}{endpoint}",
+            params={"scanId": scan_id},
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        status = str(response.json().get("status", "0"))
+        print(f"  -> ZAP {label} progress: {status}%", flush=True)
+        if status == "100":
+            return
+        time.sleep(5)
+    raise TimeoutError(f"ZAP {label} did not finish within {timeout_seconds} seconds.")
+
+
+def _zap_run_ajax_spider(url: str, context_name: str) -> list[str]:
+    """Run ZAP's browser-based AJAX Spider and return its discovered URLs."""
+    status_response = requests.get(
+        f"{ZAP_API}/JSON/ajaxSpider/view/status/", timeout=REQUEST_TIMEOUT
+    )
+    status_response.raise_for_status()
+    current_status = str(status_response.json().get("status", "")).lower()
+    if current_status == "running":
+        raise RuntimeError("ZAP AJAX Spider is already running; refusing to start a concurrent crawl.")
+
+    start_response = requests.get(
+        f"{ZAP_API}/JSON/ajaxSpider/action/scan/",
+        params={"url": url, "contextName": context_name, "subtreeOnly": "true"},
+        timeout=REQUEST_TIMEOUT,
+    )
+    start_response.raise_for_status()
+    start_payload = start_response.json()
+    if "code" in start_payload and "message" in start_payload:
+        raise RuntimeError(f"ZAP AJAX Spider could not start: {start_payload}")
+
+    deadline = time.monotonic() + ZAP_AJAX_SPIDER_TIMEOUT
+    time.sleep(1)
+    while time.monotonic() < deadline:
+        poll_response = requests.get(
+            f"{ZAP_API}/JSON/ajaxSpider/view/status/", timeout=REQUEST_TIMEOUT
+        )
+        poll_response.raise_for_status()
+        status = str(poll_response.json().get("status", "")).strip().lower()
+        if status == "stopped":
+            break
+        if status != "running":
+            raise RuntimeError(f"Unexpected ZAP AJAX Spider status: {status!r}")
+        print("  -> ZAP AJAX Spider is running...", flush=True)
+        time.sleep(3)
+    else:
+        try:
+            requests.get(f"{ZAP_API}/JSON/ajaxSpider/action/stop/", timeout=REQUEST_TIMEOUT).raise_for_status()
+        finally:
+            raise TimeoutError(f"ZAP AJAX Spider did not stop within {ZAP_AJAX_SPIDER_TIMEOUT} seconds.")
+
+    discovered: list[str] = []
+    offset = 0
+    page_size = 500
+    while True:
+        results_response = requests.get(
+            f"{ZAP_API}/JSON/ajaxSpider/view/results/",
+            params={"start": offset, "count": page_size},
+            timeout=REQUEST_TIMEOUT,
+        )
+        results_response.raise_for_status()
+        result_payload = results_response.json()
+        raw_results = result_payload.get("results", [])
+        if not isinstance(raw_results, list):
+            raise RuntimeError(f"Unexpected ZAP AJAX Spider results payload: {result_payload}")
+        for result in raw_results:
+            candidate = result if isinstance(result, str) else result.get("url") if isinstance(result, dict) else None
+            if is_valid_discovered_url(candidate, url):
+                discovered.append(candidate)
+        if len(raw_results) < page_size:
+            break
+        offset += page_size
+    return list(dict.fromkeys(discovered))
+
+
+def _ensure_zap_context(url: str) -> tuple[str, str]:
+    """Create/reuse a ZAP context containing only the exact local target origin."""
+    parts = urlsplit(url)
+    host = parts.hostname or "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    origin = f"{parts.scheme}://{host}{port}"
+    # Escape regex metacharacters so the include rule matches one exact origin.
+    scope_regex = rf"^{re.escape(origin)}(?:/.*)?$"
+    context_name = "Local Juice Shop Agent"
+
+    context_list_response = requests.get(
+        f"{ZAP_API}/JSON/context/view/contextList/", timeout=REQUEST_TIMEOUT
+    )
+    context_list_response.raise_for_status()
+    context_names = context_list_response.json().get("contextList", [])
+    if context_name not in context_names:
+        create_response = requests.get(
+            f"{ZAP_API}/JSON/context/action/newContext/",
+            params={"contextName": context_name}, timeout=REQUEST_TIMEOUT,
+        )
+        create_response.raise_for_status()
+
+    # Replace the context's include/exclude regex lists instead of merely adding
+    # a rule. This prevents stale rules from a previous session broadening scope.
+    regex_response = requests.get(
+        f"{ZAP_API}/JSON/context/action/setContextRegexs/",
+        params={
+            "contextName": context_name,
+            "incRegexs": json.dumps([scope_regex]),
+            "excRegexs": json.dumps([]),
+        },
+        timeout=REQUEST_TIMEOUT,
+    )
+    regex_response.raise_for_status()
+
+    scope_response = requests.get(
+        f"{ZAP_API}/JSON/context/action/setContextInScope/",
+        params={"contextName": context_name, "booleanInScope": "true"},
+        timeout=REQUEST_TIMEOUT,
+    )
+    scope_response.raise_for_status()
+
+    details_response = requests.get(
+        f"{ZAP_API}/JSON/context/view/context/",
+        params={"contextName": context_name}, timeout=REQUEST_TIMEOUT,
+    )
+    details_response.raise_for_status()
+    details_payload = details_response.json()
+    context_info = details_payload.get("context", details_payload)
+    context_id = str(context_info.get("id", ""))
+    if not context_id:
+        raise RuntimeError("ZAP context exists but its ID could not be read; refusing an unscoped active scan.")
+    return context_name, context_id
+
+
+def run_zap(url: str) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    version = zap_health_check()
+    print(f"  -> Connected to ZAP {version} at {ZAP_API}", flush=True)
+    context_name, context_id = _ensure_zap_context(safe_url)
+
+    ajax_urls: list[str] = []
+    try:
+        ajax_urls = _zap_run_ajax_spider(safe_url, context_name)
+        print(f"  -> ZAP AJAX Spider discovered {len(ajax_urls)} same-origin URL(s).", flush=True)
+    except Exception as exc:
+        # The standalone Katana crawler also performs JS parsing and headless
+        # XHR extraction, so an unavailable ZAP AJAX Spider must not abort ZAP.
+        print(f"  -> ZAP AJAX Spider unavailable or incomplete; continuing with traditional spider: {exc}", flush=True)
+
+    spider_response = requests.get(
+        f"{ZAP_API}/JSON/spider/action/scan/",
+        params={"url": safe_url, "maxChildren": "0", "recurse": "true", "contextName": context_name},
+        timeout=REQUEST_TIMEOUT,
+    )
+    spider_response.raise_for_status()
+    spider_id = str(spider_response.json().get("scan", ""))
+    if not spider_id:
+        raise RuntimeError(f"ZAP did not return a spider scan ID: {spider_response.text[:500]}")
+    _zap_poll_status("/JSON/spider/view/status/", spider_id, ZAP_SPIDER_TIMEOUT, "spider")
+
+    # Add the URLs discovered by ZAP's spider to the result stream so the agent
+    # can use same-origin parameterized routes in later tool decisions.
+    spider_results_response = requests.get(
+        f"{ZAP_API}/JSON/spider/view/results/",
+        params={"scanId": spider_id},
+        timeout=REQUEST_TIMEOUT,
+    )
+    spider_results_response.raise_for_status()
+    spider_urls = spider_results_response.json().get("results", [])
+    if not isinstance(spider_urls, list):
+        spider_urls = []
+    all_spider_urls = list(dict.fromkeys([*ajax_urls, *spider_urls]))
+
+    scan_response = requests.get(
+        f"{ZAP_API}/JSON/ascan/action/scan/",
+        params={"url": safe_url, "recurse": "true", "inScopeOnly": "true", "contextId": context_id},
+        timeout=REQUEST_TIMEOUT,
+    )
+    scan_response.raise_for_status()
+    scan_id = str(scan_response.json().get("scan", ""))
+    if not scan_id:
+        raise RuntimeError(f"ZAP did not return an active scan ID: {scan_response.text[:500]}")
+    _zap_poll_status("/JSON/ascan/view/status/", scan_id, ZAP_ACTIVE_SCAN_TIMEOUT, "active scan")
+
+    findings: list[dict[str, Any]] = []
+    for found_url in all_spider_urls:
+        if not is_valid_discovered_url(found_url, safe_url):
+            continue
+        findings.append(_record("zap", kind="observation", name="ZAP spider discovered URL", url=found_url, evidence=found_url))
+    offset = 0
+    page_size = 500
+    while True:
+        response = requests.get(
+            f"{ZAP_API}/JSON/core/view/alerts/",
+            params={"baseurl": safe_url, "start": offset, "count": page_size},
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        alerts = response.json().get("alerts", [])
+        for alert in alerts:
+            findings.append(_record(
+                "zap",
+                kind="finding",
+                name=alert.get("alert") or "ZAP alert",
+                severity=alert.get("risk") or "Unclassified",
+                confidence=alert.get("confidence"),
+                url=alert.get("url") if is_valid_discovered_url(alert.get("url"), safe_url) else None,
+                method=alert.get("method"),
+                parameter=alert.get("param"),
+                evidence=alert.get("evidence"),
+                root_cause=alert.get("description"),
+                remediation=alert.get("solution"),
+                reference=alert.get("reference"),
+                verified=False,
+                raw_output=json.dumps(alert, ensure_ascii=False),
+            ))
+        if len(alerts) < page_size:
+            break
+        offset += page_size
+    return findings
+
+
+# ----------------------- Exploit-confirmation tools ---------------------
+def run_sqlmap(url: str, param: str | None = None) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    cmd = ["sqlmap", "-u", safe_url, "--batch", "--risk=1", "--level=1"]
+    if param:
+        cmd.extend(["-p", param])
+    proc = _run(cmd, timeout=600)
+    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    detected = _positive_detection(output, ("is vulnerable", "parameter appears to be injectable", "is injectable"))
+    return [_record("sqlmap", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "SQLmap execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
+
+
+def run_ghauri(url: str, param: str | None = None) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    cmd = ["ghauri", "-u", safe_url, "--batch"]
+    if param:
+        cmd.extend(["-p", param])
+    proc = _run(cmd, timeout=600)
+    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    detected = _positive_detection(output, ("vulnerable", "injection point"))
+    return [_record("ghauri", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "Ghauri execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
+
+
+def run_dalfox(url: str) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    proc = _run(["dalfox", "url", safe_url, "--silence"], timeout=600)
+    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    detected = _positive_detection(output, ("poc:", "vulnerable", "triggered"))
+    return [_record("dalfox", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "Dalfox execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
+
+
+def run_xsstrike(url: str) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    if not XSSTRIKE_SCRIPT.is_file():
+        raise FileNotFoundError(f"XSStrike script not found: {XSSTRIKE_SCRIPT}")
+    proc = subprocess.run(
+        [sys.executable, str(XSSTRIKE_SCRIPT), "-u", safe_url, "--skip"],
+        capture_output=True, text=True, timeout=600, cwd=str(XSSTRIKE_SCRIPT.parent), check=False,
+    )
+    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    detected = _positive_detection(output, ("vulnerable", "payload:"))
+    return [_record("xsstrike", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "XSStrike execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
+
+
+def run_commix(url: str, param: str | None = None) -> list[dict[str, Any]]:
+    safe_url = ensure_local_url(url)
+    cmd = ["commix", "--url", safe_url, "--batch"]
+    if param:
+        cmd.extend(["-p", param])
+    proc = _run(cmd, timeout=600)
+    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    detected = _positive_detection(output, ("vulnerable", "os-shell"))
+    return [_record("commix", kind="finding" if detected else "tool_output", name="Command injection candidate" if detected else "Commix execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, parameter=param, evidence=output[-4000:], root_cause="Input may influence an operating-system command." if detected else None, remediation="Avoid shell invocation with user input; use fixed executable/argument arrays and strict allow-lists." if detected else None, verified=False, raw_output=output)]
+
+
+TOOL_FUNCTIONS = {
+    "subfinder": run_subfinder,
+    "amass": run_amass,
+    "assetfinder": run_assetfinder,
+    "naabu": run_naabu,
+    "nmap": run_nmap,
+    "katana": run_katana,
+    "hakrawler": run_hakrawler,
+    "arjun": run_arjun,
+    "ffuf": run_ffuf,
+    "gobuster": run_gobuster,
+    "nuclei": run_nuclei,
+    "nikto": run_nikto,
+    "zap": run_zap,
+    "sqlmap": run_sqlmap,
+    "ghauri": run_ghauri,
+    "dalfox": run_dalfox,
+    "xsstrike": run_xsstrike,
+    "commix": run_commix,
+}
+
+
+def validate_registry() -> list[str]:
+    """Return registry inconsistencies, if any."""
+    issues: list[str] = []
+    listed = [tool for category in TOOL_CATEGORIES.values() for tool in category.get("tools", [])]
+    for tool in listed:
+        if tool not in TOOL_FUNCTIONS:
+            issues.append(f"{tool} is listed in TOOL_CATEGORIES but missing from TOOL_FUNCTIONS")
+        if tool not in TOOL_ARGUMENT_SCHEMAS:
+            issues.append(f"{tool} is listed in TOOL_CATEGORIES but missing an argument schema")
+    for tool in TOOL_FUNCTIONS:
+        if tool not in listed:
+            issues.append(f"{tool} exists in TOOL_FUNCTIONS but is not listed in TOOL_CATEGORIES")
+    duplicates = sorted({tool for tool in listed if listed.count(tool) > 1})
+    issues.extend(f"{tool} is listed more than once" for tool in duplicates)
+    return issues
