@@ -161,6 +161,61 @@ def calculate_dread(ratings: dict[str, Any]) -> float:
     return round(sum(values) / len(values), 2)
 
 
+# Valid letter choices for each CVSS v3.1 base metric, with plain-language help.
+# Order matches the standard vector string so prompts read in a natural sequence.
+CVSS_METRIC_CHOICES: dict[str, dict[str, str]] = {
+    "AV": {"N": "Network — reachable over the network", "A": "Adjacent — same physical/logical network segment",
+           "L": "Local — local access required", "P": "Physical — requires physical access to the device"},
+    "AC": {"L": "Low — no special conditions needed", "H": "High — requires specific conditions to exploit"},
+    "PR": {"N": "None — no privileges required", "L": "Low — basic user privileges required",
+           "H": "High — administrative privileges required"},
+    "UI": {"N": "None — no user interaction required", "R": "Required — a user must take some action"},
+    "S":  {"U": "Unchanged — impact stays within the vulnerable component",
+           "C": "Changed — impact extends beyond the vulnerable component"},
+    "C":  {"N": "None", "L": "Low — some confidentiality loss", "H": "High — total confidentiality loss"},
+    "I":  {"N": "None", "L": "Low — some integrity loss", "H": "High — total integrity loss"},
+    "A":  {"N": "None", "L": "Low — some availability loss", "H": "High — total availability loss"},
+}
+CVSS_METRIC_ORDER = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+
+
+def collect_cvss_vector(
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+) -> str | None:
+    """Interactively collect a real, instance-assessed CVSS v3.1 base vector.
+
+    This never guesses a metric; it only records what the analyst explicitly
+    chooses for this specific finding. Blank input at any prompt cancels the
+    whole assessment (no partial/invented vector is ever produced).
+    """
+    output_fn(
+        "\nCVSS v3.1 base-metric assessment. Answer based on THIS specific finding, "
+        "not a generic class of issue. Press Enter at any prompt to cancel."
+    )
+    selected: dict[str, str] = {}
+    for metric in CVSS_METRIC_ORDER:
+        choices = CVSS_METRIC_CHOICES[metric]
+        options_text = "; ".join(f"{letter}={label}" for letter, label in choices.items())
+        while True:
+            raw = input_fn(f"{metric} [{'/'.join(choices)}] — {options_text}: ").strip().upper()
+            if not raw:
+                output_fn("CVSS assessment cancelled; no vector will be invented.")
+                return None
+            if raw in choices:
+                selected[metric] = raw
+                break
+            output_fn(f"Enter one of: {', '.join(choices)} (or press Enter to cancel).")
+    vector = "CVSS:3.1/" + "/".join(f"{metric}:{selected[metric]}" for metric in CVSS_METRIC_ORDER)
+    try:
+        score = calculate_cvss31(vector)
+    except ValueError as exc:
+        output_fn(f"Computed vector was invalid ({exc}); assessment discarded.")
+        return None
+    output_fn(f"Vector: {vector}  ->  CVSS v3.1 base score: {score}")
+    return vector
+
+
 def collect_dread_ratings(
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,

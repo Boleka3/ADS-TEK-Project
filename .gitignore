@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environment
+venv/
+.venv/
+
+# Third-party tool, cloned separately (see README setup)
+XSStrike/
+
+# Run artifacts (results JSON + generated reports)
+output/
+
+# Persistent ChromaDB memory
+agent_memory/
+
+# OS / editor noise
+.DS_Store
+*.swp
+.idea/
+.vscode/

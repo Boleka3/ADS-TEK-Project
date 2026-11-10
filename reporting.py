@@ -16,10 +16,18 @@ supplied by the tool, and DREAD only when an analyst rated the finding.
 """
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Any
 
-from scoring import enrich_scoring
+from scoring import calculate_cvss31, enrich_scoring
+
+PROJECT_DIR = Path(__file__).resolve().parent
+# Human CVSS assessments persist across runs (they judge a weakness *type*, not
+# one scan), so this lives at the project root rather than in the per-run output/
+# folder, and is version-controlled like the rest of the analyst's work.
+CVSS_OVERRIDES_FILE = PROJECT_DIR / "cvss_assessments.json"
 
 # Canonical severity order (most to least severe). Scanner labels are normalized
 # into these buckets so ZAP ("High") and nuclei ("critical"/"info") line up.
@@ -66,6 +74,95 @@ _HIGH_LEVERAGE_THEMES: list[tuple[str, str]] = [
 ]
 
 
+# --------------------------------------------------------------------------
+# CVSS realism: two tiers, never fabricated.
+#
+# 1. Human-assessed (rigorous): an analyst ran `agent.py --assess-cvss`, chose
+#    the 8 base metrics for a specific finding TYPE, and it is stored here.
+#    This always wins — it is the only tier describing this exact weakness.
+# 2. Baseline reference (generic): a small table of widely-cited vectors for
+#    common, low-impact hygiene findings (missing headers, timestamp leaks,
+#    etc.). Applied ONLY to findings already rated Low/Info by the scanner,
+#    and always labeled as generic, never presented as an instance assessment.
+# Critical/High/Medium findings with no scanner vector get NO automatic score;
+# the report flags them as needing human assessment instead.
+# --------------------------------------------------------------------------
+
+# (keyword-match-on-name, vector, one-line justification). First match wins.
+BASELINE_CVSS_RULES: list[tuple[tuple[str, ...], str, str]] = [
+    (("user agent fuzzer",), "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+     "Scanner differential-response probe; not itself a vulnerability (no measurable impact)."),
+    (("modern web application",), "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+     "Informational note that the app is a JS SPA; not a vulnerability (no measurable impact)."),
+    # AC:H (not AC:L) on these: each one is defense-in-depth that only matters
+    # when chained with another issue (e.g. HttpOnly only matters if XSS exists
+    # elsewhere), which keeps the computed score inside CVSS's own Low band
+    # instead of silently drifting into "Medium" for what the scanner calls Low.
+    (("timestamp disclosure",), "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+     "Minor information disclosure (server/internal timestamp); low confidentiality impact only."),
+    (("x-content-type-options",), "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N",
+     "Missing MIME-sniffing protection; matters only in a browser MIME-confusion scenario."),
+    (("cookie without httponly", "httponly flag"), "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+     "Session cookie readable by script only if XSS exists elsewhere; low confidentiality impact."),
+    (("cookie without samesite", "samesite attribute"), "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N",
+     "Weaker CSRF defense-in-depth; low integrity impact."),
+    (("server leaks", "x-powered-by", "version disclosure"), "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+     "Server/framework version disclosure aids attacker reconnaissance; low confidentiality impact."),
+    (("directory listing",), "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+     "Exposes file/directory names; low confidentiality impact."),
+]
+BASELINE_NOTE = (
+    "Baseline reference CVSS for this generic weakness class — NOT an instance-specific "
+    "assessment. Run `python agent.py --assess-cvss` for a real, defensible per-finding score."
+)
+
+
+# CVSS v3.1's own severity bands put "Low" at 0.1-3.9. If a baseline vector's
+# computed score lands above that, it would contradict the scanner's Low/Info
+# rating right next to it in the report, so we refuse to apply it and leave the
+# finding unscored (shown as "Not supplied") rather than publish a self-
+# contradictory number.
+_BASELINE_SCORE_CEILING = 3.9
+
+
+def _baseline_cvss_for(name: str) -> tuple[str, float, str] | None:
+    lowered = str(name or "").lower()
+    for keywords, vector, justification in BASELINE_CVSS_RULES:
+        if any(keyword in lowered for keyword in keywords):
+            try:
+                score = calculate_cvss31(vector)
+            except ValueError:
+                return None
+            if score > _BASELINE_SCORE_CEILING:
+                return None
+            return vector, score, justification
+    return None
+
+
+def load_cvss_overrides() -> dict[str, dict[str, Any]]:
+    """Load human-assessed, type-level CVSS vectors keyed by 'tool|name'."""
+    if not CVSS_OVERRIDES_FILE.is_file():
+        return {}
+    try:
+        return json.loads(CVSS_OVERRIDES_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_cvss_override(tool: str, name: str, vector: str, note: str = "") -> float:
+    """Persist a human-assessed CVSS vector for a finding type; return its score."""
+    score = calculate_cvss31(vector)  # raises ValueError if the vector is invalid
+    overrides = load_cvss_overrides()
+    key = f"{tool}|{name}"
+    overrides[key] = {
+        "vector": vector,
+        "score": score,
+        "note": note or "Human-assessed for this specific finding type.",
+    }
+    CVSS_OVERRIDES_FILE.write_text(json.dumps(overrides, indent=2, sort_keys=True), encoding="utf-8")
+    return score
+
+
 def normalize_severity(value: Any) -> str:
     """Map any tool's severity string into a canonical bucket."""
     text = str(value or "").strip().lower()
@@ -106,14 +203,23 @@ def extract_records(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     }
 
 
-def aggregate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def aggregate_findings(
+    findings: list[dict[str, Any]], cvss_overrides: dict[str, dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """Collapse duplicate findings into one entry with an occurrence count.
 
     Scanners such as ZAP report the same issue once per affected URL, which floods
     the raw results. We group by (tool, name, severity, parameter) and keep the
     affected URLs as a bounded sample so the report stays readable without hiding
     scope.
+
+    CVSS precedence per group: (1) a vector the scanner itself supplied, (2) a
+    human-assessed override from `cvss_assessments.json` (rigorous, type-level),
+    (3) a generic baseline vector, but ONLY for Low/Info findings and always
+    labeled as a baseline, never an instance assessment. Medium/High/Critical
+    findings with no scanner vector get no score and are flagged in the report.
     """
+    overrides = cvss_overrides if cvss_overrides is not None else load_cvss_overrides()
     groups: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for finding in findings:
         severity = normalize_severity(finding.get("severity"))
@@ -130,9 +236,11 @@ def aggregate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "severity_normalized": severity,
                 "occurrences": 0,
                 "affected_urls": [],
+                "items": [],  # every raw finding in this group, for per-occurrence detail
             }
             groups[key] = group
         group["occurrences"] += 1
+        group["items"].append(finding)
         url = finding.get("url")
         if url and url not in group["affected_urls"]:
             group["affected_urls"].append(url)
@@ -144,6 +252,25 @@ def aggregate_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
             group["remediation"] = finding.get("remediation")
 
     aggregated = list(groups.values())
+    for group in aggregated:
+        group["cvss_source"] = "scanner" if group.get("cvss_score") is not None else None
+        group["cvss_note"] = None
+        if group["cvss_source"] is None:
+            override_key = f"{group.get('tool')}|{group.get('name')}"
+            override = overrides.get(override_key)
+            if override is not None:
+                group["cvss_score"] = override.get("score")
+                group["cvss_vector"] = override.get("vector")
+                group["cvss_source"] = "human_assessed"
+                group["cvss_note"] = override.get("note") or "Human-assessed for this finding type."
+            elif group["severity_normalized"] in ("low", "info"):
+                baseline = _baseline_cvss_for(group.get("name"))
+                if baseline is not None:
+                    vector, score, justification = baseline
+                    group["cvss_score"] = score
+                    group["cvss_vector"] = vector
+                    group["cvss_source"] = "baseline_reference"
+                    group["cvss_note"] = f"{BASELINE_NOTE} ({justification})"
     aggregated.sort(key=lambda item: (
         SEVERITY_ORDER.index(item["severity_normalized"])
         if item["severity_normalized"] in SEVERITY_ORDER else len(SEVERITY_ORDER),
@@ -161,12 +288,29 @@ def severity_counts(aggregated: list[dict[str, Any]]) -> Counter[str]:
     return counts
 
 
+_CVSS_SOURCE_LABEL = {
+    "scanner": "scanner-supplied",
+    "human_assessed": "human-assessed",
+    "baseline_reference": "baseline reference, not instance-specific",
+}
+# Severities where an unscored finding is flagged as needing a real assessment,
+# rather than silently shown as "Not supplied" (Low/Info can stay unscored).
+_NEEDS_ASSESSMENT_SEVERITIES = ("critical", "high", "medium")
+
+
 def _risk_line(item: dict[str, Any]) -> str:
     severity = item.get("severity_normalized", "unclassified")
     cvss = item.get("cvss_score")
     dread = item.get("dread_score")
+    source = item.get("cvss_source")
     parts = [_RISK_LABEL.get(severity, "Unclassified")]
-    parts.append(f"CVSS v3.1: {cvss if cvss is not None else 'Not supplied'}")
+    if cvss is not None:
+        label = _CVSS_SOURCE_LABEL.get(source, "")
+        parts.append(f"CVSS v3.1: {cvss}" + (f" ({label})" if label else ""))
+    elif severity in _NEEDS_ASSESSMENT_SEVERITIES:
+        parts.append("CVSS v3.1: ⚠ NOT ASSESSED — run `agent.py --assess-cvss`")
+    else:
+        parts.append("CVSS v3.1: Not supplied")
     parts.append(f"DREAD: {dread if dread is not None else 'Not assessed'}")
     return " | ".join(parts)
 
@@ -207,28 +351,33 @@ def _common_header(payload: dict[str, Any]) -> list[str]:
 # 1. Engineer report (detailed)
 # --------------------------------------------------------------------------
 
-def _finding_sort_key(item: dict[str, Any]) -> tuple[int, str, str]:
-    sev = normalize_severity(item.get("severity"))
-    rank = SEVERITY_ORDER.index(sev) if sev in SEVERITY_ORDER else len(SEVERITY_ORDER)
-    return (rank, str(item.get("name") or ""), str(item.get("url") or ""))
-
-
 def build_engineer_report(payload: dict[str, Any]) -> str:
+    """Build the engineer report, grouped by finding type with jump-to anchors.
+
+    Every individual occurrence is still listed in full (no data is dropped), but
+    nested under its finding type so shared fields (root cause, remediation) are
+    written once instead of once per occurrence, and a reader can jump straight
+    to one type from the index table instead of scrolling past every other type.
+    """
     records = extract_records(payload)
-    findings = sorted(records["findings"], key=_finding_sort_key)
-    aggregated = aggregate_findings(records["findings"])
-    counts = severity_counts(aggregated)          # distinct-type counts (for the index)
+    findings = records["findings"]
+    aggregated = aggregate_findings(findings)
+    counts = severity_counts(aggregated)
     raw_counts: Counter[str] = Counter(normalize_severity(f.get("severity")) for f in findings)
     steps = payload.get("steps", [])
+
+    # Stable per-type anchor; used by both the index table and the section heading.
+    anchors = {id(group): f"finding-type-{index}" for index, group in enumerate(aggregated, 1)}
 
     lines = ["# Penetration Test Report — Engineering Detail", ""]
     lines += _common_header(payload)
     lines += [
-        "> For security engineers. **Every** finding is listed individually below with",
-        "> its severity/risk, evidence, root cause and remediation. Scanner alerts are",
-        "> leads until a human reproduces them; only findings marked `human_reproduced`",
-        "> were confirmed. Note: CVSS is shown only when the scanner supplies a v3.1",
-        "> vector (ZAP/Nikto do not), so most entries carry the scanner's severity rating.",
+        "> For security engineers. Findings are grouped by type — click a finding type",
+        "> in the index to jump straight to it. **Every individual occurrence is listed in",
+        "> full** underneath its type (URL, evidence, confidence, finding ID). Scanner alerts",
+        "> are leads until a human reproduces them; only findings marked `human_reproduced`",
+        "> were confirmed. Note: CVSS is shown only when the scanner supplies a v3.1 vector",
+        "> (ZAP/Nikto do not), so most entries carry the scanner's severity rating instead.",
         "",
         "## Summary", "",
         f"- **Actions executed:** {len(steps)}",
@@ -238,7 +387,7 @@ def build_engineer_report(payload: dict[str, Any]) -> str:
         f"- **Reconnaissance observations:** {len(records['observations'])}",
         f"- **Execution errors:** {len(records['errors'])}",
         "",
-        "### Findings by severity (all findings)", "",
+        "### Findings by severity (all occurrences)", "",
     ]
     if findings:
         for severity in SEVERITY_ORDER:
@@ -250,47 +399,81 @@ def build_engineer_report(payload: dict[str, Any]) -> str:
             "- This is not proof the target is secure; check tool coverage, logs, and routes.",
         ]
 
-    # Quick index: one row per distinct finding type, so a reader can see the shape
-    # of the result before scrolling through every individual entry.
-    if aggregated:
-        lines += ["", "### Finding types (index)", "",
-                  "| Severity | Finding type | Tool | Count |",
-                  "|----------|--------------|------|-------|"]
+    # Index: one row per distinct finding type, linking to its section below.
+    # An explicit anchor (rather than relying on auto-slugged headings, which
+    # differ between Markdown renderers) keeps "back to index" links reliable.
+    lines += ["", '<a id="finding-types-index"></a>', "## Finding types (index — click to jump)", ""]
+    if not aggregated:
+        lines.append("No structured vulnerability findings were detected in this run.")
+    else:
+        lines += ["| Severity | Finding type | Tool | Occurrences |",
+                  "|----------|--------------|------|-------------|"]
         for item in aggregated:
+            anchor = anchors[id(item)]
+            name = str(item.get("name") or "Unnamed").replace("|", "/")
             lines.append(
                 f"| {item['severity_normalized'].title()} "
-                f"| {str(item.get('name') or 'Unnamed').replace('|', '/')} "
+                f"| [{name}](#{anchor}) "
                 f"| {item.get('tool')} "
                 f"| {item.get('occurrences', 1)} |"
             )
 
-    lines += ["", "## Findings (every individual finding)", ""]
-    if not findings:
-        lines.append("No structured vulnerability findings were detected in this run.")
-    for index, item in enumerate(findings, 1):
-        sev = normalize_severity(item.get("severity"))
-        view = dict(item)
-        view["severity_normalized"] = sev
+    lines += ["", "## Findings by type", ""]
+    for type_index, item in enumerate(aggregated, 1):
+        anchor = anchors[id(item)]
+        occurrences = item.get("items", [])
         lines += [
-            f"### {index}. {item.get('name') or 'Unnamed finding'}",
-            f"- **Risk:** {_risk_line(view)}",
+            f'<a id="{anchor}"></a>',
+            f"### {type_index}. {item.get('name') or 'Unnamed finding'}",
+            f"- **Risk:** {_risk_line(item)}",
             f"- **Severity (scanner):** {item.get('severity') or 'Unclassified'}",
-            f"- **Finding ID:** `{item.get('finding_id') or item.get('observed_memory_id') or 'Unavailable'}`",
             f"- **Tool:** {item.get('tool')}",
-            f"- **URL:** `{item.get('url') or 'Not supplied'}`",
-            f"- **Method / parameter:** {item.get('method') or 'Not supplied'} / {item.get('parameter') or 'Not supplied'}",
-            f"- **Confidence:** {item.get('confidence')}",
-            f"- **CVSS vector:** {item.get('cvss_vector') or 'Not supplied by scanner'}",
+            f"- **Occurrences:** {item.get('occurrences', 1)}",
+            f"- **CVSS vector:** {item.get('cvss_vector') or 'Not supplied'}"
+            + (f"  _(source: {_CVSS_SOURCE_LABEL.get(item.get('cvss_source'), item.get('cvss_source'))})_"
+               if item.get("cvss_vector") else ""),
+        ]
+        if item.get("cvss_note"):
+            lines.append(f"- **CVSS note:** {item['cvss_note']}")
+        lines += [
             f"- **DREAD ratings:** {item.get('dread_ratings') or 'Not assessed'}",
-            f"- **Verification:** {item.get('verification_status') or ('human_reproduced' if item.get('verified') else 'scanner_detected; manual validation required')}",
-            f"- **Evidence:** {str(item.get('evidence') or 'Not supplied')[:1500]}",
-            f"- **Root cause:** {str(item.get('root_cause') or 'Not supplied')[:1000]}",
-            f"- **Remediation:** {str(item.get('remediation') or 'Review vendor guidance and validate manually.')[:1000]}",
+            f"- **Root cause:** {str(item.get('root_cause') or 'Not supplied')[:1200]}",
+            f"- **Remediation:** {str(item.get('remediation') or 'Review vendor guidance and validate manually.')[:1200]}",
             f"- **Reference:** {item.get('reference') or 'Not supplied'}",
             "",
+            f"#### All {len(occurrences)} occurrence(s) of this finding type", "",
         ]
+        for occurrence_index, occurrence in enumerate(occurrences, 1):
+            lines += [
+                f"**{type_index}.{occurrence_index}** "
+                f"— Finding ID `{occurrence.get('finding_id') or occurrence.get('observed_memory_id') or 'Unavailable'}`",
+                f"- **URL:** `{occurrence.get('url') or 'Not supplied'}`",
+                f"- **Method / parameter:** {occurrence.get('method') or 'Not supplied'} / {occurrence.get('parameter') or 'Not supplied'}",
+                f"- **Confidence:** {occurrence.get('confidence')}",
+                f"- **Verification:** {occurrence.get('verification_status') or ('human_reproduced' if occurrence.get('verified') else 'scanner_detected; manual validation required')}",
+                f"- **Evidence:** {str(occurrence.get('evidence') or 'Not supplied')[:800]}",
+                "",
+            ]
+        lines += ["[↑ Back to index](#finding-types-index)", "", "---", ""]
 
-    lines += ["## Execution history", ""]
+    # Tool runs that produced no positive detection (e.g. an sqlmap/dalfox/commix
+    # pass that found nothing, or Nikto's free-text output) are not vulnerability
+    # findings, but the raw output is still worth keeping visible in the human
+    # report rather than only in agent-results.json.
+    lines += ["## Additional scanner output (no positive finding)", ""]
+    if records["tool_outputs"]:
+        for item in records["tool_outputs"]:
+            lines += [
+                f"### {item.get('tool')} — {item.get('name')}",
+                "```text",
+                str(item.get("raw_output") or item.get("evidence") or "No output captured")[:4000],
+                "```",
+                "",
+            ]
+    else:
+        lines.append("No additional unparsed scanner output in this run.")
+
+    lines += ["", "## Execution history", ""]
     for step in steps:
         status = "ERROR" if step.get("error") else "completed"
         lines.append(f"- **Step {step.get('step')}: {step.get('category')} / {step.get('tool')}** — {status}")
@@ -352,11 +535,12 @@ def build_summary_report(payload: dict[str, Any]) -> str:
                   "|---|----------|---------|------|------|-------------|"]
         for index, item in enumerate(priority, 1):
             cvss = item.get("cvss_score")
+            cvss_cell = cvss if cvss is not None else "⚠ not assessed"
             lines.append(
                 f"| {index} | {item['severity_normalized'].title()} "
                 f"| {str(item.get('name') or 'Unnamed').replace('|', '/')} "
                 f"| {item.get('tool')} "
-                f"| {cvss if cvss is not None else 'N/S'} "
+                f"| {cvss_cell} "
                 f"| {item.get('occurrences', 1)} |"
             )
     lines += [
@@ -416,11 +600,13 @@ def build_remediation_report(payload: dict[str, Any]) -> str:
         for item in items:
             cvss = item.get("cvss_score")
             dread = item.get("dread_score")
+            needs_assessment = cvss is None and item["severity_normalized"] in _NEEDS_ASSESSMENT_SEVERITIES
+            cvss_cell = cvss if cvss is not None else ("⚠ not assessed" if needs_assessment else "N/S")
             remediation = str(item.get("remediation") or "Validate manually and apply vendor guidance.")
             block.append(
                 f"| {item['severity_normalized'].title()} "
                 f"| {str(item.get('name') or 'Unnamed').replace('|', '/')} "
-                f"| {cvss if cvss is not None else 'N/S'} / {dread if dread is not None else 'N/A'} "
+                f"| {cvss_cell} / {dread if dread is not None else 'N/A'} "
                 f"| {item.get('occurrences', 1)} "
                 f"| {remediation[:160].replace(chr(10), ' ').replace('|', '/')} |"
             )

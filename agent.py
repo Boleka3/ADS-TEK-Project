@@ -29,8 +29,8 @@ from memory import (
     make_finding_id, memory_counts, recall_similar, remember_observation,
     remember_verified_finding,
 )
-from reporting import write_all_reports
-from scoring import collect_dread_ratings, enrich_scoring
+from reporting import aggregate_findings, extract_records, save_cvss_override, write_all_reports
+from scoring import collect_cvss_vector, collect_dread_ratings, enrich_scoring
 from tools_registry import (
     TOOL_CATEGORIES,
     TOOL_DESCRIPTIONS,
@@ -222,7 +222,17 @@ def build_action_options(
             elif tool == "arjun":
                 # Hunt for hidden parameters on discovered app routes so the
                 # injection tools gain concrete inputs to test on an API/SPA target.
-                for candidate_url in scan_urls[:MAX_CRAWLER_TARGETS_PER_TOOL]:
+                # The bare target root is excluded: on a single-page app it is a
+                # static shell (index.html) with no server-side query handling,
+                # so arjun can never find a parameter there (confirmed: a live
+                # run against root found 0 params in ~10s; the same run against
+                # a real route like /rest/products/search found "q" in seconds).
+                # Routes that look like API endpoints are tried first, since
+                # they are the ones most likely to accept a hidden parameter.
+                non_root_urls = [url for url in scan_urls if url != target]
+                api_like = [url for url in non_root_urls if "/rest/" in url or "/api/" in url]
+                other = [url for url in non_root_urls if url not in api_like]
+                for candidate_url in (api_like + other)[:MAX_CRAWLER_TARGETS_PER_TOOL]:
                     add(category, tool, {"url": candidate_url})
             elif tool in {"ffuf", "gobuster"}:
                 try:
@@ -757,6 +767,59 @@ def run_agent(target: str = DEFAULT_TARGET, max_steps: int = 10) -> dict[str, An
     return payload
 
 
+def assess_cvss_interactive() -> None:
+    """Let an analyst assign a real, type-level CVSS v3.1 vector interactively.
+
+    Lists every distinct finding TYPE from the latest results that currently has
+    no scanner-supplied or human-assessed CVSS vector (baseline-reference Low/Info
+    scores are shown too, but can still be overridden with a real assessment).
+    The analyst picks one type and answers 8 metric prompts about THAT specific
+    weakness; the resulting vector is stored in cvss_assessments.json and applies
+    to every occurrence of that finding type the next time reports are built.
+    """
+    if not RESULTS_FILE.is_file():
+        raise FileNotFoundError(f"Results file not found: {RESULTS_FILE}. Run a scan first.")
+    payload = json.loads(RESULTS_FILE.read_text(encoding="utf-8"))
+    records = extract_records(payload)
+    aggregated = aggregate_findings(records["findings"])
+    if not aggregated:
+        print("No findings in the latest results to assess.")
+        return
+
+    print("\nDistinct finding types in the latest results:")
+    for index, item in enumerate(aggregated, 1):
+        source = item.get("cvss_source") or "unscored"
+        score = item.get("cvss_score")
+        score_text = f"{score} ({source})" if score is not None else "not scored"
+        print(f"  {index}. [{item['severity_normalized'].title()}] {item.get('name')} "
+              f"({item.get('tool')}, {item.get('occurrences', 1)} occurrence(s)) — current: {score_text}")
+
+    try:
+        raw_choice = input("\nEnter the number of the finding type to assess (blank to cancel): ").strip()
+    except EOFError:
+        raw_choice = ""
+    if not raw_choice:
+        print("Cancelled; no assessment recorded.")
+        return
+    try:
+        choice_index = int(raw_choice)
+        selected = aggregated[choice_index - 1]
+    except (ValueError, IndexError):
+        print("Invalid selection; no assessment recorded.")
+        return
+
+    print(f"\nAssessing: {selected.get('name')} (tool: {selected.get('tool')})")
+    sample_url = (selected.get("affected_urls") or [None])[0]
+    if sample_url:
+        print(f"Example affected URL: {sample_url}")
+    vector = collect_cvss_vector()
+    if vector is None:
+        return
+    score = save_cvss_override(str(selected.get("tool")), str(selected.get("name")), vector)
+    print(f"Saved human-assessed CVSS {score} for '{selected.get('name')}' to cvss_assessments.json.")
+    print("Run `python agent.py --report-only` to apply it to the reports.")
+
+
 def regenerate_reports() -> None:
     """Rebuild the three reports from an existing results JSON, without scanning."""
     if not RESULTS_FILE.is_file():
@@ -782,9 +845,17 @@ def main() -> int:
         action="store_true",
         help="Regenerate the three reports from the existing results JSON without scanning.",
     )
+    parser.add_argument(
+        "--assess-cvss",
+        action="store_true",
+        help="Interactively assign a real, type-level CVSS v3.1 vector to a finding type.",
+    )
     args = parser.parse_args()
     if args.promote_finding:
         promote_finding_from_report(args.promote_finding)
+        return 0
+    if args.assess_cvss:
+        assess_cvss_interactive()
         return 0
     if args.report_only:
         regenerate_reports()

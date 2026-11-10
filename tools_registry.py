@@ -736,8 +736,86 @@ def _zap_poll_status(endpoint: str, scan_id: str, timeout_seconds: int, label: s
     raise TimeoutError(f"ZAP {label} did not finish within {timeout_seconds} seconds.")
 
 
+# ZAP 2.17.0's AJAX Spider results endpoint returns raw HTTP message records
+# (requestHeader/responseHeader/body), not a plain URL list or a {"url": ...}
+# dict as older ZAP versions/examples suggest. Confirmed live: without this
+# parser every single result was silently discarded (0 URLs reported even when
+# the spider genuinely visited and recorded pages), because `result.get("url")`
+# never existed on this payload shape.
+_HTTP_REQUEST_LINE_RE = re.compile(r"^[A-Z]+\s+(\S+)\s+HTTP/")
+
+
+def _extract_ajax_spider_url(result: Any) -> str | None:
+    if isinstance(result, str):
+        return result
+    if not isinstance(result, dict):
+        return None
+    direct = result.get("url")
+    if isinstance(direct, str) and direct:
+        return direct
+    request_header = result.get("requestHeader")
+    if isinstance(request_header, str) and request_header:
+        first_line = request_header.split("\r\n", 1)[0].split("\n", 1)[0]
+        match = _HTTP_REQUEST_LINE_RE.match(first_line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _zap_ajax_spider_browser_id() -> str | None:
+    try:
+        response = requests.get(f"{ZAP_API}/JSON/ajaxSpider/view/optionBrowserId/", timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        return response.json().get("BrowserId")
+    except Exception:
+        return None
+
+
+def _zap_set_ajax_spider_browser_id(browser_id: str) -> None:
+    requests.get(
+        f"{ZAP_API}/JSON/ajaxSpider/action/setOptionBrowserId/",
+        params={"String": browser_id},
+        timeout=REQUEST_TIMEOUT,
+    ).raise_for_status()
+
+
 def _zap_run_ajax_spider(url: str, context_name: str) -> list[str]:
-    """Run ZAP's browser-based AJAX Spider and return its discovered URLs."""
+    """Run ZAP's browser-based AJAX Spider and return its discovered URLs.
+
+    If the currently configured browser (often "firefox-headless") finds zero
+    URLs, this falls back to "htmlunit" and retries once. Confirmed on this
+    project's Mac: firefox-headless fails to launch at all because macOS blocks
+    Java from reading ~/Library/Application Support/Firefox/profiles.ini (a TCC
+    privacy restriction, not something this code can grant); htmlunit is a
+    pure-Java headless browser bundled with ZAP's Selenium add-on, so it needs
+    no OS browser process and is unaffected by that restriction.
+    """
+    discovered = _zap_run_ajax_spider_once(url, context_name)
+    if discovered:
+        return discovered
+    current_browser = _zap_ajax_spider_browser_id()
+    if current_browser and current_browser != "htmlunit":
+        print(
+            f"  -> ZAP AJAX Spider found 0 URLs with browser '{current_browser}'; "
+            "retrying once with 'htmlunit' (pure-Java, no OS browser required).",
+            flush=True,
+        )
+        try:
+            _zap_set_ajax_spider_browser_id("htmlunit")
+            discovered = _zap_run_ajax_spider_once(url, context_name)
+        except Exception as exc:
+            print(f"  -> htmlunit retry failed: {exc}", flush=True)
+        finally:
+            # Restore the original setting so this call has no lasting side effect.
+            try:
+                _zap_set_ajax_spider_browser_id(current_browser)
+            except Exception:
+                pass
+    return discovered
+
+
+def _zap_run_ajax_spider_once(url: str, context_name: str) -> list[str]:
+    """Run exactly one AJAX Spider pass with ZAP's currently configured browser."""
     status_response = requests.get(
         f"{ZAP_API}/JSON/ajaxSpider/view/status/", timeout=REQUEST_TIMEOUT
     )
@@ -791,7 +869,7 @@ def _zap_run_ajax_spider(url: str, context_name: str) -> list[str]:
         if not isinstance(raw_results, list):
             raise RuntimeError(f"Unexpected ZAP AJAX Spider results payload: {result_payload}")
         for result in raw_results:
-            candidate = result if isinstance(result, str) else result.get("url") if isinstance(result, dict) else None
+            candidate = _extract_ajax_spider_url(result)
             if is_valid_discovered_url(candidate, url):
                 discovered.append(candidate)
         if len(raw_results) < page_size:
