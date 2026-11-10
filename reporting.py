@@ -293,9 +293,10 @@ _CVSS_SOURCE_LABEL = {
     "human_assessed": "human-assessed",
     "baseline_reference": "baseline reference, not instance-specific",
 }
-# Severities where an unscored finding is flagged as needing a real assessment,
-# rather than silently shown as "Not supplied" (Low/Info can stay unscored).
-_NEEDS_ASSESSMENT_SEVERITIES = ("critical", "high", "medium")
+# Only Critical/High findings are required to carry a real CVSS score; an
+# unscored one of these is flagged. Medium/Low/Info can stay unscored (Low/Info
+# still get a free baseline score automatically; Medium gets neither, by choice).
+_NEEDS_ASSESSMENT_SEVERITIES = ("critical", "high")
 
 
 def _risk_line(item: dict[str, Any]) -> str:
