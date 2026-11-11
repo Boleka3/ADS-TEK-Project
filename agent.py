@@ -48,7 +48,7 @@ from tools_registry import (
     validate_tool_arguments,
 )
 
-MODEL = "qwen3:8b"
+MODEL = os.getenv("PENTEST_AGENT_MODEL", "qwen3:8b")
 DEFAULT_TARGET = "http://127.0.0.1:3000"
 PROJECT_DIR = Path(__file__).resolve().parent
 # All run artifacts (results JSON + the three reports) live in output/ so the
@@ -635,24 +635,36 @@ def _summarise_step(tool: str, result: Any, error: str | None) -> str:
     return "\n".join(summary)
 
 
-def save_reports(payload: dict[str, Any]) -> None:
-    """Persist the results JSON and regenerate all three reports in output/."""
+def save_reports(payload: dict[str, Any], output_dir: Path | None = None) -> None:
+    """Persist the results JSON and regenerate all three reports.
+
+    `output_dir` defaults to the module-level OUTPUT_DIR (CLI behaviour). The API
+    passes a per-job directory so concurrent/stored jobs never share one results
+    file. The results file is always `<output_dir>/agent-results.json`.
+    """
+    directory = Path(output_dir) if output_dir is not None else OUTPUT_DIR
+    results_file = directory / "agent-results.json"
     payload["updated_at"] = utc_now()
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    RESULTS_FILE.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-    write_all_reports(payload, OUTPUT_DIR)
+    directory.mkdir(parents=True, exist_ok=True)
+    results_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    write_all_reports(payload, directory)
 
 
-def promote_finding_from_report(finding_id: str) -> None:
-    """Promote one report finding after an explicit interactive operator sign-off."""
-    if not re.fullmatch(r"[a-fA-F0-9]{32}", finding_id or ""):
-        raise ValueError("Finding ID must be the 32-character hexadecimal ID shown in agent-report.md.")
-    if not RESULTS_FILE.is_file():
-        raise FileNotFoundError(f"Results file not found: {RESULTS_FILE}")
-    payload = json.loads(RESULTS_FILE.read_text(encoding="utf-8"))
-    target = ensure_local_url(str(payload.get("target") or ""))
+def load_results_payload(output_dir: Path | None = None) -> dict[str, Any]:
+    """Load a run's agent-results.json from the given (or default) output dir."""
+    directory = Path(output_dir) if output_dir is not None else OUTPUT_DIR
+    results_file = directory / "agent-results.json"
+    if not results_file.is_file():
+        raise FileNotFoundError(f"Results file not found: {results_file}")
+    return json.loads(results_file.read_text(encoding="utf-8"))
 
-    selected: dict[str, Any] | None = None
+
+def locate_finding(payload: dict[str, Any], finding_id: str, target: str) -> dict[str, Any] | None:
+    """Find one finding record in a results payload by its 32-char finding ID.
+
+    Pure lookup, no I/O or prompts — shared by the CLI promotion wrapper and the
+    API verify endpoint.
+    """
     for step in payload.get("steps", []):
         for item in _result_items(step.get("result")):
             if item.get("kind") != "finding":
@@ -671,36 +683,24 @@ def promote_finding_from_report(finding_id: str) -> None:
                 computed_id,
             }
             if finding_id in stored_ids:
-                selected = item
-                break
-        if selected is not None:
-            break
+                return item
+    return None
 
-    if selected is None:
-        raise ValueError(
-            "Finding ID was not found in agent-results.json. Use the ID from the current report generated from that results file."
-        )
-    if selected.get("verified") is True or selected.get("verification_status") == "human_reproduced":
-        print("This finding is already marked human-verified.")
-        return
 
-    print("\nFinding selected for manual promotion:")
-    print(f"  ID: {finding_id}")
-    print(f"  Tool: {selected.get('tool')}")
-    print(f"  Name: {selected.get('name')}")
-    print(f"  Severity: {selected.get('severity')}")
-    print(f"  URL: {selected.get('url')}")
-    print(f"  Evidence: {str(selected.get('evidence') or '')[:1200]}")
-    print("Review the report and reproduce the issue manually against the local Juice Shop target before proceeding.")
-    try:
-        answer = input("Type VERIFY only after independent reproduction and review: ").strip()
-    except EOFError:
-        answer = ""
-    if answer != "VERIFY":
-        print("Promotion cancelled. Finding remains an unverified observation.")
-        return
+def promote_finding(
+    payload: dict[str, Any],
+    selected: dict[str, Any],
+    finding_id: str,
+    target: str,
+    output_dir: Path | None = None,
+    ratings: dict[str, float] | None = None,
+) -> None:
+    """Promote one located finding to verified memory and rewrite reports.
 
-    ratings = collect_dread_ratings()
+    Non-interactive core: callers (CLI after a typed confirmation, or the API
+    verify endpoint) decide whether the operator approved and supply DREAD
+    ratings directly. Never calls input().
+    """
     if ratings is not None:
         selected["dread_ratings"] = ratings
         enrich_scoring(selected)
@@ -728,7 +728,43 @@ def promote_finding_from_report(finding_id: str) -> None:
     selected["verified"] = True
     selected["verification_status"] = "human_reproduced"
     payload["memory_counts_at_end"] = memory_counts()
-    save_reports(payload)
+    save_reports(payload, output_dir)
+
+
+def promote_finding_from_report(finding_id: str, output_dir: Path | None = None) -> None:
+    """Promote one report finding after an explicit interactive operator sign-off."""
+    if not re.fullmatch(r"[a-fA-F0-9]{32}", finding_id or ""):
+        raise ValueError("Finding ID must be the 32-character hexadecimal ID shown in agent-report.md.")
+    payload = load_results_payload(output_dir)
+    target = ensure_local_url(str(payload.get("target") or ""))
+
+    selected = locate_finding(payload, finding_id, target)
+    if selected is None:
+        raise ValueError(
+            "Finding ID was not found in agent-results.json. Use the ID from the current report generated from that results file."
+        )
+    if selected.get("verified") is True or selected.get("verification_status") == "human_reproduced":
+        print("This finding is already marked human-verified.")
+        return
+
+    print("\nFinding selected for manual promotion:")
+    print(f"  ID: {finding_id}")
+    print(f"  Tool: {selected.get('tool')}")
+    print(f"  Name: {selected.get('name')}")
+    print(f"  Severity: {selected.get('severity')}")
+    print(f"  URL: {selected.get('url')}")
+    print(f"  Evidence: {str(selected.get('evidence') or '')[:1200]}")
+    print("Review the report and reproduce the issue manually against the local Juice Shop target before proceeding.")
+    try:
+        answer = input("Type VERIFY only after independent reproduction and review: ").strip()
+    except EOFError:
+        answer = ""
+    if answer != "VERIFY":
+        print("Promotion cancelled. Finding remains an unverified observation.")
+        return
+
+    ratings = collect_dread_ratings()
+    promote_finding(payload, selected, finding_id, target, output_dir=output_dir, ratings=ratings)
     print(f"Finding {finding_id} promoted to verified ChromaDB memory and report updated.")
 
 
@@ -863,8 +899,12 @@ def run_agent(
     authorized: bool = False,
     auth_header: str | None = None,
     juiceshop_auto_login: bool = False,
+    output_dir: Path | None = None,
+    interactive_verify: bool = True,
 ) -> dict[str, Any]:
     target = ensure_local_url(target)
+    out_dir = Path(output_dir) if output_dir is not None else OUTPUT_DIR
+    results_file = out_dir / "agent-results.json"
     target_parts = urlsplit(target)
     if target_parts.hostname not in LOOPBACK_HOSTS:
         _confirm_authorization(target, authorized)
@@ -950,7 +990,7 @@ def run_agent(
 
         memory_context_blocks = _execute_tool_step(
             step_number, category, tool_name, arguments, target, discovered_urls, payload,
-            rationale=action.get("rationale", ""), interactive_verify=True,
+            rationale=action.get("rationale", ""), interactive_verify=interactive_verify,
         )
         error_message = payload["steps"][-1].get("error")
         result = payload["steps"][-1].get("result")
@@ -961,23 +1001,23 @@ def run_agent(
         # Keep newly discovered routes available for later LLM decisions.
         discovered_urls[:] = list(dict.fromkeys(discovered_urls))[:100]
         try:
-            save_reports(payload)
-            print(f"  -> Updated {RESULTS_FILE.name} and the three reports in {OUTPUT_DIR.name}/\n")
+            save_reports(payload, out_dir)
+            print(f"  -> Updated {results_file.name} and the three reports in {out_dir.name}/\n")
         except OSError as exc:
             print(f"  -> WARNING: report save failed: {exc}\n")
 
     payload["memory_counts_at_end"] = memory_counts()
-    save_reports(payload)
+    save_reports(payload, out_dir)
     total_findings = sum(
         1 for step in payload["steps"] for item in _result_items(step.get("result"))
         if item.get("kind") == "finding"
     )
     print("Autonomous test finished.")
     print(f"Actions executed: {len(payload['steps'])}; scanner findings: {total_findings}")
-    print(f"Reports written to: {OUTPUT_DIR}/")
+    print(f"Reports written to: {out_dir}/")
     for filename in ("report-engineer.md", "report-summary.md", "report-remediation-plan.md"):
         print(f"  - {filename}")
-    print(f"Full results: {RESULTS_FILE}")
+    print(f"Full results: {results_file}")
     return payload
 
 
@@ -991,6 +1031,7 @@ def run_full_scan(
     auth_header: str | None = None,
     juiceshop_auto_login: bool = False,
     max_actions: int = 500,
+    output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Deterministic, exhaustive pentest — no model chooses anything here.
 
@@ -1018,6 +1059,8 @@ def run_full_scan(
     they stay reviewable afterward via `--promote-finding`, like any finding.
     """
     target = ensure_local_url(target)
+    out_dir = Path(output_dir) if output_dir is not None else OUTPUT_DIR
+    results_file = out_dir / "agent-results.json"
     target_parts = urlsplit(target)
     if target_parts.hostname not in LOOPBACK_HOSTS:
         _confirm_authorization(target, authorized)
@@ -1079,7 +1122,7 @@ def run_full_scan(
             rationale="deterministic full scan", interactive_verify=False,
         )
         try:
-            save_reports(payload)
+            save_reports(payload, out_dir)
         except OSError as exc:
             print(f"  -> WARNING: report save failed: {exc}")
 
@@ -1177,22 +1220,22 @@ def run_full_scan(
             run_step("exploit_confirm_xss", "xsstrike", {"url": probe_url})
 
     payload["memory_counts_at_end"] = memory_counts()
-    save_reports(payload)
+    save_reports(payload, out_dir)
     total_findings = sum(
         1 for step in payload["steps"] for item in _result_items(step.get("result"))
         if item.get("kind") == "finding"
     )
     print("\nFull deterministic scan finished.")
     print(f"Actions executed: {len(payload['steps'])}; scanner findings: {total_findings}")
-    print(f"Reports written to: {OUTPUT_DIR}/")
+    print(f"Reports written to: {out_dir}/")
     for filename in ("report-engineer.md", "report-summary.md", "report-remediation-plan.md"):
         print(f"  - {filename}")
-    print(f"Full results: {RESULTS_FILE}")
+    print(f"Full results: {results_file}")
     print("Review findings and promote confirmed ones: python agent.py --promote-finding <FINDING_ID>")
     return payload
 
 
-def assess_cvss_interactive() -> None:
+def assess_cvss_interactive(output_dir: Path | None = None) -> None:
     """Let an analyst assign a real, type-level CVSS v3.1 vector interactively.
 
     Lists every distinct finding TYPE from the latest results that currently has
@@ -1202,9 +1245,7 @@ def assess_cvss_interactive() -> None:
     weakness; the resulting vector is stored in cvss_assessments.json and applies
     to every occurrence of that finding type the next time reports are built.
     """
-    if not RESULTS_FILE.is_file():
-        raise FileNotFoundError(f"Results file not found: {RESULTS_FILE}. Run a scan first.")
-    payload = json.loads(RESULTS_FILE.read_text(encoding="utf-8"))
+    payload = load_results_payload(output_dir)
     records = extract_records(payload)
     aggregated = aggregate_findings(records["findings"])
     if not aggregated:
@@ -1245,12 +1286,11 @@ def assess_cvss_interactive() -> None:
     print("Run `python agent.py --report-only` to apply it to the reports.")
 
 
-def regenerate_reports() -> None:
+def regenerate_reports(output_dir: Path | None = None) -> None:
     """Rebuild the three reports from an existing results JSON, without scanning."""
-    if not RESULTS_FILE.is_file():
-        raise FileNotFoundError(f"Results file not found: {RESULTS_FILE}. Run a scan first.")
-    payload = json.loads(RESULTS_FILE.read_text(encoding="utf-8"))
-    paths = write_all_reports(payload, OUTPUT_DIR)
+    directory = Path(output_dir) if output_dir is not None else OUTPUT_DIR
+    payload = load_results_payload(directory)
+    paths = write_all_reports(payload, directory)
     print("Regenerated reports from existing results:")
     for path in paths:
         print(f"  - {path}")

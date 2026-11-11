@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -32,7 +33,10 @@ XSSTRIKE_SCRIPT = PROJECT_DIR / "XSStrike" / "xsstrike.py"
 # Confirmed live: `commix --url ... --batch -p x` -> "Error: Type '-h' for Help!"
 # Vendoring the real tool here, invoked the same way as XSStrike, fixes this.
 COMMIX_SCRIPT = PROJECT_DIR / "Commix" / "commix.py"
-ZAP_API = "http://127.0.0.1:8080"
+# ZAP runs as a separate service. Default to localhost for the CLI/dev case;
+# the Docker/API deployment points this at the external ZAP via PENTEST_ZAP_API
+# (e.g. http://host.docker.internal:8080 or a compose service name).
+ZAP_API = os.getenv("PENTEST_ZAP_API", "http://127.0.0.1:8080").rstrip("/")
 REQUEST_TIMEOUT = 15
 ZAP_SPIDER_TIMEOUT = 180
 ZAP_AJAX_SPIDER_TIMEOUT = 180

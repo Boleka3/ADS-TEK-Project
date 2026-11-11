@@ -1,0 +1,32 @@
+# Keep the build context small and avoid shipping local state into the image.
+.git/
+.gitignore
+
+# Virtual environments
+venv/
+.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Run artifacts (regenerated at runtime, stored in volumes)
+output/
+agent_memory/
+cvss_assessments.json
+
+# Vendored tools are cloned during the build, not copied from the host
+XSStrike/
+Commix/
+
+# OS / editor noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Plans / local docs not needed in the image
+*.md
+!README.md
