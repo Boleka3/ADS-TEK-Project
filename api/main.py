@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 
 import agent
 from reporting import save_cvss_override
@@ -100,12 +101,13 @@ def _ollama_status() -> dict:
         return {"reachable": False, "host": host, "detail": str(exc)}
 
 
-@app.get("/")
-def root() -> dict:
+@app.get("/api")
+def api_info() -> dict:
     return {
         "name": "ADS-TEK Pentest Agent API",
         "docs": "/docs",
         "health": "/health",
+        "dashboard": "/",
     }
 
 
@@ -260,3 +262,9 @@ def delete_scan(job_id: str) -> MessageResponse:
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return MessageResponse(detail=f"Job {job_id} deleted.")
+
+
+# The operator dashboard (static SPA). Mounted LAST so every API route above wins;
+# unmatched paths fall through to the static files, and "/" serves index.html.
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="dashboard")

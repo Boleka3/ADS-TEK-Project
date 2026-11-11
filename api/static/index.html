@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>ADS-TEK · Agent Console</title>
+  <meta name="description" content="Operator console for the ADS-TEK autonomous penetration-testing agent." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Martian+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- Icon sprite: single-stroke line icons, one consistent weight. -->
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+    <defs>
+      <g id="i-scans"><path d="M3 5h18M3 12h18M3 19h18" /></g>
+      <g id="i-findings"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></g>
+      <g id="i-reports"><path d="M6 3h8l4 4v14H6zM14 3v4h4" /><path d="M9 12h6M9 16h6" /></g>
+      <g id="i-health"><path d="M3 12h4l2-5 4 10 2-5h6" /></g>
+      <g id="i-plus"><path d="M12 5v14M5 12h14" /></g>
+      <g id="i-close"><path d="M6 6l12 12M18 6L6 18" /></g>
+      <g id="i-check"><path d="M4 12l5 5L20 6" /></g>
+      <g id="i-stamp"><path d="M9 3h6v5l2 4H7l2-4zM4 16h16v5H4z" /></g>
+      <g id="i-chevron"><path d="M9 6l6 6-6 6" /></g>
+      <g id="i-refresh"><path d="M20 11a8 8 0 1 0-.9 4" /><path d="M20 4v7h-7" /></g>
+      <g id="i-trash"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14" /></g>
+      <g id="i-sun"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19" /></g>
+      <g id="i-moon"><path d="M20 14a8 8 0 1 1-10-10 7 7 0 0 0 10 10z" /></g>
+      <g id="i-target"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" /><path d="M12 1v3M12 20v3M1 12h3M20 12h3" /></g>
+      <g id="i-dot"><circle cx="12" cy="12" r="3.5" /></g>
+    </defs>
+  </svg>
+
+  <div class="app" id="app">
+    <!-- Instrument rail -->
+    <aside class="rail" aria-label="Primary">
+      <div class="rail__mark">
+        <span class="rail__sigil" aria-hidden="true">
+          <svg viewBox="0 0 24 24" class="ic"><use href="#i-target" /></svg>
+        </span>
+        <span class="rail__word">ADS&#8209;TEK</span>
+      </div>
+      <nav class="rail__nav" id="nav">
+        <a class="navitem" data-view="scans"    href="#/scans"><svg viewBox="0 0 24 24" class="ic"><use href="#i-scans"/></svg><span>Scans</span></a>
+        <a class="navitem" data-view="findings" href="#/findings"><svg viewBox="0 0 24 24" class="ic"><use href="#i-findings"/></svg><span>Findings</span></a>
+        <a class="navitem" data-view="reports"  href="#/reports"><svg viewBox="0 0 24 24" class="ic"><use href="#i-reports"/></svg><span>Reports</span></a>
+        <a class="navitem" data-view="health"   href="#/health"><svg viewBox="0 0 24 24" class="ic"><use href="#i-health"/></svg><span>Health</span></a>
+      </nav>
+      <div class="rail__pin" id="rail-target">
+        <div class="pin__label">Active target</div>
+        <div class="pin__value" id="pin-target-value">—</div>
+        <div class="pin__auth" id="pin-auth"></div>
+      </div>
+    </aside>
+
+    <!-- Status ledger -->
+    <header class="ledger" id="ledger">
+      <div class="ledger__scene" id="ledger-scene">
+        <span class="ledger__label">console</span>
+        <span class="ledger__read" id="ledger-view">scans</span>
+      </div>
+      <div class="ledger__gauges" id="ledger-gauges" aria-live="polite"></div>
+      <div class="ledger__tools">
+        <button class="iconbtn" id="theme-toggle" type="button" title="Toggle light / dark" aria-label="Toggle theme">
+          <svg viewBox="0 0 24 24" class="ic ic--sun"><use href="#i-sun"/></svg>
+          <svg viewBox="0 0 24 24" class="ic ic--moon"><use href="#i-moon"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Work area -->
+    <main class="work" id="work" tabindex="-1"></main>
+  </div>
+
+  <!-- New-scan dialog -->
+  <dialog class="sheet" id="scan-dialog" aria-label="New scan"></dialog>
+  <!-- Notices -->
+  <div class="notices" id="notices" aria-live="assertive"></div>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

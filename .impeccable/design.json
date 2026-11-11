@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "name": "The Lab Record",
+  "mode": "operate",
+  "seed": "seed:79a9a2aaa038c608",
+  "source": "api/static/app.css",
+  "themes": {
+    "light": {
+      "paper": "#f1f3ee", "paper-2": "#fbfbf7", "paper-sunk": "#e9ebe3", "rail": "#e7e9e1",
+      "ink": "#181b17", "ink-2": "#545f57", "ink-3": "#677069", "rule": "#d6dace", "rule-2": "#c4c9ba",
+      "accent": "#2a54cf", "accent-ink": "#1c3c95", "accent-wash": "#e4eafb",
+      "sev-critical": "#b03529", "sev-high": "#bb6016", "sev-medium": "#8c7114", "sev-low": "#3f6080", "sev-info": "#6a726b",
+      "st-completed": "#1f6b50", "st-failed": "#b03529", "verified": "#1e6b54"
+    },
+    "dark": {
+      "paper": "#15181b", "paper-2": "#1b1f22", "paper-sunk": "#101316", "rail": "#0f1215",
+      "ink": "#e8eae3", "ink-2": "#99a39b", "ink-3": "#69726c", "rule": "#292e32", "rule-2": "#394046",
+      "accent": "#5f8bf4", "accent-ink": "#9db8fb", "accent-wash": "#1a2745",
+      "sev-critical": "#e2705c", "sev-high": "#e08c3f", "sev-medium": "#ccae53", "sev-low": "#7fa3cb", "sev-info": "#9aa39c",
+      "st-completed": "#52c196", "st-failed": "#e2705c", "verified": "#4ec199"
+    }
+  },
+  "type": {
+    "ui": "Archivo",
+    "mono": "Martian Mono",
+    "monoRole": "machine voice: finding IDs, CVSS vectors, timestamps, numeric readouts, log",
+    "scaleRem": { "micro": 0.6875, "small": 0.8125, "base": 0.9375, "md": 1.0625, "lg": 1.3125, "xl": 1.625 },
+    "ratio": 1.2,
+    "numerals": "tabular-nums"
+  },
+  "space": { "base": 4, "scale": [4, 8, 12, 16, 24, 32, 48, 64], "radius": 7, "radiusSm": 4 },
+  "shadow": {
+    "1": "0 1px 2px rgba(24,27,23,.06), 0 1px 1px rgba(24,27,23,.04)",
+    "2": "0 6px 16px -6px rgba(24,27,23,.18), 0 2px 5px -2px rgba(24,27,23,.12)",
+    "pop": "0 18px 44px -18px rgba(24,27,23,.34), 0 4px 12px -6px rgba(24,27,23,.2)"
+  },
+  "motion": { "idiom": "pulse", "ease": "cubic-bezier(.16,1,.3,1)", "transitionMs": [120, 250], "reducedMotion": true },
+  "signatureMove": "run-trace: phase readout + severity tick strip + capacity bar + live log",
+  "severityMagnitude": { "critical": 100, "high": 80, "medium": 60, "low": 40, "info": 22 }
+}
