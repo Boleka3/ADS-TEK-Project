@@ -413,6 +413,25 @@ def choose_action(
     raise ValueError(f"Model failed to return a valid allowed action after {max_attempts} attempts: {last_error}")
 
 
+def _coerce_choice_index(value: Any, option_count: int) -> int | None:
+    """Parse a 1-based choice into a valid 0-based list index, or None.
+
+    Accepts an int or a numeric string (the model occasionally quotes it).
+    Anything out of range, non-numeric, or missing returns None so the caller
+    can fall back to the legacy exact-echo path before failing the step.
+    """
+    if isinstance(value, bool):  # bool is an int subclass; never a valid choice
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        number = int(value.strip())
+    else:
+        return None
+    index = number - 1  # prompt presents a 1-based list
+    return index if 0 <= index < option_count else None
+
+
 def _choose_action_once(context: str, options: list[dict[str, Any]]) -> dict[str, Any]:
     if not options:
         raise ValueError("No installed, in-scope tools have usable arguments for the current target/context.")
@@ -420,9 +439,22 @@ def _choose_action_once(context: str, options: list[dict[str, Any]]) -> dict[str
         name: config.get("description", "")
         for name, config in TOOL_CATEGORIES.items()
     }
+    # Present candidates as a NUMBERED menu and ask the model for just the
+    # number. A local 8B model (qwen3:8b) cannot reliably re-emit a long URL or
+    # a nested POST body verbatim, so the previous "copy the exact JSON back"
+    # contract failed on 3 consecutive steps constantly and tripped the loop's
+    # safe-stop at step 3-4 (confirmed in output/jobs/*/run.log). Choosing an
+    # integer is trivial and lossless, and it is strictly SAFER: the executed
+    # action is always options[choice] verbatim, so the model still cannot
+    # invent a tool, URL, parameter, or argument — it can only point at one of
+    # the pre-validated candidates this code built.
+    numbered = [
+        {"choice": position, **{key: option[key] for key in ("category", "tool", "arguments")}}
+        for position, option in enumerate(options, start=1)
+    ]
     prompt = f"""You are the decision-making component of an authorized local OWASP Juice Shop penetration-testing agent.
 
-Choose the SINGLE most useful next action based on the current context. Select one exact candidate from the allowed list. Prefer actions that use newly discovered endpoints or investigate a concrete observation. Avoid repeating equivalent coverage. Never invent tools, URLs, parameters, wordlists, arguments, or commands.
+Choose the SINGLE most useful next action based on the current context. Pick exactly one candidate from the numbered list below by its "choice" number. Prefer actions that use newly discovered endpoints or investigate a concrete observation. Avoid repeating equivalent coverage. Never invent tools, URLs, parameters, wordlists, arguments, or commands — you may only select one of the numbered candidates.
 
 Category descriptions:
 {json.dumps(category_descriptions, ensure_ascii=False)}
@@ -433,27 +465,87 @@ Tool descriptions:
 Current context (including relevant historical memory):
 {context[-12000:]}
 
-Allowed actions (each contains an exact category, tool, and argument object):
-{json.dumps(options, ensure_ascii=False)}
+Numbered candidate actions (choose one by its "choice" number):
+{json.dumps(numbered, ensure_ascii=False)}
 
-Return strict JSON only, with this shape:
-{{"category":"<allowed category>","tool":"<allowed tool>","arguments":{{}},"rationale":"<brief decision summary, maximum 300 characters>"}}
-Copy category, tool, and arguments exactly from one allowed action. The rationale must briefly explain the test objective, not expose private chain-of-thought."""
+Return strict JSON only, with this exact shape:
+{{"choice":<the integer of the chosen candidate>,"rationale":"<brief decision summary, maximum 300 characters>"}}
+The rationale must briefly explain the test objective, not expose private chain-of-thought."""
     selected = _chat_json(prompt)
+    rationale = str(selected.get("rationale", "No decision summary supplied."))[:300]
+
+    # Primary path: an index into the pre-validated list.
+    index = _coerce_choice_index(
+        selected.get("choice", selected.get("index", selected.get("selection"))), len(options)
+    )
+    if index is not None:
+        selected_action = dict(options[index])
+        selected_action["rationale"] = rationale
+        return selected_action
+
+    # Backward-compatible fallback: the model echoed a full action object
+    # instead of a number. Validate it against the allowed set exactly as before
+    # so nothing that previously worked regresses.
     category = selected.get("category")
     tool = selected.get("tool")
     arguments = selected.get("arguments")
-    rationale = selected.get("rationale", "No decision summary supplied.")
-    if not isinstance(category, str) or not isinstance(tool, str) or not isinstance(arguments, dict):
-        raise ValueError(f"Qwen returned an invalid action object: {selected!r}")
-    canonical = {"category": category, "tool": tool, "arguments": arguments}
-    key = _action_key(canonical)
-    allowed = {_action_key(option): option for option in options}
-    if key not in allowed:
-        raise ValueError("Qwen selected an action or arguments outside the allowed list. Refusing to execute it.")
-    selected_action = dict(allowed[key])
-    selected_action["rationale"] = str(rationale)[:300]
-    return selected_action
+    if isinstance(category, str) and isinstance(tool, str) and isinstance(arguments, dict):
+        key = _action_key({"category": category, "tool": tool, "arguments": arguments})
+        allowed = {_action_key(option): option for option in options}
+        if key in allowed:
+            selected_action = dict(allowed[key])
+            selected_action["rationale"] = rationale
+            return selected_action
+
+    raise ValueError(f"Qwen did not return a valid choice from the allowed list: {selected!r}")
+
+
+# Category priority for the deterministic fallback used when the model cannot
+# return a valid choice. Ordered so a fallback step still does something useful:
+# first expand the surface (crawl/param/content discovery), then scan, then try
+# the exploit-confirm tools, with cheap recon/port scans last. Any category not
+# listed sorts after these.
+_FALLBACK_CATEGORY_PRIORITY = (
+    "crawl",
+    "param_discovery",
+    "directory_discovery",
+    "vuln_scan",
+    "deep_scan",
+    "exploit_confirm_sqli",
+    "exploit_confirm_xss",
+    "exploit_confirm_cmdi",
+    "port_scan",
+    "recon",
+)
+
+
+def _fallback_action(options: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick a deterministic, pre-validated action when the model will not choose.
+
+    Every entry in `options` was built and validated by build_action_options, so
+    any of them is safe to run; this just prefers the most useful untested one by
+    category so a fallback step advances real coverage instead of stalling the
+    whole scan. Returns None only when there is nothing to run at all.
+    """
+    if not options:
+        return None
+
+    def rank(option: dict[str, Any]) -> tuple[int, str, str]:
+        category = str(option.get("category", ""))
+        position = (
+            _FALLBACK_CATEGORY_PRIORITY.index(category)
+            if category in _FALLBACK_CATEGORY_PRIORITY
+            else len(_FALLBACK_CATEGORY_PRIORITY)
+        )
+        return position, category, str(option.get("tool", ""))
+
+    chosen = dict(min(options, key=rank))
+    chosen["rationale"] = (
+        "Deterministic fallback: the model did not return a valid choice, so the "
+        "highest-priority untested in-scope action was selected to keep the scan "
+        "making real progress rather than ending early with no findings."
+    )
+    return chosen
 
 
 def _result_items(result: Any) -> list[dict[str, Any]]:
@@ -961,7 +1053,6 @@ def run_agent(
     print(f"Memory at start: {payload['memory_counts_at_start']}")
     print("Historical memory matches are added to Qwen's next decision context.\n")
 
-    invalid_selection_count = 0
     for step_number in range(1, max_steps + 1):
         options = build_action_options(target, discovered_urls, availability, used_actions)
         if not options:
@@ -971,14 +1062,19 @@ def run_agent(
         try:
             action = choose_action(context, options)
         except Exception as exc:
-            invalid_selection_count += 1
-            print(f"[Step {step_number}] Selection error: {exc}")
-            if invalid_selection_count >= 3:
-                print("Model failed to return a valid allowed action on 3 consecutive steps. Stopping safely.")
+            # The model failed to return a valid choice. The old behavior burned
+            # the step and, after 3 such failures in a row, stopped the whole
+            # run "safely" — which in practice left a stale, empty, prematurely
+            # "finished" scan (confirmed in output/jobs/*/run.log: real runs
+            # ended at step 3-4 with few or no findings). Instead, fall back to a
+            # deterministic, pre-validated, in-scope action so coverage keeps
+            # advancing. `options` is non-empty here, so a fallback always exists.
+            action = _fallback_action(options)
+            if action is None:  # defensive; unreachable while options is non-empty
+                print(f"[Step {step_number}] Selection failed and no fallback action was available: {exc}. Stopping.")
                 break
-            continue
-
-        invalid_selection_count = 0
+            print(f"[Step {step_number}] Model selection failed ({exc}); using deterministic fallback: "
+                  f"{action['category']}/{action['tool']}.")
         used_actions.add(_action_key(action))
         category = action["category"]
         tool_name = action["tool"]

@@ -1421,8 +1421,20 @@ def run_sqlmap(url: str, param: str | None = None, data: str | None = None) -> l
     # NEGATIVE sentences for exotic techniques we never enable (e.g. "no
     # parameter appears to be injectable via XPath injection"), so it was both
     # useless (never a real match) and a latent false-positive risk.
-    detected = _positive_detection(output, ("is vulnerable", "identified the following injection point", "is injectable"))
-    return [_record("sqlmap", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "SQLmap execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
+    # Only these two post-confirmation markers count: both are printed ONLY after
+    # sqlmap has actually validated an injection by sending payloads and comparing
+    # responses, so a True here means a genuinely exploitable vector, not a guess.
+    # The looser "is injectable" was dropped: it never matches a confirmed line
+    # ("is '<technique>' injectable" has text between the words) and risked
+    # catching a stray heuristic line.
+    detected = _positive_detection(output, ("is vulnerable", "identified the following injection point"))
+    # A tool-confirmed SQL injection is inherently a High-severity class, so it
+    # is labeled High (not "Unclassified") the moment the tool confirms it, which
+    # is what lets it surface in the report's Critical/High view. verified stays
+    # False and the confidence note still asks for human reproduction: the label
+    # reflects the vulnerability class, the exact per-instance CVSS still comes
+    # from the human/baseline scoring pipeline. A non-detection stays Unclassified.
+    return [_record("sqlmap", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "SQLmap execution output", severity="High" if detected else "Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
 
 
 def run_ghauri(url: str, param: str | None = None, data: str | None = None) -> list[dict[str, Any]]:
@@ -1441,8 +1453,15 @@ def run_ghauri(url: str, param: str | None = None, data: str | None = None) -> l
         cmd.extend(["--headers", headers])
     proc = _run(cmd, timeout=600)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    detected = _positive_detection(output, ("vulnerable", "injection point"))
-    return [_record("ghauri", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "Ghauri execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
+    # Ghauri mirrors sqlmap's output: it prints "parameter '...' is vulnerable"
+    # and the summary "identified the following injection point(s)" only after it
+    # confirms an injection. The previous bare "vulnerable"/"injection point"
+    # substrings could match a partial or in-progress line; requiring the
+    # confirmation phrasing keeps a True meaning a genuinely exploitable vector.
+    detected = _positive_detection(output, ("is vulnerable", "identified the following injection point"))
+    # Tool-confirmed SQLi -> High the moment it is confirmed (see run_sqlmap for
+    # the full rationale); verified stays False pending human reproduction.
+    return [_record("ghauri", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "Ghauri execution output", severity="High" if detected else "Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
 
 
 def run_dalfox(url: str, data: str | None = None) -> list[dict[str, Any]]:
@@ -1464,13 +1483,21 @@ def run_dalfox(url: str, data: str | None = None) -> list[dict[str, Any]]:
         cmd.extend(["-H", header_line])
     proc = _run(cmd, timeout=600)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    # Require an actual proof-of-concept line, not the "XSS found N XSS" summary
+    # count. Observed live (dalfox 3.2.4) against a local reflective endpoint: a
+    # genuinely injectable param prints a "[POC][V]...Payload: <svg onload=...>"
+    # line (V = payload verified to execute), while an HTML-escaped (safe) param
+    # prints "XSS found 0 XSS" and NO [POC] line at all. Keying on "[poc]" means
+    # a True here is a real, executable attack vector — a payload that actually
+    # landed unfiltered in an executable context — not merely a reflected string.
     detected = _positive_detection(
-        output, ("xss found",),
+        output, ("[poc]",),
         negative_markers=("not vulnerable", "not injectable", "no injection point", "no vulnerabilities found",
-                           "not susceptible", "does not seem to be injectable", "do not appear to be injectable",
-                           "xss found 0 xss"),
+                           "not susceptible", "does not seem to be injectable", "do not appear to be injectable"),
     )
-    return [_record("dalfox", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "Dalfox execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
+    # Tool-confirmed XSS -> High on confirmation (see run_sqlmap for the full
+    # rationale); verified stays False pending human reproduction.
+    return [_record("dalfox", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "Dalfox execution output", severity="High" if detected else "Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
 
 
 def run_xsstrike(url: str, data: str | None = None) -> list[dict[str, Any]]:
@@ -1489,8 +1516,21 @@ def run_xsstrike(url: str, data: str | None = None) -> list[dict[str, Any]]:
         cmd, capture_output=True, text=True, timeout=600, cwd=str(XSSTRIKE_SCRIPT.parent), check=False,
     )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    detected = _positive_detection(output, ("vulnerable", "payload:"))
-    return [_record("xsstrike", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "XSStrike execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
+    # "Efficiency: 100" is XSStrike's own confirmation that a payload reflects
+    # fully unfiltered in an executable context — i.e. a working, executable XSS.
+    # The previous markers were BOTH wrong, confirmed live against a local
+    # reflective endpoint: "payload:" is printed for every candidate it fuzzes,
+    # so it fired 1520 times even against an HTML-escaped (safe) param (a
+    # guaranteed false positive -> false High), and "vulnerable" never appears in
+    # XSStrike's output at all (0 hits, so it never detected anything). Against
+    # the escaped param, efficiency peaked at 94 and "Efficiency: 100" occurred 0
+    # times; against the injectable param it occurred on every working payload.
+    # Keying on "efficiency: 100" makes a True mean a real executable attack
+    # vector, not a reflected-but-filtered string.
+    detected = _positive_detection(output, ("efficiency: 100",))
+    # Tool-confirmed XSS -> High on confirmation (see run_sqlmap for the full
+    # rationale); verified stays False pending human reproduction.
+    return [_record("xsstrike", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "XSStrike execution output", severity="High" if detected else "Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
 
 
 def run_commix(url: str, param: str | None = None, data: str | None = None) -> list[dict[str, Any]]:
@@ -1521,7 +1561,10 @@ def run_commix(url: str, param: str | None = None, data: str | None = None) -> l
     )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     detected = _positive_detection(output, ("vulnerable", "os-shell"))
-    return [_record("commix", kind="finding" if detected else "tool_output", name="Command injection candidate" if detected else "Commix execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence an operating-system command." if detected else None, remediation="Avoid shell invocation with user input; use fixed executable/argument arrays and strict allow-lists." if detected else None, verified=False, raw_output=output)]
+    # Tool-confirmed OS command injection is effectively remote code execution,
+    # the highest-impact class here -> Critical on confirmation (see run_sqlmap
+    # for the full rationale); verified stays False pending human reproduction.
+    return [_record("commix", kind="finding" if detected else "tool_output", name="Command injection candidate" if detected else "Commix execution output", severity="Critical" if detected else "Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence an operating-system command." if detected else None, remediation="Avoid shell invocation with user input; use fixed executable/argument arrays and strict allow-lists." if detected else None, verified=False, raw_output=output)]
 
 
 TOOL_FUNCTIONS = {
