@@ -22,3 +22,4 @@ agent_memory/
 *.swp
 .idea/
 .vscode/
+/Commix
