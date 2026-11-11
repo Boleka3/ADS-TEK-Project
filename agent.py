@@ -16,7 +16,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
     ollama = importlib.import_module("ollama")
@@ -35,9 +35,14 @@ from tools_registry import (
     TOOL_CATEGORIES,
     TOOL_DESCRIPTIONS,
     TOOL_FUNCTIONS,
+    build_json_body,
+    discover_forms,
+    discover_known_post_endpoints_juiceshop,
     ensure_local_url,
     is_valid_discovered_url,
+    register_and_login_juiceshop,
     resolve_wordlist,
+    set_auth_header,
     tool_availability,
     validate_registry,
     validate_tool_arguments,
@@ -56,7 +61,6 @@ RESULTS_FILE = OUTPUT_DIR / "agent-results.json"
 # for loopback targets because localhost has no meaningful subdomain surface.
 LOCAL_DISABLED_TOOLS = {"subfinder", "amass", "assetfinder"}
 MAX_ACTION_OPTIONS = 50
-MAX_CRAWLER_TARGETS_PER_TOOL = 5
 
 
 def utc_now() -> str:
@@ -110,19 +114,67 @@ def _chat_json(prompt: str) -> dict[str, Any]:
     return parsed
 
 
+# Parameters consumed entirely by a transport-layer library (Engine.IO/Socket.IO)
+# before any application code runs. Testing these for SQLi/XSS/CMDi is always a
+# dead end, for any model: confirmed live — sqlmap's own verdict was "does not
+# seem to be injectable" on every one, because there is no app code behind them
+# to be injectable. Socket.IO also appends a fresh random `t=` value to every
+# request, which defeats the step-level dedup guard and lets the same dead-end
+# test look "new" indefinitely, burning the whole step budget on nothing.
+_PROTOCOL_RESERVED_PARAMS = {"eio", "transport", "sid", "t", "b64", "j"}
+
+
 def _extract_query_params(url: str) -> list[str]:
     parsed = urlsplit(url)
+    # The entire /socket.io/ endpoint is Engine.IO/Socket.IO's own transport
+    # handshake, not application code; no query parameter on it is ever a valid
+    # SQLi/XSS/CMDi test target, so it is excluded outright rather than per-param.
+    if parsed.path.rstrip("/").endswith("/socket.io"):
+        return []
     # Only server-side query parameters are eligible for SQLi/command-injection
     # tools. Query text inside an SPA fragment is not sent in the HTTP request.
-    return sorted(parse_qs(parsed.query, keep_blank_values=True))
+    params = sorted(parse_qs(parsed.query, keep_blank_values=True))
+    return [param for param in params if param.lower() not in _PROTOCOL_RESERVED_PARAMS]
 
 
 def _same_local_origin(url: str, target: str) -> bool:
     return is_valid_discovered_url(url, target)
 
 
-def _scan_urls(target: str, discovered_urls: list[str]) -> list[str]:
-    """Keep only clean same-origin application routes; ignore static assets."""
+# Substituted for any blank discovered query value before exploit-confirm tools
+# run. Confirmed live: sqlmap's own log on an untouched blank value says
+# "provided value for parameter 'q' is empty. Please, always use only valid
+# parameter values so sqlmap could be able to run properly" and its own
+# heuristic concluded "might not be SQL injectable" from that degenerate input
+# — an app-breaking vulnerability can be missed purely because the discovered
+# URL's value was blank, independent of which model is choosing actions.
+_PROBE_VALUE = "ag3ntpr0b3"
+
+
+def _fill_blank_query_values(url: str) -> str:
+    """Replace every blank query-parameter value with a safe, non-empty probe.
+
+    Parameter NAMES are untouched (so `validate_tool_arguments`'s "was this
+    parameter actually observed" check still passes); only an empty VALUE is
+    replaced, giving SQLi/XSS/CMDi tools a real baseline to test against
+    instead of an empty one their own heuristics flag as unreliable.
+    """
+    parts = urlsplit(url)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    filled = [(key, value if value else _PROBE_VALUE) for key, value in pairs]
+    if filled == pairs:
+        return url
+    new_query = urlencode(filled)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def _scan_urls(target: str, discovered_urls: list[str], limit: int | None = 30) -> list[str]:
+    """Keep only clean same-origin application routes; ignore static assets.
+
+    `limit` bounds the exploratory (LLM-driven) mode's prompt size; full-scan
+    passes `limit=None` for genuinely exhaustive coverage of every discovered
+    route, not just the first 30.
+    """
     candidates = [target]
     for url in discovered_urls:
         if not _same_local_origin(url, target):
@@ -131,7 +183,8 @@ def _scan_urls(target: str, discovered_urls: list[str]) -> list[str]:
         if path.endswith((".js", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".woff", ".woff2", ".ico")):
             continue
         candidates.append(url)
-    return list(dict.fromkeys(candidates))[:30]
+    deduplicated = list(dict.fromkeys(candidates))
+    return deduplicated[:limit] if limit is not None else deduplicated
 
 
 def _proportional_action_cap(
@@ -183,6 +236,44 @@ def _proportional_action_cap(
     return selected
 
 
+# Cache of discover_forms() results per URL, since build_action_options runs
+# once per step and would otherwise re-fetch and re-parse the same pages for
+# forms on every single call. Cleared implicitly per process (a fresh run).
+_FORM_DISCOVERY_CACHE: dict[str, list[dict[str, Any]]] = {}
+MAX_FORM_DISCOVERY_PAGES_PER_CALL = 8
+
+
+def _discover_post_endpoints(target: str, scan_urls: list[str], host: str) -> list[dict[str, Any]]:
+    """POST endpoints + field names from two sources (see tools_registry.py's
+    discover_forms/discover_known_post_endpoints_juiceshop docstrings for why
+    both exist): real <form> parsing for any target, plus a small, explicitly
+    Juice-Shop-only known-endpoint table, offered only for that exact target.
+    """
+    endpoints: list[dict[str, Any]] = []
+    checked = 0
+    for url in scan_urls:
+        if url not in _FORM_DISCOVERY_CACHE:
+            if checked >= MAX_FORM_DISCOVERY_PAGES_PER_CALL:
+                continue
+            checked += 1
+            try:
+                _FORM_DISCOVERY_CACHE[url] = discover_forms(url)
+            except Exception:
+                _FORM_DISCOVERY_CACHE[url] = []
+        endpoints.extend(_FORM_DISCOVERY_CACHE[url])
+    if host in LOOPBACK_HOSTS:
+        endpoints.extend(discover_known_post_endpoints_juiceshop(target))
+    # De-duplicate by (url, sorted field names).
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+    unique: list[dict[str, Any]] = []
+    for endpoint in endpoints:
+        key = (endpoint["url"], tuple(sorted(endpoint["fields"])))
+        if key not in seen:
+            seen.add(key)
+            unique.append(endpoint)
+    return unique
+
+
 def build_action_options(
     target: str,
     discovered_urls: list[str],
@@ -192,14 +283,33 @@ def build_action_options(
     """Create a bounded, category-balanced list of exact candidate actions."""
     parsed_target = urlsplit(target)
     host = parsed_target.hostname or "127.0.0.1"
-    scan_urls = _scan_urls(target, discovered_urls)
+    # Subdomain recon is meaningless for a loopback target (no real subdomain
+    # surface) but genuinely useful once the target is a real, authorized
+    # company domain, so it is only disabled in the loopback case.
+    disabled_tools = LOCAL_DISABLED_TOOLS if host in LOOPBACK_HOSTS else set()
+    # limit=100 matches the cap already applied to discovered_urls upstream (see
+    # run_agent), not the old default of 30 — see the per-tool loops below for
+    # why: without this, and without removing their own [:N] head-slices, a
+    # tool's candidates were capped to the SAME first few URLs/params on every
+    # call forever once those were used, however many steps were given (used_
+    # actions filtered them out, but the hardcoded slice never reached further
+    # down the list) — confirmed live: sqlmap/dalfox kept retesting the same
+    # couple of endpoints across entire runs while dozens of other discovered
+    # routes were never offered at all. Removing the slices lets `add()`'s
+    # existing used_actions check do the rotating naturally: each call's "first
+    # K" of a category is automatically "first K of the NOT-YET-USED ones",
+    # since a used candidate is simply absent from the list from then on. The
+    # model still chooses and reasons over real options every step; it just now
+    # actually gets shown the rest of them as earlier ones are tried.
+    scan_urls = _scan_urls(target, discovered_urls, limit=100)
     parameterized_urls = [(url, _extract_query_params(url)) for url in scan_urls]
     parameterized_urls = [(url, params) for url, params in parameterized_urls if params]
+    post_endpoints = _discover_post_endpoints(target, scan_urls, host)
     options_by_category: dict[str, list[dict[str, Any]]] = {}
 
     def add(category: str, tool: str, arguments: dict[str, Any]) -> None:
         available, _ = availability.get(tool, (False, "availability not checked"))
-        if not available or tool in LOCAL_DISABLED_TOOLS:
+        if not available or tool in disabled_tools:
             return
         action = {"category": category, "tool": tool, "arguments": arguments}
         key = json.dumps(action, sort_keys=True, separators=(",", ":"))
@@ -208,16 +318,20 @@ def build_action_options(
 
     for category, config in TOOL_CATEGORIES.items():
         for tool in config.get("tools", []):
-            if tool in LOCAL_DISABLED_TOOLS:
+            if tool in disabled_tools:
                 continue
-            if tool == "naabu":
+            if tool in {"subfinder", "amass", "assetfinder"}:
+                add(category, tool, {"domain": host})
+            elif tool == "naabu":
                 add(category, tool, {"hosts": [host]})
             elif tool == "nmap":
                 add(category, tool, {"host": host})
             elif tool in {"katana", "hakrawler"}:
-                # Re-crawl a bounded set of newly discovered same-origin routes,
-                # rather than spending the crawler's only action on the root.
-                for candidate_url in scan_urls[:MAX_CRAWLER_TARGETS_PER_TOOL]:
+                # Offer every discovered route, not just the first few — see the
+                # scan_urls comment above for why that head-slice was a bug, not
+                # a feature. used_actions still prevents re-offering an exact
+                # (tool, url) pair already tried.
+                for candidate_url in scan_urls:
                     add(category, tool, {"url": candidate_url})
             elif tool == "arjun":
                 # Hunt for hidden parameters on discovered app routes so the
@@ -232,7 +346,7 @@ def build_action_options(
                 non_root_urls = [url for url in scan_urls if url != target]
                 api_like = [url for url in non_root_urls if "/rest/" in url or "/api/" in url]
                 other = [url for url in non_root_urls if url not in api_like]
-                for candidate_url in (api_like + other)[:MAX_CRAWLER_TARGETS_PER_TOOL]:
+                for candidate_url in api_like + other:
                     add(category, tool, {"url": candidate_url})
             elif tool in {"ffuf", "gobuster"}:
                 try:
@@ -241,15 +355,26 @@ def build_action_options(
                     continue
                 add(category, tool, {"url": target, "wordlist": wordlist})
             elif tool in {"nuclei", "nikto", "zap"}:
-                for candidate_url in scan_urls[:3]:
+                for candidate_url in scan_urls:
                     add(category, tool, {"url": candidate_url})
             elif tool in {"sqlmap", "ghauri", "commix"}:
-                for candidate_url, params in parameterized_urls[:4]:
-                    for parameter in params[:3]:
-                        add(category, tool, {"url": candidate_url, "param": parameter})
+                for candidate_url, params in parameterized_urls:
+                    probe_url = _fill_blank_query_values(candidate_url)
+                    for parameter in params:
+                        add(category, tool, {"url": probe_url, "param": parameter})
+                # POST-body variant: anything a form submits is otherwise
+                # completely invisible to these tools (they only ever tested
+                # the URL query string) — this is the login/comment/registration
+                # field case, not a GET parameter.
+                for endpoint in post_endpoints:
+                    body = build_json_body(endpoint["fields"])
+                    for field in endpoint["fields"]:
+                        add(category, tool, {"url": endpoint["url"], "param": field, "data": body})
             elif tool in {"dalfox", "xsstrike"}:
-                for candidate_url, _params in parameterized_urls[:4]:
-                    add(category, tool, {"url": candidate_url})
+                for candidate_url, _params in parameterized_urls:
+                    add(category, tool, {"url": _fill_blank_query_values(candidate_url)})
+                for endpoint in post_endpoints:
+                    add(category, tool, {"url": endpoint["url"], "data": build_json_body(endpoint["fields"])})
 
     return _proportional_action_cap(options_by_category, MAX_ACTION_OPTIONS)
 
@@ -526,9 +651,6 @@ def promote_finding_from_report(finding_id: str) -> None:
         raise FileNotFoundError(f"Results file not found: {RESULTS_FILE}")
     payload = json.loads(RESULTS_FILE.read_text(encoding="utf-8"))
     target = ensure_local_url(str(payload.get("target") or ""))
-    target_parts = urlsplit(target)
-    if target_parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError("Promotion is restricted to findings from the local Juice Shop report.")
 
     selected: dict[str, Any] | None = None
     for step in payload.get("steps", []):
@@ -610,11 +732,142 @@ def promote_finding_from_report(finding_id: str) -> None:
     print(f"Finding {finding_id} promoted to verified ChromaDB memory and report updated.")
 
 
-def run_agent(target: str = DEFAULT_TARGET, max_steps: int = 10) -> dict[str, Any]:
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _confirm_authorization(target: str, authorized: bool) -> None:
+    """Require an explicit, typed authorization before attacking a real host.
+
+    Juice Shop needs no confirmation: it is a deliberately vulnerable local lab
+    with no real owner to harm. Any other host gets no such free pass, so this
+    step exists specifically for a real, company-owned target. --authorized
+    skips the interactive prompt for scripted/CI use, but the operator still
+    had to explicitly pass it; nothing proceeds silently by default.
+    """
+    if authorized:
+        print(f"Authorization confirmed via --authorized for target: {target}")
+        return
+    print(
+        "\n*** NON-LOCAL TARGET — AUTHORIZATION REQUIRED ***\n"
+        f"Target: {target}\n"
+        "This will run active security tools (crawlers, fuzzers, and, if selected,\n"
+        "SQLi/XSS/command-injection exploit attempts) against this host.\n"
+        "Only proceed if you own this system or have explicit written authorization\n"
+        "to test it. Unauthorized scanning/exploitation may be illegal.\n"
+    )
+    try:
+        answer = input('Type "I CONFIRM AUTHORIZATION" exactly to proceed: ').strip()
+    except EOFError:
+        answer = ""
+    if answer != "I CONFIRM AUTHORIZATION":
+        raise PermissionError(
+            "Authorization not confirmed; refusing to run against a non-local target. "
+            "Re-run interactively and type the exact phrase, or pass --authorized "
+            "once you have confirmed you are permitted to test this host."
+        )
+
+
+def _execute_tool_step(
+    step_number: int,
+    category: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    target: str,
+    discovered_urls: list[str],
+    payload: dict[str, Any],
+    rationale: str = "",
+    interactive_verify: bool = True,
+) -> list[str]:
+    """Run one tool call, process its results into memory, and record the step.
+
+    Shared by both run_agent (LLM-chosen steps) and run_full_scan (every step
+    pre-decided deterministically), so memory writes, discovered-URL tracking,
+    and the human-verification trigger behave identically in both modes.
+    `interactive_verify=False` (full-scan) never blocks on input: a full sweep
+    can run hundreds of exploit-confirm combinations unattended, and findings
+    stay reviewable afterward via --promote-finding, exactly like any other
+    unreviewed finding.
+    Mutates `discovered_urls` and `payload["steps"]` in place; returns the
+    memory-context blocks for this step (used by the LLM-driven caller only).
+    """
+    error_message = None
+    try:
+        validate_tool_arguments(tool_name, arguments, target)
+        result = TOOL_FUNCTIONS[tool_name](**arguments)
+    except Exception as exc:
+        result = None
+        error_message = f"{type(exc).__name__}: {exc}"
+
+    step_record = {
+        "step": step_number,
+        "category": category,
+        "tool": tool_name,
+        "arguments": arguments,
+        "rationale": rationale,
+        "error": error_message,
+        "result": result,
+        "completed_at": utc_now(),
+    }
+    payload["steps"].append(step_record)
+
+    memory_context_blocks: list[str] = []
+    if error_message:
+        print(f"  -> ERROR: {error_message}")
+        return memory_context_blocks
+
+    items = _result_items(result)
+    for item in items:
+        enrich_scoring(item)
+        # Keep same-origin routes available for subsequent actions.
+        if item.get("url") and is_valid_discovered_url(item["url"], target):
+            discovered_urls.append(str(item["url"]))
+        if item.get("kind") == "finding":
+            description = _finding_description(item)
+            finding_id = make_finding_id(
+                target=target,
+                tool=str(item.get("tool") or tool_name),
+                description=str(item.get("name") or description),
+                url=item.get("url"),
+                parameter=item.get("parameter"),
+            )
+            # Retrieve before upserting the current record, so the agent
+            # sees prior cases rather than immediately matching itself.
+            similar = _memory_matches(description, exclude_ids={finding_id})
+            if similar:
+                item["similar_past_findings"] = similar
+            try:
+                _store_observed_finding(item, target)
+            except Exception as memory_exc:
+                print(f"  -> Observed-memory write warning: {memory_exc}")
+
+            if interactive_verify and category.startswith("exploit_confirm_"):
+                _human_verify_and_store(item, target, matches=similar)
+
+            if similar:
+                memory_context_blocks.append(
+                    "Historical memory relevant to "
+                    f"{item.get('name') or 'this finding'}:\n"
+                    + _format_memory_context(similar)
+                )
+
+    finding_count = sum(1 for item in items if item.get("kind") == "finding")
+    print(f"  -> Returned {len(items)} structured item(s), {finding_count} finding(s).")
+    if memory_context_blocks:
+        print("  -> Relevant historical memory found for this step.")
+    return memory_context_blocks
+
+
+def run_agent(
+    target: str = DEFAULT_TARGET,
+    max_steps: int = 10,
+    authorized: bool = False,
+    auth_header: str | None = None,
+    juiceshop_auto_login: bool = False,
+) -> dict[str, Any]:
     target = ensure_local_url(target)
     target_parts = urlsplit(target)
-    if target_parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError("This build is restricted to the local Juice Shop instance.")
+    if target_parts.hostname not in LOOPBACK_HOSTS:
+        _confirm_authorization(target, authorized)
 
     registry_issues = validate_registry()
     if registry_issues:
@@ -629,6 +882,24 @@ def run_agent(target: str = DEFAULT_TARGET, max_steps: int = 10) -> dict[str, An
     import requests
     response = requests.get(target, timeout=10)
     response.raise_for_status()
+
+    # Authenticated testing: without this, every tool only ever sees the small,
+    # unauthenticated surface of the app. Confirmed live on Juice Shop: GET
+    # /rest/basket/6 returns 401 with no header, 200 with real data with one.
+    if auth_header:
+        set_auth_header(auth_header)
+        print(f"Authentication: using the supplied --auth-header for every tool call.")
+    elif juiceshop_auto_login:
+        token_header = register_and_login_juiceshop(target)
+        if token_header:
+            set_auth_header(token_header)
+            print("Authentication: registered a throwaway Juice Shop account and logged in; "
+                  "every tool call now carries that session.")
+        else:
+            print("Authentication: Juice Shop auto-login failed; continuing unauthenticated.")
+    else:
+        print("Authentication: none supplied; tools will only see the unauthenticated surface "
+              "(pass --auth-header or --juiceshop-auto-login to test behind a login).")
 
     started_at = utc_now()
     payload: dict[str, Any] = {
@@ -677,75 +948,18 @@ def run_agent(target: str = DEFAULT_TARGET, max_steps: int = 10) -> dict[str, An
         print(f"[Step {step_number}] Arguments: {json.dumps(arguments, ensure_ascii=False)}")
         print(f"[Step {step_number}] Decision summary: {action.get('rationale', 'Not supplied')}")
 
-        error_message = None
-        try:
-            validate_tool_arguments(tool_name, arguments, target)
-            result = TOOL_FUNCTIONS[tool_name](**arguments)
-        except Exception as exc:
-            result = None
-            error_message = f"{type(exc).__name__}: {exc}"
-
-        step_record = {
-            "step": step_number,
-            "category": category,
-            "tool": tool_name,
-            "arguments": arguments,
-            "rationale": action.get("rationale", ""),
-            "error": error_message,
-            "result": result,
-            "completed_at": utc_now(),
-        }
-        payload["steps"].append(step_record)
-
-        if error_message:
-            print(f"  -> ERROR: {error_message}")
-        else:
-            items = _result_items(result)
-            memory_context_blocks: list[str] = []
-            for item in items:
-                enrich_scoring(item)
-                # Keep same-origin routes available for subsequent actions.
-                if item.get("url") and is_valid_discovered_url(item["url"], target):
-                    discovered_urls.append(str(item["url"]))
-                if item.get("kind") == "finding":
-                    description = _finding_description(item)
-                    finding_id = make_finding_id(
-                        target=target,
-                        tool=str(item.get("tool") or tool_name),
-                        description=str(item.get("name") or description),
-                        url=item.get("url"),
-                        parameter=item.get("parameter"),
-                    )
-                    # Retrieve before upserting the current record, so the agent
-                    # sees prior cases rather than immediately matching itself.
-                    similar = _memory_matches(description, exclude_ids={finding_id})
-                    if similar:
-                        item["similar_past_findings"] = similar
-                    try:
-                        _store_observed_finding(item, target)
-                    except Exception as memory_exc:
-                        print(f"  -> Observed-memory write warning: {memory_exc}")
-
-                    if category.startswith("exploit_confirm_"):
-                        _human_verify_and_store(item, target, matches=similar)
-
-                    if similar:
-                        memory_context_blocks.append(
-                            "Historical memory relevant to "
-                            f"{item.get('name') or 'this finding'}:\n"
-                            + _format_memory_context(similar)
-                        )
-
-            finding_count = sum(1 for item in items if item.get("kind") == "finding")
-            print(f"  -> Returned {len(items)} structured item(s), {finding_count} finding(s).")
-            if memory_context_blocks:
-                print("  -> Relevant historical memory will inform Qwen's next decision.")
+        memory_context_blocks = _execute_tool_step(
+            step_number, category, tool_name, arguments, target, discovered_urls, payload,
+            rationale=action.get("rationale", ""), interactive_verify=True,
+        )
+        error_message = payload["steps"][-1].get("error")
+        result = payload["steps"][-1].get("result")
 
         context += "\n" + _summarise_step(tool_name, result, error_message)
         if not error_message and memory_context_blocks:
             context += "\n\nRELEVANT HISTORICAL MEMORY:\n" + "\n\n".join(memory_context_blocks)
         # Keep newly discovered routes available for later LLM decisions.
-        discovered_urls = list(dict.fromkeys(discovered_urls))[:100]
+        discovered_urls[:] = list(dict.fromkeys(discovered_urls))[:100]
         try:
             save_reports(payload)
             print(f"  -> Updated {RESULTS_FILE.name} and the three reports in {OUTPUT_DIR.name}/\n")
@@ -764,6 +978,217 @@ def run_agent(target: str = DEFAULT_TARGET, max_steps: int = 10) -> dict[str, An
     for filename in ("report-engineer.md", "report-summary.md", "report-remediation-plan.md"):
         print(f"  - {filename}")
     print(f"Full results: {RESULTS_FILE}")
+    return payload
+
+
+MAX_CRAWL_ROUTES_SAFETY_CAP = 200  # hard ceiling against pathological crawl growth
+MAX_CRAWL_ROUNDS = 6
+
+
+def run_full_scan(
+    target: str = DEFAULT_TARGET,
+    authorized: bool = False,
+    auth_header: str | None = None,
+    juiceshop_auto_login: bool = False,
+    max_actions: int = 500,
+) -> dict[str, Any]:
+    """Deterministic, exhaustive pentest — no model chooses anything here.
+
+    A real pentester given full scope systematically covers everything rather
+    than hoping a single sampled action finds the right thing; this mirrors
+    that discipline instead of depending on an LLM's step-by-step judgment
+    (which repeatedly, confirmed live, wasted most of a small step budget on
+    redundant re-crawls and never reached the tools that actually find things).
+
+    Phases, each run to genuine completion, not a small sample:
+      1. Recon         - port scan; subdomain enum if the target is a real domain.
+      2. Crawl          - katana + hakrawler, repeated on newly discovered routes
+                          until no new same-origin route appears (fixed point).
+      3. Param/content  - arjun on every discovered non-root route; ffuf + gobuster.
+      4. Vuln scan      - nuclei on every discovered route; nikto on the host.
+      5. Deep scan      - ZAP spider + active scan (authenticated, if configured).
+      6. Exploit confirm - sqlmap/ghauri/dalfox/xsstrike/commix against EVERY
+                          discovered (url, parameter) pair, not a capped sample.
+
+    `max_actions` is a hard safety ceiling against runaway crawling, not a
+    budget this mode tries to live within: a small app finishes in well under
+    it, and reports save after every single action, so stopping early (Ctrl+C)
+    never loses anything already found. Exploit-confirm findings are never
+    interactively blocked on — a full sweep can be hundreds of combinations —
+    they stay reviewable afterward via `--promote-finding`, like any finding.
+    """
+    target = ensure_local_url(target)
+    target_parts = urlsplit(target)
+    if target_parts.hostname not in LOOPBACK_HOSTS:
+        _confirm_authorization(target, authorized)
+
+    registry_issues = validate_registry()
+    if registry_issues:
+        raise RuntimeError("Tool registry problems:\n- " + "\n- ".join(registry_issues))
+
+    availability = tool_availability()
+    print("Tool availability:")
+    for name, (ok, detail) in availability.items():
+        print(f"  [{'OK' if ok else 'MISSING'}] {name}: {detail}")
+
+    def available(tool: str) -> bool:
+        ok, _ = availability.get(tool, (False, ""))
+        return ok
+
+    import requests
+    response = requests.get(target, timeout=10)
+    response.raise_for_status()
+
+    if auth_header:
+        set_auth_header(auth_header)
+        print("Authentication: using the supplied --auth-header for every tool call.")
+    elif juiceshop_auto_login:
+        token_header = register_and_login_juiceshop(target)
+        if token_header:
+            set_auth_header(token_header)
+            print("Authentication: registered a throwaway Juice Shop account and logged in; "
+                  "every tool call now carries that session.")
+        else:
+            print("Authentication: Juice Shop auto-login failed; continuing unauthenticated.")
+    else:
+        print("Authentication: none supplied; tools will only see the unauthenticated surface "
+              "(pass --auth-header or --juiceshop-auto-login to test behind a login).")
+
+    started_at = utc_now()
+    payload: dict[str, Any] = {
+        "target": target,
+        "model": "deterministic-full-scan",
+        "started_at": started_at,
+        "updated_at": started_at,
+        "steps": [],
+        "scope": "full deterministic scan, single confirmed target",
+        "memory_counts_at_start": memory_counts(),
+    }
+    discovered_urls: list[str] = [target]
+    step_number = 0
+
+    def run_step(category: str, tool: str, arguments: dict[str, Any]) -> None:
+        nonlocal step_number
+        if step_number >= max_actions:
+            return
+        step_number += 1
+        print(f"\n[Action {step_number}] {category} / {tool}")
+        print(f"[Action {step_number}] Arguments: {json.dumps(arguments, ensure_ascii=False)}")
+        _execute_tool_step(
+            step_number, category, tool, arguments, target, discovered_urls, payload,
+            rationale="deterministic full scan", interactive_verify=False,
+        )
+        try:
+            save_reports(payload)
+        except OSError as exc:
+            print(f"  -> WARNING: report save failed: {exc}")
+
+    host = target_parts.hostname or "127.0.0.1"
+
+    print("\n=== PHASE 1/6: Reconnaissance ===")
+    if available("naabu"):
+        run_step("port_scan", "naabu", {"hosts": [host]})
+    if available("nmap"):
+        run_step("port_scan", "nmap", {"host": host})
+    if host not in LOOPBACK_HOSTS:
+        for recon_tool in ("subfinder", "amass", "assetfinder"):
+            if available(recon_tool):
+                run_step("recon", recon_tool, {"domain": host})
+
+    print("\n=== PHASE 2/6: Crawl to exhaustion ===")
+    crawled: set[str] = set()
+    frontier = [target]
+    round_number = 0
+    while frontier and round_number < MAX_CRAWL_ROUNDS and step_number < max_actions:
+        round_number += 1
+        print(f"  -- crawl round {round_number}: {len(frontier)} new route(s) --")
+        for url in frontier:
+            if url in crawled or step_number >= max_actions:
+                continue
+            crawled.add(url)
+            if available("katana"):
+                run_step("crawl", "katana", {"url": url})
+            if available("hakrawler"):
+                run_step("crawl", "hakrawler", {"url": url})
+        current_routes = _scan_urls(target, discovered_urls, limit=None)
+        frontier = [u for u in current_routes if u not in crawled]
+        if len(crawled) >= MAX_CRAWL_ROUTES_SAFETY_CAP:
+            print(f"  -- crawl safety cap reached ({MAX_CRAWL_ROUTES_SAFETY_CAP} routes); moving on --")
+            break
+
+    all_routes = _scan_urls(target, discovered_urls, limit=None)
+    print(f"  Crawl complete: {len(all_routes)} distinct same-origin route(s) discovered "
+          f"after {round_number} round(s).")
+
+    print("\n=== PHASE 3/6: Parameter & content discovery ===")
+    if available("arjun"):
+        for url in (u for u in all_routes if u != target):
+            if step_number >= max_actions:
+                break
+            run_step("param_discovery", "arjun", {"url": url})
+    try:
+        wordlist = resolve_wordlist()
+        if available("ffuf"):
+            run_step("directory_discovery", "ffuf", {"url": target, "wordlist": wordlist})
+        if available("gobuster"):
+            run_step("directory_discovery", "gobuster", {"url": target, "wordlist": wordlist})
+    except FileNotFoundError as exc:
+        print(f"  -> Directory discovery skipped: {exc}")
+
+    # Recompute: arjun may have surfaced new parameterized routes.
+    all_routes = _scan_urls(target, discovered_urls, limit=None)
+
+    print("\n=== PHASE 4/6: Vulnerability scanning ===")
+    if available("nuclei"):
+        for url in all_routes:
+            if step_number >= max_actions:
+                break
+            run_step("vuln_scan", "nuclei", {"url": url})
+    if available("nikto"):
+        run_step("vuln_scan", "nikto", {"url": target})
+
+    print("\n=== PHASE 5/6: Deep scan (ZAP) ===")
+    if available("zap"):
+        run_step("deep_scan", "zap", {"url": target})
+
+    print("\n=== PHASE 6/6: Exploit confirmation (every discovered parameter) ===")
+    all_routes = _scan_urls(target, discovered_urls, limit=None)
+    parameterized = [(url, _extract_query_params(url)) for url in all_routes]
+    parameterized = [(url, params) for url, params in parameterized if params]
+    total_combos = sum(len(params) for _, params in parameterized)
+    print(f"  {len(parameterized)} parameterized URL(s), {total_combos} (url, parameter) "
+          f"combination(s) to test against sqlmap/ghauri/commix; dalfox/xsstrike run once per URL.")
+    for url, params in parameterized:
+        if step_number >= max_actions:
+            break
+        probe_url = _fill_blank_query_values(url)
+        for param in params:
+            if step_number >= max_actions:
+                break
+            if available("sqlmap"):
+                run_step("exploit_confirm_sqli", "sqlmap", {"url": probe_url, "param": param})
+            if available("ghauri"):
+                run_step("exploit_confirm_sqli", "ghauri", {"url": probe_url, "param": param})
+            if available("commix"):
+                run_step("exploit_confirm_cmdi", "commix", {"url": probe_url, "param": param})
+        if available("dalfox"):
+            run_step("exploit_confirm_xss", "dalfox", {"url": probe_url})
+        if available("xsstrike"):
+            run_step("exploit_confirm_xss", "xsstrike", {"url": probe_url})
+
+    payload["memory_counts_at_end"] = memory_counts()
+    save_reports(payload)
+    total_findings = sum(
+        1 for step in payload["steps"] for item in _result_items(step.get("result"))
+        if item.get("kind") == "finding"
+    )
+    print("\nFull deterministic scan finished.")
+    print(f"Actions executed: {len(payload['steps'])}; scanner findings: {total_findings}")
+    print(f"Reports written to: {OUTPUT_DIR}/")
+    for filename in ("report-engineer.md", "report-summary.md", "report-remediation-plan.md"):
+        print(f"  - {filename}")
+    print(f"Full results: {RESULTS_FILE}")
+    print("Review findings and promote confirmed ones: python agent.py --promote-finding <FINDING_ID>")
     return payload
 
 
@@ -833,8 +1258,50 @@ def regenerate_reports() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Qwen3 local Juice Shop pentesting agent")
-    parser.add_argument("--target", default=DEFAULT_TARGET, help="Local Juice Shop URL (loopback only)")
+    parser.add_argument(
+        "--target", default=DEFAULT_TARGET,
+        help="Target URL: localhost Juice Shop needs no confirmation; any other host "
+             "(e.g. your own company's site) requires --authorized or an interactive "
+             "typed confirmation, since every run is still locked to exactly this one host.",
+    )
+    parser.add_argument(
+        "--authorized",
+        action="store_true",
+        help="Skip the interactive authorization prompt for a non-local --target. "
+             "Pass this only once you have confirmed you own/are permitted to test that host.",
+    )
     parser.add_argument("--max-steps", type=int, default=10, help="Maximum tool actions (default: 10)")
+    parser.add_argument(
+        "--auth-header",
+        metavar='"Authorization: Bearer <token>"',
+        help="Send this header on every tool call, so authenticated routes (anything "
+             "behind a login) are reachable too. Works for any target. Obtain the token "
+             "yourself (e.g. log in via the app's own API/browser); never guessed or invented.",
+    )
+    parser.add_argument(
+        "--juiceshop-auto-login",
+        action="store_true",
+        help="Convenience for the default Juice Shop target only: register a throwaway "
+             "test account and log in automatically, using that session for every tool call. "
+             "Ignored if --auth-header is also supplied.",
+    )
+    parser.add_argument(
+        "--full-scan",
+        action="store_true",
+        help="OPTIONAL alternative to the default reasoning loop: a deterministic, "
+             "non-interactive sweep that runs every applicable tool against every "
+             "discovered endpoint/parameter with no model involved, for a guaranteed-"
+             "complete baseline (e.g. an unattended/overnight run). The default mode "
+             "(no flag) keeps the model choosing and reacting step by step and is "
+             "recommended for normal use; use this when you specifically want an "
+             "exhaustive sweep without needing to budget steps.",
+    )
+    parser.add_argument(
+        "--max-actions",
+        type=int, default=500,
+        help="Only with --full-scan: hard safety ceiling on total actions (default: 500). "
+             "Not a budget the scan tries to use — a small app finishes well under it.",
+    )
     parser.add_argument(
         "--promote-finding",
         metavar="FINDING_ID",
@@ -860,9 +1327,20 @@ def main() -> int:
     if args.report_only:
         regenerate_reports()
         return 0
+    if args.full_scan:
+        if not 1 <= args.max_actions <= 5000:
+            parser.error("--max-actions must be between 1 and 5000")
+        run_full_scan(
+            args.target, authorized=args.authorized, auth_header=args.auth_header,
+            juiceshop_auto_login=args.juiceshop_auto_login, max_actions=args.max_actions,
+        )
+        return 0
     if not 1 <= args.max_steps <= 30:
         parser.error("--max-steps must be between 1 and 30")
-    run_agent(args.target, args.max_steps)
+    run_agent(
+        args.target, args.max_steps, authorized=args.authorized,
+        auth_header=args.auth_header, juiceshop_auto_login=args.juiceshop_auto_login,
+    )
     return 0
 
 

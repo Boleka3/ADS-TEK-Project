@@ -1,7 +1,10 @@
-"""Security-tool wrappers for the local Juice Shop pentest agent.
+"""Security-tool wrappers for the authorized-target pentest agent.
 
-All URL/host wrappers enforce loopback-only scope. Commands are invoked without
-shell=True. The wrappers return dictionaries using a consistent record schema.
+Every run is locked to exactly one explicitly-confirmed target (Juice Shop on
+localhost, or a real company-owned host confirmed interactively in run_agent).
+All URL/host wrappers enforce that single-origin scope. Commands are invoked
+without shell=True. The wrappers return dictionaries using a consistent record
+schema.
 """
 from __future__ import annotations
 
@@ -14,20 +17,196 @@ import subprocess
 import sys
 import time
 import uuid
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
 PROJECT_DIR = Path(__file__).resolve().parent
 XSSTRIKE_SCRIPT = PROJECT_DIR / "XSStrike" / "xsstrike.py"
+# Vendored, not installed on PATH: a `commix` binary on PATH was found to be an
+# unrelated "Termux Detective" installer-menu script (not commixproject/commix)
+# that errors on any real argument and silently produced zero findings forever.
+# Confirmed live: `commix --url ... --batch -p x` -> "Error: Type '-h' for Help!"
+# Vendoring the real tool here, invoked the same way as XSStrike, fixes this.
+COMMIX_SCRIPT = PROJECT_DIR / "Commix" / "commix.py"
 ZAP_API = "http://127.0.0.1:8080"
 REQUEST_TIMEOUT = 15
 ZAP_SPIDER_TIMEOUT = 180
 ZAP_AJAX_SPIDER_TIMEOUT = 180
 ZAP_ACTIVE_SCAN_TIMEOUT = 1200
 WILDCARD_MATCH_STATUSES = {200, 204, 301, 302, 307, 401, 403}
+
+# Authentication header threaded into every tool call for this run, if the
+# operator supplied one (--auth-header) or Juice Shop auto-login succeeded
+# (--juiceshop-auto-login). Confirmed live: GET /rest/basket/6 returns 401
+# with no header and 200 with real user data with one — an entire class of
+# vulnerabilities (anything behind a login) is otherwise completely invisible
+# to every tool here, independent of model quality. None by default: nothing
+# is ever sent on behalf of the operator unless they explicitly set this.
+CURRENT_AUTH_HEADER: str | None = None
+
+# Same literal value as agent.py's _PROBE_VALUE (GET-side blank-value filling),
+# kept as its own constant here since this module must not import from agent.py.
+_PROBE_VALUE = "ag3ntpr0b3"
+
+
+def set_auth_header(value: str | None) -> None:
+    """Set/clear the Authorization header used by every subsequent tool call."""
+    global CURRENT_AUTH_HEADER
+    CURRENT_AUTH_HEADER = value or None
+
+
+def register_and_login_juiceshop(target: str) -> str | None:
+    """Register a throwaway account on Juice Shop and log in to get a JWT.
+
+    Juice-Shop-specific (its exact registration/login endpoint paths and field
+    names, confirmed live against a running instance) — this is a convenience
+    for the default lab target, not a generic auth mechanism for a real site.
+    Never raises: auto-login is optional, so on any failure the agent simply
+    continues unauthenticated rather than aborting the whole run.
+    """
+    email = f"agent-{uuid.uuid4().hex[:12]}@example.com"
+    password = f"Agent-{uuid.uuid4().hex[:16]}!1"
+    base = target.rstrip("/")
+    try:
+        register_response = requests.post(
+            f"{base}/api/Users/",
+            json={
+                "email": email, "password": password, "passwordRepeat": password,
+                "securityQuestion": {"id": 1, "question": "test", "createdAt": "", "updatedAt": ""},
+                "securityAnswer": "test",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        if register_response.status_code not in (200, 201):
+            return None
+        login_response = requests.post(
+            f"{base}/rest/user/login",
+            json={"email": email, "password": password},
+            timeout=REQUEST_TIMEOUT,
+        )
+        login_response.raise_for_status()
+        token = login_response.json().get("authentication", {}).get("token")
+        return f"Authorization: Bearer {token}" if token else None
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------
+# POST-body discovery: real pentest tools only ever tested GET query-string
+# parameters, which structurally cannot find anything behind a form submission
+# (a login's email/password, a comment box, etc.) — e.g. Juice Shop's classic
+# login-bypass SQL injection lives in the POST body of /rest/user/login, never
+# in a URL. Two sources, both producing the same {"url", "fields"} shape:
+#   1. Generic HTML <form> parsing — works for any real, traditionally
+#      server-rendered site (most real company sites still use real forms).
+#   2. A small, explicitly Juice-Shop-specific known-endpoint table — Juice
+#      Shop's forms are Angular components with no real <form action=...>,
+#      so (1) finds nothing there; this mirrors the same pattern already used
+#      for register_and_login_juiceshop and is never applied to another host.
+# --------------------------------------------------------------------------
+
+class _FormParser(HTMLParser):
+    """Extract each <form>'s method/action and its named input/textarea/select fields."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[dict[str, Any]] = []
+        self._current: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key: (value or "") for key, value in attrs}
+        tag = tag.lower()
+        if tag == "form":
+            self._current = {"action": values.get("action", ""), "method": values.get("method", "get").lower(), "fields": []}
+            self.forms.append(self._current)
+        elif tag in ("input", "textarea", "select") and self._current is not None:
+            name = values.get("name")
+            if name and name not in self._current["fields"]:
+                self._current["fields"].append(name)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form":
+            self._current = None
+
+
+def discover_forms(url: str) -> list[dict[str, Any]]:
+    """Find real <form method="post"> elements on one page and their field names.
+
+    Returns same-origin [{"url": <resolved action URL>, "fields": [...]}]
+    entries, POST forms only (a GET form is just a query-string URL, already
+    covered by the existing param-discovery path) and only forms with at
+    least one named field (nothing to test otherwise).
+    """
+    safe_url = ensure_local_url(url)
+    try:
+        response = requests.get(safe_url, timeout=REQUEST_TIMEOUT, headers=_auth_header_dict())
+        response.raise_for_status()
+    except requests.RequestException:
+        return []
+    parser = _FormParser()
+    try:
+        parser.feed(response.text)
+    except Exception:
+        return []
+    discovered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for form in parser.forms:
+        if form["method"] != "post" or not form["fields"]:
+            continue
+        action_url = urljoin(safe_url, form["action"] or safe_url)
+        if action_url in seen or not is_valid_discovered_url(action_url, safe_url):
+            continue
+        seen.add(action_url)
+        discovered.append({"url": action_url, "fields": list(form["fields"])})
+    return discovered
+
+
+# Explicitly Juice-Shop-specific (its exact REST paths and JSON field names,
+# confirmed live against a running instance — the login/register pair was
+# already proven working in register_and_login_juiceshop). Never applied to
+# any other target; build_action_options only offers these for a loopback host.
+JUICESHOP_KNOWN_POST_ENDPOINTS: tuple[dict[str, Any], ...] = (
+    {"path": "/rest/user/login", "fields": ["email", "password"]},
+    {"path": "/api/Users/", "fields": ["email", "password", "passwordRepeat", "securityAnswer"]},
+    {"path": "/api/Feedbacks/", "fields": ["comment", "rating"]},
+)
+
+
+def discover_known_post_endpoints_juiceshop(target: str) -> list[dict[str, Any]]:
+    base = target.rstrip("/")
+    return [{"url": f"{base}{entry['path']}", "fields": list(entry["fields"])} for entry in JUICESHOP_KNOWN_POST_ENDPOINTS]
+
+
+def build_json_body(fields: list[str]) -> str:
+    """A valid JSON POST body with every discovered field set to a safe,
+    non-empty placeholder (same rationale as _fill_blank_query_values for GET:
+    a blank/missing value degrades these tools' own detection heuristics).
+    The exploit tool is told which single field to attack via its own -p flag;
+    every other field just needs a realistic, present value.
+    """
+    return json.dumps({field: _PROBE_VALUE for field in fields}, separators=(",", ":"))
+
+
+def _auth_header_dict() -> dict[str, str]:
+    """Parse CURRENT_AUTH_HEADER ("Key: Value") into a requests-style dict."""
+    if not CURRENT_AUTH_HEADER or ":" not in CURRENT_AUTH_HEADER:
+        return {}
+    key, _, value = CURRENT_AUTH_HEADER.partition(":")
+    return {key.strip(): value.strip()}
+
+
+def _combined_headers_arg(*extra: str | None) -> str | None:
+    """Join CURRENT_AUTH_HEADER with any extra "Key: Value" header line(s) into
+    one newline-separated string, the format every sqlmap-family tool here
+    accepts for --headers/--header (sqlmap/ghauri/commix/xsstrike all confirmed
+    against their own --help/source). Returns None if nothing applies.
+    """
+    lines = [line for line in (CURRENT_AUTH_HEADER, *extra) if line]
+    return "\n".join(lines) if lines else None
 
 # All 17 wrappers are registered. Some are intentionally excluded from the
 # localhost profile (e.g. subdomain enumeration has no meaningful localhost use).
@@ -91,11 +270,11 @@ TOOL_ARGUMENT_SCHEMAS: dict[str, dict[str, Any]] = {
     "nuclei": {"required": ["url"], "optional": []},
     "nikto": {"required": ["url"], "optional": []},
     "zap": {"required": ["url"], "optional": []},
-    "sqlmap": {"required": ["url", "param"], "optional": []},
-    "ghauri": {"required": ["url", "param"], "optional": []},
-    "dalfox": {"required": ["url"], "optional": []},
-    "xsstrike": {"required": ["url"], "optional": []},
-    "commix": {"required": ["url", "param"], "optional": []},
+    "sqlmap": {"required": ["url", "param"], "optional": ["data"]},
+    "ghauri": {"required": ["url", "param"], "optional": ["data"]},
+    "dalfox": {"required": ["url"], "optional": ["data"]},
+    "xsstrike": {"required": ["url"], "optional": ["data"]},
+    "commix": {"required": ["url", "param"], "optional": ["data"]},
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -162,6 +341,15 @@ def _record(
 
 
 def ensure_local_url(url: str) -> str:
+    """Validate a URL is well-formed HTTP(S) with no credentials/control chars.
+
+    This no longer restricts the HOST itself to loopback: the project now
+    supports one explicitly-authorized target per run (localhost or a real,
+    company-owned host), confirmed interactively in run_agent(). The actual
+    scope lock is same-origin enforcement against that confirmed target,
+    applied everywhere a URL is used (is_valid_discovered_url,
+    validate_tool_arguments) — never an open allow-list of arbitrary hosts.
+    """
     if not isinstance(url, str) or not url or "\\" in url or any(ord(ch) < 0x20 for ch in url):
         raise ValueError(f"Invalid URL: {url!r}")
     parsed = urlsplit(url)
@@ -169,8 +357,6 @@ def ensure_local_url(url: str) -> str:
         raise ValueError(f"Invalid URL: {url!r}")
     if parsed.username or parsed.password:
         raise ValueError("Credentials are not allowed inside target URLs.")
-    if parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError(f"Out-of-scope URL rejected: {url!r}; localhost only.")
     # Reject stack-trace/source-location pseudo-URLs that some scanner output
     # places after JavaScript filenames (for example /app.js:280:10).
     if re.search(r":\d+:\d+$", parsed.path):
@@ -193,6 +379,15 @@ def is_valid_discovered_url(url: Any, target: str) -> bool:
         candidate_parts = urlsplit(safe)
         if re.search(r":\d+:\d+$", candidate_parts.path):
             return False
+        # Reject client-side template placeholders (Handlebars/Angular/Mustache
+        # style, e.g. "{{href}}") that crawlers sometimes extract verbatim out
+        # of a JS string literal. These are never real server routes — confirmed
+        # live: ZAP's active-scan API outright rejected one with a 400 error,
+        # and the exact pattern ({{href}}, {{blueSky}}, {{reddit}}, etc.) has
+        # recurred across multiple runs against this same application.
+        decoded_path = unquote(candidate_parts.path)
+        if "{{" in decoded_path and "}}" in decoded_path:
+            return False
         return (
             candidate_parts.scheme,
             candidate_parts.hostname,
@@ -207,9 +402,12 @@ def is_valid_discovered_url(url: Any, target: str) -> bool:
 
 
 def ensure_local_host(host: str) -> str:
+    """Normalize a bare host for nmap/naabu. Scope is enforced by comparing this
+    against the confirmed target's hostname in validate_tool_arguments, not by
+    an allow-list here (see ensure_local_url for why)."""
     candidate = host.strip().strip("[]").lower()
-    if candidate not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError(f"Out-of-scope host rejected: {host!r}; loopback only.")
+    if not candidate or any(ch.isspace() or ord(ch) < 0x20 for ch in candidate):
+        raise ValueError(f"Invalid host: {host!r}")
     return candidate
 
 
@@ -248,19 +446,40 @@ def validate_tool_arguments(tool: str, arguments: dict[str, Any], target: str) -
         if any(host != target_parts.hostname for host in safe_hosts):
             raise ValueError("Naabu hosts must contain only the original target host.")
     if "domain" in arguments:
-        raise ValueError("Subdomain reconnaissance is disabled in the localhost-only profile.")
+        domain = ensure_local_host(str(arguments["domain"]))
+        if domain != target_parts.hostname:
+            raise ValueError("Subdomain reconnaissance's domain must be the original target host.")
+    if "data" in arguments:
+        data_value = arguments["data"]
+        if not isinstance(data_value, str) or not data_value.strip():
+            raise ValueError(f"{tool} POST data must be a non-empty string.")
+        if len(data_value) > 10_000:
+            raise ValueError(f"{tool} POST data is implausibly large; refusing.")
+        try:
+            parsed_body = json.loads(data_value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{tool} POST data must be valid JSON (this project only builds JSON bodies): {exc}")
+        if not isinstance(parsed_body, dict):
+            raise ValueError(f"{tool} POST data must be a JSON object.")
     if "param" in arguments:
         param = arguments["param"]
         if not isinstance(param, str) or not param.strip():
             raise ValueError(f"{tool} requires a non-empty parameter name.")
-        from urllib.parse import parse_qs
-        query_params = parse_qs(urlsplit(str(arguments["url"])).query, keep_blank_values=True)
-        if param not in query_params:
-            raise ValueError(f"Parameter {param!r} was not observed in the URL query string.")
-    if tool in {"dalfox", "xsstrike"}:
+        if "data" in arguments:
+            # POST-body test: the field under test must actually be a key in
+            # the JSON body being sent, not a URL query parameter.
+            body_fields = json.loads(arguments["data"]) if isinstance(arguments["data"], str) else {}
+            if param not in body_fields:
+                raise ValueError(f"Parameter {param!r} was not observed in the POST body.")
+        else:
+            from urllib.parse import parse_qs
+            query_params = parse_qs(urlsplit(str(arguments["url"])).query, keep_blank_values=True)
+            if param not in query_params:
+                raise ValueError(f"Parameter {param!r} was not observed in the URL query string.")
+    if tool in {"dalfox", "xsstrike"} and "data" not in arguments:
         from urllib.parse import parse_qs
         if not parse_qs(urlsplit(str(arguments["url"])).query, keep_blank_values=True):
-            raise ValueError(f"{tool} requires a discovered URL with an HTTP query parameter.")
+            raise ValueError(f"{tool} requires a discovered URL with an HTTP query parameter (or a POST data payload).")
     if "wordlist" in arguments:
         selected = Path(str(arguments["wordlist"])).expanduser().resolve()
         approved = Path(resolve_wordlist()).resolve()
@@ -287,12 +506,28 @@ def _run(cmd: list[str], *, input_data: str | None = None, timeout: int = 180, c
 
 
 
-def _positive_detection(output: str, positive_markers: tuple[str, ...], negative_markers: tuple[str, ...] = ("not vulnerable", "not injectable", "no injection point", "no vulnerabilities found", "not susceptible")) -> bool:
-    """Avoid treating negated scanner messages as positive detections."""
-    lowered = output.lower()
-    if any(marker in lowered for marker in negative_markers):
-        return False
-    return any(marker in lowered for marker in positive_markers)
+def _positive_detection(output: str, positive_markers: tuple[str, ...], negative_markers: tuple[str, ...] = ("not vulnerable", "not injectable", "no injection point", "no vulnerabilities found", "not susceptible", "does not seem to be injectable", "do not appear to be injectable")) -> bool:
+    """Detect a real positive confirmation without one negative line elsewhere
+    in a long, multi-technique scan suppressing it.
+
+    sqlmap/ghauri test several techniques per parameter and print a negative
+    line for each one that fails before (if ever) printing the real positive
+    confirmation for the technique that works. The previous version of this
+    function checked negative markers against the ENTIRE output and returned
+    False if any matched anywhere — so a single negative line (the normal
+    case even on a genuinely vulnerable parameter) could silently suppress a
+    real positive confirmation found later in the same output. Checking
+    line-by-line, and only letting a negative marker suppress a match on ITS
+    OWN line, fixes this without weakening the original purpose: a positive
+    marker substring appearing inside a negated sentence on the same line
+    (e.g. "...does not seem to be injectable") still correctly does not count.
+    """
+    for line in output.lower().splitlines():
+        if any(marker in line for marker in negative_markers):
+            continue
+        if any(marker in line for marker in positive_markers):
+            return True
+    return False
 
 
 def _check_process(tool: str, proc: subprocess.CompletedProcess[str]) -> None:
@@ -322,12 +557,19 @@ def tool_availability() -> dict[str, tuple[bool, str]]:
         "naabu": "naabu", "nmap": "nmap", "katana": "katana", "hakrawler": "hakrawler",
         "arjun": "arjun",
         "ffuf": "ffuf", "gobuster": "gobuster", "nuclei": "nuclei", "nikto": "nikto",
-        "sqlmap": "sqlmap", "ghauri": "ghauri", "dalfox": "dalfox", "commix": "commix",
+        "sqlmap": "sqlmap", "ghauri": "ghauri", "dalfox": "dalfox",
     }
     status: dict[str, tuple[bool, str]] = {}
     for name, binary in binary_for.items():
         found = shutil.which(binary)
         status[name] = (bool(found), found or f"'{binary}' not found on PATH")
+
+    # Vendored like XSStrike, not resolved via PATH: a `commix` binary on PATH
+    # was found to be an unrelated installer-menu script, not the real tool.
+    if COMMIX_SCRIPT.is_file():
+        status["commix"] = (True, str(COMMIX_SCRIPT))
+    else:
+        status["commix"] = (False, f"Commix script not found: {COMMIX_SCRIPT}")
 
     try:
         import requests as _requests  # noqa: F401
@@ -460,19 +702,20 @@ def run_katana(url: str) -> list[dict[str, Any]]:
     mandatory for the headless pass. Older builds fall back to simpler modes.
     """
     safe_url = ensure_local_url(url)
+    auth = ["-H", CURRENT_AUTH_HEADER] if CURRENT_AUTH_HEADER else []
     attempts = [
         (
-            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-hl", "-xhr", "-j"],
+            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-hl", "-xhr", "-j", *auth],
             240,
             "headless JavaScript/XHR crawl",
         ),
         (
-            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-j"],
+            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-j", *auth],
             180,
             "JavaScript/form crawl without headless browser",
         ),
         (
-            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-j"],
+            ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-j", *auth],
             180,
             "JavaScript endpoint parsing",
         ),
@@ -497,7 +740,10 @@ def run_katana(url: str) -> list[dict[str, Any]]:
 
 def run_hakrawler(url: str) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    proc = _run(["hakrawler"], input_data=safe_url + "\n", timeout=240)
+    cmd = ["hakrawler"]
+    if CURRENT_AUTH_HEADER:
+        cmd.extend(["-h", CURRENT_AUTH_HEADER])
+    proc = _run(cmd, input_data=safe_url + "\n", timeout=240)
     _check_process("hakrawler", proc)
     return _discovered_url_records("hakrawler", proc.stdout, safe_url)
 
@@ -571,7 +817,7 @@ def _probe_wildcard_response(base_url: str) -> dict[str, Any]:
             probe_url,
             timeout=REQUEST_TIMEOUT,
             allow_redirects=False,
-            headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"},
+            headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache", **_auth_header_dict()},
         )
         body = response.content or b""
         signatures.append({
@@ -618,7 +864,10 @@ def run_ffuf(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
     if baseline["is_wildcard"]:
         print("  -> FFUF skipped: random nonexistent paths return the same wildcard page.", flush=True)
         return [_wildcard_skip_record("ffuf", baseline)]
-    proc = _run(["ffuf", "-u", f"{safe_url}/FUZZ", "-w", selected_wordlist, "-mc", "200,204,301,302,307,401,403", "-s"], timeout=360)
+    cmd = ["ffuf", "-u", f"{safe_url}/FUZZ", "-w", selected_wordlist, "-mc", "200,204,301,302,307,401,403", "-s"]
+    if CURRENT_AUTH_HEADER:
+        cmd.extend(["-H", CURRENT_AUTH_HEADER])
+    proc = _run(cmd, timeout=360)
     _check_process("ffuf", proc)
     results = []
     for line in proc.stdout.splitlines():
@@ -639,7 +888,10 @@ def run_gobuster(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
     if baseline["is_wildcard"]:
         print("  -> Gobuster skipped: random nonexistent paths return the same wildcard page.", flush=True)
         return [_wildcard_skip_record("gobuster", baseline)]
-    proc = _run(["gobuster", "dir", "-u", safe_url, "-w", selected_wordlist, "-q", "--no-color"], timeout=360)
+    cmd = ["gobuster", "dir", "-u", safe_url, "-w", selected_wordlist, "-q", "--no-color"]
+    if CURRENT_AUTH_HEADER:
+        cmd.extend(["-H", CURRENT_AUTH_HEADER])
+    proc = _run(cmd, timeout=360)
     # Gobuster has its own server-side wildcard detector. If our probe did not
     # catch the fallback page but gobuster does, treat it as a clean skip rather
     # than a hard error, mirroring the ffuf behaviour above.
@@ -668,7 +920,10 @@ def run_gobuster(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
 
 def run_nuclei(url: str) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    proc = _run(["nuclei", "-u", safe_url, "-jsonl", "-silent", "-no-color"], timeout=600)
+    cmd = ["nuclei", "-u", safe_url, "-jsonl", "-silent", "-no-color"]
+    if CURRENT_AUTH_HEADER:
+        cmd.extend(["-H", CURRENT_AUTH_HEADER])
+    proc = _run(cmd, timeout=600)
     _check_process("nuclei", proc)
     findings = []
     for line in proc.stdout.splitlines():
@@ -878,6 +1133,43 @@ def _zap_run_ajax_spider_once(url: str, context_name: str) -> list[str]:
     return list(dict.fromkeys(discovered))
 
 
+ZAP_MAX_SCAN_POLICY = "Pentest Agent Max"
+# Every active-scan rule category, explicitly set to HIGH attack strength and
+# LOW alert threshold (reports even lower-confidence findings — "don't skip
+# minor things" means the active scanner's own sensitivity too, not just which
+# tools get run). Confirmed live: a category's own "DEFAULT" strength field
+# does not reliably reflect a policy-wide default passed at creation time, so
+# each category is set explicitly rather than trusted to inherit anything.
+_ZAP_SCAN_CATEGORY_IDS = ("0", "1", "2", "3", "4")
+
+
+def _ensure_zap_max_scan_policy() -> str:
+    """Create (idempotently) a dedicated maximal-thoroughness scan policy.
+
+    Deliberately a separate named policy, not a mutation of ZAP's own "Default
+    Policy" or any other pre-existing policy — this never silently changes
+    settings the operator may have configured for other work in the same ZAP
+    instance.
+    """
+    requests.get(
+        f"{ZAP_API}/JSON/ascan/action/addScanPolicy/",
+        params={"scanPolicyName": ZAP_MAX_SCAN_POLICY, "alertThreshold": "LOW", "attackStrength": "HIGH"},
+        timeout=REQUEST_TIMEOUT,
+    )  # no raise_for_status: "already exists" is an expected, harmless outcome
+    for category_id in _ZAP_SCAN_CATEGORY_IDS:
+        requests.get(
+            f"{ZAP_API}/JSON/ascan/action/setPolicyAttackStrength/",
+            params={"id": category_id, "attackStrength": "HIGH", "scanPolicyName": ZAP_MAX_SCAN_POLICY},
+            timeout=REQUEST_TIMEOUT,
+        ).raise_for_status()
+        requests.get(
+            f"{ZAP_API}/JSON/ascan/action/setPolicyAlertThreshold/",
+            params={"id": category_id, "alertThreshold": "LOW", "scanPolicyName": ZAP_MAX_SCAN_POLICY},
+            timeout=REQUEST_TIMEOUT,
+        ).raise_for_status()
+    return ZAP_MAX_SCAN_POLICY
+
+
 def _ensure_zap_context(url: str) -> tuple[str, str]:
     """Create/reuse a ZAP context containing only the exact local target origin."""
     parts = urlsplit(url)
@@ -935,12 +1227,72 @@ def _ensure_zap_context(url: str) -> tuple[str, str]:
     return context_name, context_id
 
 
+_ZAP_AUTH_REPLACER_DESC = "pentest-agent-auth-header"
+
+
+def _zap_set_auth_replacer(url: str) -> None:
+    """Make ZAP inject CURRENT_AUTH_HEADER into every request to this origin.
+
+    Scoped to the exact target origin (same regex approach as the ZAP context)
+    so the header is never sent to any other host. Without this, ZAP's spider
+    and active scan run completely unauthenticated — confirmed live: an
+    authenticated endpoint returns 401 with no header, 200 with real data with
+    one — so an entire class of findings is invisible to ZAP otherwise.
+    """
+    if not CURRENT_AUTH_HEADER or ":" not in CURRENT_AUTH_HEADER:
+        return
+    key, _, value = CURRENT_AUTH_HEADER.partition(":")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    origin_regex = rf"^{re.escape(f'{parts.scheme}://{host}{port}')}(?:/.*)?$"
+    response = requests.get(
+        f"{ZAP_API}/JSON/replacer/action/addRule/",
+        params={
+            "description": _ZAP_AUTH_REPLACER_DESC,
+            "enabled": "true",
+            "matchType": "REQ_HEADER",
+            "matchRegex": "false",
+            "matchString": key.strip(),
+            "replacement": value.strip(),
+            "initiators": "",
+            "url": origin_regex,
+        },
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+
+
+def _zap_clear_auth_replacer() -> None:
+    try:
+        requests.get(
+            f"{ZAP_API}/JSON/replacer/action/removeRule/",
+            params={"description": _ZAP_AUTH_REPLACER_DESC},
+            timeout=REQUEST_TIMEOUT,
+        ).raise_for_status()
+    except Exception:
+        pass
+
+
 def run_zap(url: str) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
     version = zap_health_check()
     print(f"  -> Connected to ZAP {version} at {ZAP_API}", flush=True)
     context_name, context_id = _ensure_zap_context(safe_url)
+    if CURRENT_AUTH_HEADER:
+        _zap_set_auth_replacer(safe_url)
+        print("  -> ZAP will send the configured Authorization header to the target.", flush=True)
 
+    try:
+        return _run_zap_scan(safe_url, context_name, context_id)
+    finally:
+        if CURRENT_AUTH_HEADER:
+            _zap_clear_auth_replacer()
+
+
+def _run_zap_scan(safe_url: str, context_name: str, context_id: str) -> list[dict[str, Any]]:
     ajax_urls: list[str] = []
     try:
         ajax_urls = _zap_run_ajax_spider(safe_url, context_name)
@@ -974,9 +1326,13 @@ def run_zap(url: str) -> list[dict[str, Any]]:
         spider_urls = []
     all_spider_urls = list(dict.fromkeys([*ajax_urls, *spider_urls]))
 
+    scan_policy_name = _ensure_zap_max_scan_policy()
     scan_response = requests.get(
         f"{ZAP_API}/JSON/ascan/action/scan/",
-        params={"url": safe_url, "recurse": "true", "inScopeOnly": "true", "contextId": context_id},
+        params={
+            "url": safe_url, "recurse": "true", "inScopeOnly": "true",
+            "contextId": context_id, "scanPolicyName": scan_policy_name,
+        },
         timeout=REQUEST_TIMEOUT,
     )
     scan_response.raise_for_status()
@@ -1024,58 +1380,144 @@ def run_zap(url: str) -> list[dict[str, Any]]:
 
 
 # ----------------------- Exploit-confirmation tools ---------------------
-def run_sqlmap(url: str, param: str | None = None) -> list[dict[str, Any]]:
+def run_sqlmap(url: str, param: str | None = None, data: str | None = None) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    cmd = ["sqlmap", "-u", safe_url, "--batch", "--risk=1", "--level=1"]
+    # --level=3 (not the default 1) tests more injection points/techniques and
+    # adds cookie/header-based vectors; sqlmap's own CRITICAL message at level 1
+    # explicitly says to raise this if nothing is found. --risk stays at the
+    # default 1: risk controls potentially destructive techniques (heavier
+    # OR-based payloads that can alter data), which must stay conservative on
+    # any target, including a real authorized one — this raises thoroughness
+    # without raising danger.
+    cmd = ["sqlmap", "-u", safe_url, "--batch", "--risk=1", "--level=3"]
     if param:
         cmd.extend(["-p", param])
+    if data:
+        # sqlmap auto-detects a JSON body from --data's own content (confirmed
+        # in its source: JSON_LIKE_RECOGNITION_REGEX), so no extra flag needed
+        # for a POST-body test to inject into the named field above.
+        cmd.extend(["--data", data])
+        # Confirmed live: a login/register endpoint legitimately returns 401/403
+        # for the placeholder credentials in the probe body, and sqlmap's own
+        # baseline check otherwise treats that as fatal ("not authorized...") and
+        # refuses to test at all — exactly the response its own CRITICAL message
+        # suggested fixing with --ignore-code. Harmless on a non-auth endpoint.
+        cmd.extend(["--ignore-code", "401,403"])
+    headers = _combined_headers_arg()
+    if headers:
+        cmd.extend(["--headers", headers])
     proc = _run(cmd, timeout=600)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    detected = _positive_detection(output, ("is vulnerable", "parameter appears to be injectable", "is injectable"))
-    return [_record("sqlmap", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "SQLmap execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
+    # Verified against sqlmap 1.10.11's actual source (lib/controller/controller.py):
+    # "is vulnerable" is the real per-technique confirmation, printed even in
+    # --batch mode (lib/core/common.py readInput echoes it before auto-answering).
+    # "identified the following injection point" is the authoritative run summary.
+    # The marker this replaced, "parameter appears to be injectable", does NOT
+    # exist as a positive message anywhere in sqlmap — it only appears inside
+    # NEGATIVE sentences for exotic techniques we never enable (e.g. "no
+    # parameter appears to be injectable via XPath injection"), so it was both
+    # useless (never a real match) and a latent false-positive risk.
+    detected = _positive_detection(output, ("is vulnerable", "identified the following injection point", "is injectable"))
+    return [_record("sqlmap", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "SQLmap execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
 
 
-def run_ghauri(url: str, param: str | None = None) -> list[dict[str, Any]]:
+def run_ghauri(url: str, param: str | None = None, data: str | None = None) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
     cmd = ["ghauri", "-u", safe_url, "--batch"]
     if param:
         cmd.extend(["-p", param])
+    if data:
+        cmd.extend(["--data", data])
+        # Same rationale as sqlmap: a login/register endpoint legitimately
+        # returns 401/403 for placeholder credentials; ghauri's own --help
+        # names 401 as exactly the kind of code to ignore here.
+        cmd.extend(["--ignore-code", "401,403"])
+    headers = _combined_headers_arg()
+    if headers:
+        cmd.extend(["--headers", headers])
     proc = _run(cmd, timeout=600)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     detected = _positive_detection(output, ("vulnerable", "injection point"))
-    return [_record("ghauri", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "Ghauri execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
+    return [_record("ghauri", kind="finding" if detected else "tool_output", name="SQL injection candidate" if detected else "Ghauri execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence a database query." if detected else None, remediation="Use parameterized queries and least-privilege database accounts." if detected else None, verified=False, raw_output=output)]
 
 
-def run_dalfox(url: str) -> list[dict[str, Any]]:
+def run_dalfox(url: str, data: str | None = None) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    proc = _run(["dalfox", "url", safe_url, "--silence"], timeout=600)
+    # No --silence: confirmed live against dalfox 3.2.4 that its real summary
+    # line is "XSS found N XSS" (e.g. "XSS found 0 XSS" for no finding) and
+    # --silence suppresses exactly that line, keeping only POC output (which
+    # is absent on a clean result, giving nothing to detect at all). None of
+    # the markers this replaced ("poc:", "vulnerable", "triggered") appeared
+    # anywhere in dalfox's real output — detection was previously unreliable.
+    cmd = ["dalfox", "url", safe_url]
+    if data:
+        # dalfox needs the method set explicitly; -d alone does not imply POST.
+        cmd.extend(["-X", "POST", "-d", data])
+    # dalfox's -H is "can be specified multiple times" (its own --help), unlike
+    # the single newline-joined --headers string sqlmap/ghauri/commix/xsstrike
+    # take — so each header gets its own -H flag here, not _combined_headers_arg.
+    for header_line in filter(None, (CURRENT_AUTH_HEADER, "Content-Type: application/json" if data else None)):
+        cmd.extend(["-H", header_line])
+    proc = _run(cmd, timeout=600)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    detected = _positive_detection(output, ("poc:", "vulnerable", "triggered"))
-    return [_record("dalfox", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "Dalfox execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
+    detected = _positive_detection(
+        output, ("xss found",),
+        negative_markers=("not vulnerable", "not injectable", "no injection point", "no vulnerabilities found",
+                           "not susceptible", "does not seem to be injectable", "do not appear to be injectable",
+                           "xss found 0 xss"),
+    )
+    return [_record("dalfox", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "Dalfox execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
 
 
-def run_xsstrike(url: str) -> list[dict[str, Any]]:
+def run_xsstrike(url: str, data: str | None = None) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
     if not XSSTRIKE_SCRIPT.is_file():
         raise FileNotFoundError(f"XSStrike script not found: {XSSTRIKE_SCRIPT}")
+    cmd = [sys.executable, str(XSSTRIKE_SCRIPT), "-u", safe_url, "--skip"]
+    if data:
+        # XSStrike's own --json flag (confirmed in its argparse setup) tells it
+        # to treat --data as a JSON body rather than form-urlencoded.
+        cmd.extend(["--data", data, "--json"])
+    headers = _combined_headers_arg()
+    if headers:
+        cmd.extend(["--headers", headers])
     proc = subprocess.run(
-        [sys.executable, str(XSSTRIKE_SCRIPT), "-u", safe_url, "--skip"],
-        capture_output=True, text=True, timeout=600, cwd=str(XSSTRIKE_SCRIPT.parent), check=False,
+        cmd, capture_output=True, text=True, timeout=600, cwd=str(XSSTRIKE_SCRIPT.parent), check=False,
     )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     detected = _positive_detection(output, ("vulnerable", "payload:"))
-    return [_record("xsstrike", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "XSStrike execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
+    return [_record("xsstrike", kind="finding" if detected else "tool_output", name="XSS candidate" if detected else "XSStrike execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", evidence=output[-4000:], root_cause="Input may be reflected or interpreted as executable markup/script." if detected else None, remediation="Apply context-aware output encoding and a restrictive Content Security Policy." if detected else None, verified=False, raw_output=output)]
 
 
-def run_commix(url: str, param: str | None = None) -> list[dict[str, Any]]:
+def run_commix(url: str, param: str | None = None, data: str | None = None) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    cmd = ["commix", "--url", safe_url, "--batch"]
+    if not COMMIX_SCRIPT.is_file():
+        raise FileNotFoundError(f"Commix script not found: {COMMIX_SCRIPT}")
+    # --level=3 (not the default 1): verified in commix's own source
+    # (utils/settings.py COOKIE_INJECTION_LEVEL=2, HTTP_HEADER_INJECTION_LEVEL=3)
+    # that this widens WHICH inputs get tested (+ cookies, + other HTTP
+    # headers), not how aggressive/destructive the techniques are — the
+    # default technique set already covers all 4 of commix's methods (rbtf).
+    cmd = [sys.executable, str(COMMIX_SCRIPT), "--url", safe_url, "--batch", "--level=3"]
     if param:
         cmd.extend(["-p", param])
-    proc = _run(cmd, timeout=600)
+    if data:
+        # commix auto-detects JSON from --data's content too (confirmed in its
+        # source: JSON_RECOGNITION_REGEX applied to the raw --data string).
+        cmd.extend(["--data", data])
+        # Same rationale as sqlmap/ghauri: a login/register endpoint
+        # legitimately returns 401/403 for placeholder credentials; commix's
+        # own extended help (-hh) documents --ignore-code=401 for exactly this.
+        cmd.extend(["--ignore-code", "401,403"])
+    headers = _combined_headers_arg()
+    if headers:
+        cmd.extend(["--headers", headers])
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=600, cwd=str(COMMIX_SCRIPT.parent), check=False,
+    )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     detected = _positive_detection(output, ("vulnerable", "os-shell"))
-    return [_record("commix", kind="finding" if detected else "tool_output", name="Command injection candidate" if detected else "Commix execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, parameter=param, evidence=output[-4000:], root_cause="Input may influence an operating-system command." if detected else None, remediation="Avoid shell invocation with user input; use fixed executable/argument arrays and strict allow-lists." if detected else None, verified=False, raw_output=output)]
+    return [_record("commix", kind="finding" if detected else "tool_output", name="Command injection candidate" if detected else "Commix execution output", severity="Unclassified", confidence="Tool-indicated; human reproduction required", url=safe_url, method="POST" if data else "GET", parameter=param, evidence=output[-4000:], root_cause="Input may influence an operating-system command." if detected else None, remediation="Avoid shell invocation with user input; use fixed executable/argument arrays and strict allow-lists." if detected else None, verified=False, raw_output=output)]
 
 
 TOOL_FUNCTIONS = {
