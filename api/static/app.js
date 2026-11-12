@@ -394,7 +394,7 @@ function findingCard(f, sid) {
     h("div", { class: "actions-row" }, [
       verified
         ? h("span", { class: "vstate vstate--verified" }, [icon("stamp"), "Verified in memory"])
-        : h("button", { class: "btn btn--sm btn--primary", onClick: (ev) => openVerify(f, sid, ev.currentTarget) }, [icon("stamp"), "Reproduce & verify"]),
+        : h("button", { class: "btn btn--sm btn--primary", onClick: (ev) => openVerify(f, sid, ev.currentTarget) }, [icon("stamp"), "Promote"]),
       h("button", { class: "btn btn--sm", onClick: () => openCvss(f, sid) }, "Assess CVSS"),
     ]),
   ]);
@@ -526,8 +526,28 @@ function openVerify(f, sid, trigger) {
   const inputs = {};
   const grid = h("div", { class: "rating-grid" });
   dreadKeys.forEach(([k, label]) => { const inp = h("input", { class: "input", type: "number", min: "0", max: "10", step: "0.5", placeholder: "0–10" }); inputs[k] = inp; grid.append(h("label", { text: label }), inp); });
+  const cvss = f.cvss_score != null ? f.cvss_score + (f.cvss_source ? ` (${f.cvss_source.replace(/_/g, " ")})` : "") : (["critical", "high"].includes(normSev(f.severity)) ? "⚠ not assessed" : "not supplied");
+  // Review panel: the finding's own details + its evidence/code block, shown
+  // right here so the operator reads the proof before attesting reproduction.
+  const review = h("div", { class: "promote-review" }, [
+    h("div", { class: "promote-review__head" }, [
+      sevTag(f.severity),
+      h("div", {}, [
+        h("b", { text: f.name || "Unnamed finding" }),
+        h("div", { class: "finding__meta", text: [f.tool, f.parameter ? "param=" + f.parameter : "", f.method || ""].filter(Boolean).join("  ·  ") }),
+      ]),
+    ]),
+    h("dl", { class: "kv" }, [
+      row2("URL", h("span", { class: "mono", text: f.url || "—" })),
+      row2("CVSS v3.1", h("span", { class: "mono", text: String(cvss) })),
+      row2("Finding ID", h("span", { class: "mono", text: f._id || "—" })),
+    ]),
+    h("div", { class: "proof-label" }, [h("span", { class: "mlabel", text: "Evidence" }), h("span", { class: "mlabel", style: "color:var(--ink-3)", text: "— proof to reproduce before promoting" })]),
+    h("div", { class: "evidence", text: f.evidence || f.raw_output || "No evidence captured." }),
+  ]);
   const body = h("div", {}, [
-    h("p", { style: "margin-top:0;color:var(--ink-2);font-size:var(--fs-small)" }, ["Promoting ", h("b", { text: f.name }), " moves it from observed to verified memory. Only do this after you have independently reproduced it against the target."]),
+    h("p", { style: "margin-top:0;color:var(--ink-2);font-size:var(--fs-small)" }, ["Promoting ", h("b", { text: f.name }), " moves it from observed to verified memory. Review the evidence below, reproduce it against the target, then attest and promote."]),
+    review,
     h("div", { class: "field" }, h("label", { class: "check" }, [confirm, h("span", {}, "I independently reproduced this finding.")])),
     h("div", { class: "field" }, [h("label", { text: "DREAD ratings (optional)" }), grid, h("div", { class: "hint", text: "Leave blank to skip DREAD scoring." })]),
   ]);

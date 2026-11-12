@@ -276,7 +276,26 @@ def delete_scan(job_id: str) -> MessageResponse:
     return MessageResponse(detail=f"Job {job_id} deleted.")
 
 
+class _RevalidatingStatic(StaticFiles):
+    """Serve the SPA assets with `Cache-Control: no-cache`.
+
+    FastAPI's StaticFiles already sends an ETag + Last-Modified, but without a
+    Cache-Control header the browser applies heuristic caching and serves a
+    stale app.js/app.css from its own memory/disk cache WITHOUT revalidating —
+    so an edit to the dashboard would silently not appear until a hard refresh.
+    "no-cache" does NOT mean "don't cache"; it means "always revalidate first",
+    so the browser still gets a cheap 304 when nothing changed but picks up a
+    new file the moment it does. Single-user local tool: correctness over the
+    tiny revalidation cost.
+    """
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 # The operator dashboard (static SPA). Mounted LAST so every API route above wins;
 # unmatched paths fall through to the static files, and "/" serves index.html.
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
-app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="dashboard")
+app.mount("/", _RevalidatingStatic(directory=str(_STATIC_DIR), html=True), name="dashboard")

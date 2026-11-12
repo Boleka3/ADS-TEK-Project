@@ -492,6 +492,15 @@ h1,h2,h3 { font-weight: 600; letter-spacing: -.01em; margin: 0; line-height: 1.2
 .rating-grid label { font-size: var(--fs-small); }
 .rating-grid input { width: 72px; }
 
+/* Promote dialog: the finding's own record + evidence, so the proof is read
+   before the operator attests reproduction. */
+.promote-review { border: 1px solid var(--rule); border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--paper-sunk) 50%, var(--paper-2));
+  padding: var(--s3); margin-bottom: var(--s4); }
+.promote-review__head { display: flex; align-items: flex-start; gap: var(--s3); margin-bottom: var(--s3); }
+.promote-review .kv { margin-bottom: var(--s2); }
+.promote-review .evidence { max-height: 160px; }
+
 /* =============================== states ================================= */
 .empty { text-align: center; padding: var(--s8) var(--s5); border: 1px dashed var(--rule-2); border-radius: var(--radius); background: color-mix(in srgb, var(--paper-sunk) 40%, var(--paper-2)); }
 .empty__mark { width: 44px; height: 44px; margin: 0 auto var(--s4); display: grid; place-items: center; border-radius: 50%; border: 1.5px dashed var(--rule-2); color: var(--ink-3); }

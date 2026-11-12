@@ -375,6 +375,14 @@ def build_action_options(
                     add(category, tool, {"url": _fill_blank_query_values(candidate_url)})
                 for endpoint in post_endpoints:
                     add(category, tool, {"url": endpoint["url"], "data": build_json_body(endpoint["fields"])})
+            elif tool in {"lfi", "ssti"}:
+                # Built-in query-parameter probes: one action per discovered
+                # (url, parameter). No POST-body variant (they inject a single
+                # value into one query parameter).
+                for candidate_url, params in parameterized_urls:
+                    probe_url = _fill_blank_query_values(candidate_url)
+                    for parameter in params:
+                        add(category, tool, {"url": probe_url, "param": parameter})
 
     return _proportional_action_cap(options_by_category, MAX_ACTION_OPTIONS)
 
@@ -514,6 +522,8 @@ _FALLBACK_CATEGORY_PRIORITY = (
     "exploit_confirm_sqli",
     "exploit_confirm_xss",
     "exploit_confirm_cmdi",
+    "exploit_confirm_lfi",
+    "exploit_confirm_ssti",
     "port_scan",
     "recon",
 )
@@ -1135,8 +1145,8 @@ def run_agent(
     return payload
 
 
-MAX_CRAWL_ROUTES_SAFETY_CAP = 200  # hard ceiling against pathological crawl growth
-MAX_CRAWL_ROUNDS = 6
+MAX_CRAWL_ROUTES_SAFETY_CAP = 300  # hard ceiling against pathological crawl growth
+MAX_CRAWL_ROUNDS = 8               # deeper crawl -> more routes/params -> more exploitable surface
 
 
 def run_full_scan(
@@ -1338,6 +1348,10 @@ def run_full_scan(
                 run_step("exploit_confirm_sqli", "ghauri", {"url": probe_url, "param": param})
             if available("commix"):
                 run_step("exploit_confirm_cmdi", "commix", {"url": probe_url, "param": param})
+            if available("lfi"):
+                run_step("exploit_confirm_lfi", "lfi", {"url": probe_url, "param": param})
+            if available("ssti"):
+                run_step("exploit_confirm_ssti", "ssti", {"url": probe_url, "param": param})
         if available("dalfox"):
             run_step("exploit_confirm_xss", "dalfox", {"url": probe_url})
         if available("xsstrike"):
