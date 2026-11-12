@@ -15,7 +15,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
@@ -993,9 +993,11 @@ def run_agent(
     juiceshop_auto_login: bool = False,
     output_dir: Path | None = None,
     interactive_verify: bool = True,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     target = ensure_local_url(target)
     out_dir = Path(output_dir) if output_dir is not None else OUTPUT_DIR
+    stopped = (lambda: bool(should_stop and should_stop()))
     results_file = out_dir / "agent-results.json"
     target_parts = urlsplit(target)
     if target_parts.hostname not in LOOPBACK_HOSTS:
@@ -1010,10 +1012,22 @@ def run_agent(
     for name, (available, detail) in availability.items():
         print(f"  [{'OK' if available else 'MISSING'}] {name}: {detail}")
 
-    # Confirm the core target responds before running scanners.
+    # Confirm the core target is reachable before running scanners. Any HTTP
+    # response at all (including 401/403/404/500 or a redirect) proves the host
+    # is up and in-scope, so we deliberately do NOT raise_for_status() here: a
+    # real site whose root is not a plain 200 (an app that 302s to a login, an
+    # API that 404s "/", a host that 403s unauthenticated) must still be
+    # scannable. Only a genuine connection failure — DNS/refused/timeout — means
+    # there is nothing to test, and that is the sole reason to abort.
     import requests
-    response = requests.get(target, timeout=10)
-    response.raise_for_status()
+    try:
+        response = requests.get(target, timeout=10)
+        print(f"Target reachable: HTTP {response.status_code} from {target}")
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Target {target} is not reachable ({type(exc).__name__}: {exc}); "
+            "nothing to scan. Confirm the host/port is up and the URL is correct."
+        ) from exc
 
     # Authenticated testing: without this, every tool only ever sees the small,
     # unauthenticated surface of the app. Confirmed live on Juice Shop: GET
@@ -1054,6 +1068,10 @@ def run_agent(
     print("Historical memory matches are added to Qwen's next decision context.\n")
 
     for step_number in range(1, max_steps + 1):
+        if stopped():
+            print("Stop requested by the operator; ending the run after the completed steps.")
+            payload["stopped_by_operator"] = True
+            break
         options = build_action_options(target, discovered_urls, availability, used_actions)
         if not options:
             print("No unused, installed, in-scope actions remain. Stopping.")
@@ -1128,6 +1146,7 @@ def run_full_scan(
     juiceshop_auto_login: bool = False,
     max_actions: int = 500,
     output_dir: Path | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Deterministic, exhaustive pentest — no model chooses anything here.
 
@@ -1157,6 +1176,7 @@ def run_full_scan(
     target = ensure_local_url(target)
     out_dir = Path(output_dir) if output_dir is not None else OUTPUT_DIR
     results_file = out_dir / "agent-results.json"
+    stopped = (lambda: bool(should_stop and should_stop()))
     target_parts = urlsplit(target)
     if target_parts.hostname not in LOOPBACK_HOSTS:
         _confirm_authorization(target, authorized)
@@ -1174,9 +1194,17 @@ def run_full_scan(
         ok, _ = availability.get(tool, (False, ""))
         return ok
 
+    # See run_agent for why this tolerates any HTTP status and only aborts on a
+    # true connection failure: a non-200 root is still a scannable live host.
     import requests
-    response = requests.get(target, timeout=10)
-    response.raise_for_status()
+    try:
+        response = requests.get(target, timeout=10)
+        print(f"Target reachable: HTTP {response.status_code} from {target}")
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Target {target} is not reachable ({type(exc).__name__}: {exc}); "
+            "nothing to scan. Confirm the host/port is up and the URL is correct."
+        ) from exc
 
     if auth_header:
         set_auth_header(auth_header)
@@ -1208,7 +1236,7 @@ def run_full_scan(
 
     def run_step(category: str, tool: str, arguments: dict[str, Any]) -> None:
         nonlocal step_number
-        if step_number >= max_actions:
+        if step_number >= max_actions or stopped():
             return
         step_number += 1
         print(f"\n[Action {step_number}] {category} / {tool}")
@@ -1238,11 +1266,11 @@ def run_full_scan(
     crawled: set[str] = set()
     frontier = [target]
     round_number = 0
-    while frontier and round_number < MAX_CRAWL_ROUNDS and step_number < max_actions:
+    while frontier and round_number < MAX_CRAWL_ROUNDS and step_number < max_actions and not stopped():
         round_number += 1
         print(f"  -- crawl round {round_number}: {len(frontier)} new route(s) --")
         for url in frontier:
-            if url in crawled or step_number >= max_actions:
+            if url in crawled or step_number >= max_actions or stopped():
                 continue
             crawled.add(url)
             if available("katana"):
@@ -1262,7 +1290,7 @@ def run_full_scan(
     print("\n=== PHASE 3/6: Parameter & content discovery ===")
     if available("arjun"):
         for url in (u for u in all_routes if u != target):
-            if step_number >= max_actions:
+            if step_number >= max_actions or stopped():
                 break
             run_step("param_discovery", "arjun", {"url": url})
     try:
@@ -1280,7 +1308,7 @@ def run_full_scan(
     print("\n=== PHASE 4/6: Vulnerability scanning ===")
     if available("nuclei"):
         for url in all_routes:
-            if step_number >= max_actions:
+            if step_number >= max_actions or stopped():
                 break
             run_step("vuln_scan", "nuclei", {"url": url})
     if available("nikto"):
@@ -1298,11 +1326,11 @@ def run_full_scan(
     print(f"  {len(parameterized)} parameterized URL(s), {total_combos} (url, parameter) "
           f"combination(s) to test against sqlmap/ghauri/commix; dalfox/xsstrike run once per URL.")
     for url, params in parameterized:
-        if step_number >= max_actions:
+        if step_number >= max_actions or stopped():
             break
         probe_url = _fill_blank_query_values(url)
         for param in params:
-            if step_number >= max_actions:
+            if step_number >= max_actions or stopped():
                 break
             if available("sqlmap"):
                 run_step("exploit_confirm_sqli", "sqlmap", {"url": probe_url, "param": param})
@@ -1315,6 +1343,9 @@ def run_full_scan(
         if available("xsstrike"):
             run_step("exploit_confirm_xss", "xsstrike", {"url": probe_url})
 
+    if stopped():
+        payload["stopped_by_operator"] = True
+        print("\nStop requested by the operator; ending the sweep after the completed actions.")
     payload["memory_counts_at_end"] = memory_counts()
     save_reports(payload, out_dir)
     total_findings = sum(

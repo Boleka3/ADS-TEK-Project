@@ -254,6 +254,18 @@ def record_cvss_assessment(req: CvssAssessmentRequest) -> dict:
     }
 
 
+@app.post("/scans/{job_id}/cancel", response_model=MessageResponse)
+def cancel_scan(job_id: str) -> MessageResponse:
+    """Stop a queued or running scan. A running scan ends at its next action
+    boundary; everything completed so far is kept and reported."""
+    _require_job(job_id)
+    try:
+        detail = _manager().request_cancel(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"No such job: {job_id}") from exc
+    return MessageResponse(detail=detail)
+
+
 @app.delete("/scans/{job_id}", response_model=MessageResponse)
 def delete_scan(job_id: str) -> MessageResponse:
     _require_job(job_id)

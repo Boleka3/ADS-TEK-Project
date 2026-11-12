@@ -380,6 +380,12 @@ def build_engineer_report(payload: dict[str, Any]) -> str:
         "> were confirmed. Note: CVSS is shown only when the scanner supplies a v3.1 vector",
         "> (ZAP/Nikto do not), so most entries carry the scanner's severity rating instead.",
         "",
+        "### How to read this report", "",
+        "- **Severity (scanner)** is the tool's own rating — a *lead* to investigate, not a confirmed exploit.",
+        "- **Verification** is `human_reproduced` only after an analyst reproduced the issue by hand; everything else is `scanner_detected` and still needs manual validation.",
+        "- **CVSS v3.1** appears only when a real vector exists (scanner-supplied or human-assessed). A High/Critical finding with no vector shows `⚠ NOT ASSESSED`, never a guessed number.",
+        "- **Occurrences** is how many distinct URLs returned the same finding type; each is listed in full below its type.",
+        "",
         "## Summary", "",
         f"- **Actions executed:** {len(steps)}",
         f"- **Total findings:** {len(findings)}",
@@ -505,6 +511,47 @@ def _mermaid_severity_pie(counts: Counter[str]) -> list[str]:
     return lines
 
 
+def _ascii_severity_bar(counts: Counter[str]) -> list[str]:
+    """A monospace bar chart of the severity split.
+
+    Rendered in a fenced code block so it reads correctly everywhere the report
+    is viewed — the web console, a plain-text pager, and GitHub — not only where
+    a Mermaid pie happens to render. The two together cover every viewer.
+    """
+    present = [(sev, counts[sev]) for sev in SEVERITY_ORDER if counts.get(sev)]
+    if not present:
+        return ["```text", "No findings to chart.", "```"]
+    max_count = max(count for _, count in present)
+    lines = ["```text"]
+    for severity, count in present:
+        filled = max(1, round((count / max_count) * 28))
+        lines.append(f"{severity.title():<13} | {'#' * filled} {count}")
+    lines.append("```")
+    return lines
+
+
+def _bottom_line(counts: Counter[str]) -> str:
+    """One plain-language sentence a non-technical reader can act on."""
+    critical = counts.get("critical", 0)
+    high = counts.get("high", 0)
+    medium = counts.get("medium", 0)
+    total = sum(counts.values())
+    if critical:
+        return (f"**Bottom line:** {critical} Critical and {high} High finding(s) need "
+                "immediate attention — triage these before anything else.")
+    if high:
+        return (f"**Bottom line:** no Critical findings, but {high} High finding(s) "
+                "should be triaged first.")
+    if medium:
+        return (f"**Bottom line:** no Critical or High findings; {medium} Medium "
+                "finding(s) to schedule into the next cycle.")
+    if total:
+        return ("**Bottom line:** only Low/Informational findings — routine hardening, "
+                "no urgent risk surfaced.")
+    return ("**Bottom line:** no structured findings were recorded. This is not proof "
+            "the target is secure — check tool coverage and the run log before concluding.")
+
+
 def build_summary_report(payload: dict[str, Any]) -> str:
     records = extract_records(payload)
     aggregated = aggregate_findings(records["findings"])
@@ -518,6 +565,8 @@ def build_summary_report(payload: dict[str, Any]) -> str:
         "> the Critical and High findings that drive risk.",
         "",
         "## Risk at a glance", "",
+        _bottom_line(counts),
+        "",
         f"- **Critical:** {counts.get('critical', 0)}",
         f"- **High:** {counts.get('high', 0)}",
         f"- **Medium:** {counts.get('medium', 0)}",
@@ -527,6 +576,8 @@ def build_summary_report(payload: dict[str, Any]) -> str:
         "",
         "## Severity graph", "",
     ]
+    lines += _ascii_severity_bar(counts)
+    lines += ["", "_(The same data as a pie chart, for viewers that render it:)_", ""]
     lines += _mermaid_severity_pie(counts)
     lines += ["", "## Critical & High findings", ""]
     if not priority:

@@ -42,7 +42,7 @@ class JobSummary(BaseModel):
     job_id: str
     target: str
     mode: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None

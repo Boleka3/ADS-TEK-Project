@@ -305,6 +305,7 @@ async function viewScanDetail(id) {
       h("div", { class: "rowtools" }, [
         findings.length ? h("a", { class: "btn btn--sm", href: "#/findings" }, [icon("findings"), `Findings (${findings.length})`]) : null,
         h("a", { class: "btn btn--sm", href: "#/reports" }, [icon("reports"), "Reports"]),
+        (scan.status === "running" || scan.status === "queued") ? h("button", { class: "btn btn--sm btn--danger", onClick: (ev) => cancelScan(id, ev.currentTarget) }, [icon("close"), "Stop scan"]) : null,
         scan.status !== "running" && scan.status !== "queued" ? h("button", { class: "btn btn--sm btn--danger", onClick: () => delScan(id) }, [icon("trash"), "Delete"]) : null,
       ]),
     ]);
@@ -565,6 +566,13 @@ function openCvss(f, sid) {
     catch (e) { submit.disabled = false; notify("Could not save", e.message, "err"); }
   });
   openDialog("Assess CVSS v3.1", body, [h("button", { class: "btn btn--ghost", value: "cancel" }, "Cancel"), submit]);
+}
+
+async function cancelScan(id, trigger) {
+  if (!window.confirm("Stop this scan? It ends after the current action finishes; everything found so far is kept.")) return;
+  if (trigger) { trigger.disabled = true; trigger.replaceChildren(h("span", { class: "spin" }), document.createTextNode(" Stopping…")); }
+  try { const r = await api("/scans/" + id + "/cancel", { method: "POST" }); notify("Stop requested", r.detail || "", "ok"); }
+  catch (e) { if (trigger) { trigger.disabled = false; trigger.replaceChildren(icon("close"), document.createTextNode(" Stop scan")); } notify("Could not stop scan", e.message, "err"); }
 }
 
 async function delScan(id) {

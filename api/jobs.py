@@ -38,6 +38,11 @@ class JobManager:
         self.jobs_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        # One cooperative-stop flag per live job. The engine checks it between
+        # actions (see agent.run_agent/run_full_scan `should_stop`), so a Stop
+        # ends the run cleanly at the next action boundary — already-completed
+        # work and its reports are kept — rather than killing a tool mid-write.
+        self._cancels: dict[str, threading.Event] = {}
         # Single worker: scans must not overlap (shared ZAP/Ollama, see module docstring).
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan")
         self._rehydrate()
@@ -91,9 +96,32 @@ class JobManager:
         }
         with self._lock:
             self._jobs[job_id] = data
+            self._cancels[job_id] = threading.Event()
             self._write_job(data)
         self._executor.submit(self._run, job_id, req)
         return dict(data)
+
+    def request_cancel(self, job_id: str) -> str:
+        """Ask a queued/running job to stop. Returns a human-readable outcome.
+
+        A queued job that has not started is cancelled immediately; a running
+        job is signalled to stop at its next action boundary. Terminal jobs
+        (completed/failed/cancelled) are left untouched.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(job_id)
+            status = job.get("status")
+            if status not in ("queued", "running"):
+                return f"Job is already {status}; nothing to stop."
+            event = self._cancels.get(job_id)
+            if event is not None:
+                event.set()
+        if status == "queued":
+            # The worker will see the flag before it starts and mark it cancelled.
+            return "Queued scan cancelled; it will not start."
+        return "Stop requested; the scan will end after the current action completes."
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -116,8 +144,11 @@ class JobManager:
             if job is None:
                 return False
             if job.get("status") in ("queued", "running"):
-                raise RuntimeError("Cannot delete a job that is still queued or running.")
+                raise RuntimeError(
+                    "Cannot delete a job that is still queued or running; stop it first."
+                )
             self._jobs.pop(job_id, None)
+            self._cancels.pop(job_id, None)
         directory = self.job_dir(job_id)
         if directory.is_dir():
             shutil.rmtree(directory, ignore_errors=True)
@@ -136,6 +167,15 @@ class JobManager:
         directory = self.job_dir(job_id)
         directory.mkdir(parents=True, exist_ok=True)
         log_path = directory / "run.log"
+        cancel = self._cancels.get(job_id) or threading.Event()
+        # Cancelled while still queued: never start the scanners at all.
+        if cancel.is_set():
+            self._set(
+                job_id, status="cancelled", finished_at=utc_now(),
+                error="Cancelled before it started.",
+            )
+            self._cancels.pop(job_id, None)
+            return
         self._set(job_id, status="running", started_at=utc_now())
         try:
             # The engine prints progress via print(); capture it to a per-job log.
@@ -152,6 +192,7 @@ class JobManager:
                         juiceshop_auto_login=req.juiceshop_auto_login,
                         max_actions=req.max_actions,
                         output_dir=directory,
+                        should_stop=cancel.is_set,
                     )
                 else:
                     payload = run_agent(
@@ -162,20 +203,30 @@ class JobManager:
                         juiceshop_auto_login=req.juiceshop_auto_login,
                         output_dir=directory,
                         interactive_verify=False,
+                        should_stop=cancel.is_set,
                     )
             findings, sev = _summarize(payload)
+            # A run that honoured a Stop still produced (and saved) real results
+            # for every action it completed; label it cancelled, not completed,
+            # so the operator can tell it was ended deliberately, mid-scan.
             self._set(
                 job_id,
-                status="completed",
+                status="cancelled" if cancel.is_set() else "completed",
                 finished_at=utc_now(),
                 findings=findings,
                 severity_counts=sev,
                 model=payload.get("model"),
+                error="Stopped by the operator; results below are partial." if cancel.is_set() else None,
             )
         except Exception as exc:  # noqa: BLE001 - record any failure on the job
             self._set(
                 job_id,
-                status="failed",
+                status="cancelled" if cancel.is_set() else "failed",
                 finished_at=utc_now(),
-                error=f"{type(exc).__name__}: {exc}",
+                error=(
+                    "Stopped by the operator before completion."
+                    if cancel.is_set() else f"{type(exc).__name__}: {exc}"
+                ),
             )
+        finally:
+            self._cancels.pop(job_id, None)

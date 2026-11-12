@@ -1560,7 +1560,17 @@ def run_commix(url: str, param: str | None = None, data: str | None = None) -> l
         cmd, capture_output=True, text=True, timeout=600, cwd=str(COMMIX_SCRIPT.parent), check=False,
     )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    detected = _positive_detection(output, ("vulnerable", "os-shell"))
+    # Tightened to match the other exploit tools (sqlmap/ghauri/dalfox/xsstrike):
+    # a bare "vulnerable" substring also matches commix's own in-progress/heuristic
+    # phrasing ("might be vulnerable", "appears to be vulnerable") and banner text,
+    # which are NOT confirmations and would mislabel a non-finding as Critical —
+    # the single highest-impact severity here. Commix prints the exact phrase
+    # "is vulnerable to" (e.g. "The (GET) parameter 'x' is vulnerable to ...
+    # Command Injection technique") ONLY after it validates an injection by
+    # sending payloads and comparing responses, and "os-shell"/"pseudo-terminal
+    # shell" appear only once an interactive shell is actually obtained. Keying
+    # on these makes a True a genuinely exploitable command-injection vector.
+    detected = _positive_detection(output, ("is vulnerable to", "os-shell", "pseudo-terminal shell"))
     # Tool-confirmed OS command injection is effectively remote code execution,
     # the highest-impact class here -> Critical on confirmation (see run_sqlmap
     # for the full rationale); verified stays False pending human reproduction.
