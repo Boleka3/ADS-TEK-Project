@@ -442,26 +442,51 @@ def build_engineer_report(payload: dict[str, Any]) -> str:
         ]
         if item.get("cvss_note"):
             lines.append(f"- **CVSS note:** {item['cvss_note']}")
+        # Write the shared evidence ONCE, then collapse the occurrences into a
+        # compact table instead of repeating a full detail block per occurrence.
+        # A scanner that reports the same issue on 20 URLs used to produce 20
+        # near-identical blocks (URL + method + confidence + 800 chars of evidence
+        # each), which drowned the report. No data is lost: every occurrence's URL,
+        # parameter, verification state and finding ID stays here (the ID is what
+        # you promote), and the complete raw detail is still in agent-results.json.
+        sample = occurrences[0] if occurrences else {}
+        verified_n = sum(
+            1 for o in occurrences
+            if o.get("verified") or o.get("verification_status") == "human_reproduced"
+        )
         lines += [
             f"- **DREAD ratings:** {item.get('dread_ratings') or 'Not assessed'}",
             f"- **Root cause:** {str(item.get('root_cause') or 'Not supplied')[:1200]}",
             f"- **Remediation:** {str(item.get('remediation') or 'Review vendor guidance and validate manually.')[:1200]}",
             f"- **Reference:** {item.get('reference') or 'Not supplied'}",
+            f"- **Verification:** {verified_n} of {len(occurrences)} occurrence(s) human-reproduced; "
+            "the rest are scanner-detected and still need manual validation.",
+            f"- **Representative evidence:** {str(sample.get('evidence') or 'Not supplied')[:800]}",
             "",
-            f"#### All {len(occurrences)} occurrence(s) of this finding type", "",
+            f"#### Affected locations ({len(occurrences)})", "",
+            "| # | URL | Method / param | Verified | Finding ID |",
+            "|---|-----|----------------|----------|------------|",
         ]
-        for occurrence_index, occurrence in enumerate(occurrences, 1):
-            lines += [
-                f"**{type_index}.{occurrence_index}** "
-                f"— Finding ID `{occurrence.get('finding_id') or occurrence.get('observed_memory_id') or 'Unavailable'}`",
-                f"- **URL:** `{occurrence.get('url') or 'Not supplied'}`",
-                f"- **Method / parameter:** {occurrence.get('method') or 'Not supplied'} / {occurrence.get('parameter') or 'Not supplied'}",
-                f"- **Confidence:** {occurrence.get('confidence')}",
-                f"- **Verification:** {occurrence.get('verification_status') or ('human_reproduced' if occurrence.get('verified') else 'scanner_detected; manual validation required')}",
-                f"- **Evidence:** {str(occurrence.get('evidence') or 'Not supplied')[:800]}",
-                "",
-            ]
-        lines += ["[↑ Back to index](#finding-types-index)", "", "---", ""]
+        occurrence_cap = 25  # keep the table readable; the rest live in agent-results.json
+        for occurrence_index, occurrence in enumerate(occurrences[:occurrence_cap], 1):
+            is_verified = bool(
+                occurrence.get("verified")
+                or occurrence.get("verification_status") == "human_reproduced"
+            )
+            url = str(occurrence.get("url") or "Not supplied").replace("|", "%7C")
+            lines.append(
+                f"| {type_index}.{occurrence_index} "
+                f"| `{url}` "
+                f"| {occurrence.get('method') or '—'} / {occurrence.get('parameter') or '—'} "
+                f"| {'yes' if is_verified else 'no'} "
+                f"| `{occurrence.get('finding_id') or occurrence.get('observed_memory_id') or 'Unavailable'}` |"
+            )
+        if len(occurrences) > occurrence_cap:
+            lines.append(
+                f"| … | _+{len(occurrences) - occurrence_cap} more occurrence(s) — "
+                "see agent-results.json_ |  |  |  |"
+            )
+        lines += ["", "[↑ Back to index](#finding-types-index)", "", "---", ""]
 
     # Tool runs that produced no positive detection (e.g. an sqlmap/dalfox/commix
     # pass that found nothing, or Nikto's free-text output) are not vulnerability

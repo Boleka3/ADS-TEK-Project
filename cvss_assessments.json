@@ -1,0 +1,7 @@
+{
+  "ghauri|SQL injection candidate": {
+    "note": "Human-assessed for this specific finding type.",
+    "score": 7.3,
+    "vector": "CVSS:3.1/AV:A/AC:H/PR:H/UI:R/S:C/C:H/I:H/A:H"
+  }
+}
