@@ -37,10 +37,46 @@ COMMIX_SCRIPT = PROJECT_DIR / "Commix" / "commix.py"
 # the Docker/API deployment points this at the external ZAP via PENTEST_ZAP_API
 # (e.g. http://host.docker.internal:8080 or a compose service name).
 ZAP_API = os.getenv("PENTEST_ZAP_API", "http://127.0.0.1:8080").rstrip("/")
-REQUEST_TIMEOUT = 15
-ZAP_SPIDER_TIMEOUT = 180
-ZAP_AJAX_SPIDER_TIMEOUT = 180
-ZAP_ACTIVE_SCAN_TIMEOUT = 1200
+# All timeouts are environment-tunable so a slower machine (or a larger target)
+# can raise them without editing code. Defaults suit a local Juice Shop run.
+REQUEST_TIMEOUT = int(os.getenv("PENTEST_REQUEST_TIMEOUT", "15"))
+ZAP_SPIDER_TIMEOUT = int(os.getenv("PENTEST_ZAP_SPIDER_TIMEOUT", "300"))
+ZAP_AJAX_SPIDER_TIMEOUT = int(os.getenv("PENTEST_ZAP_AJAX_SPIDER_TIMEOUT", "300"))
+ZAP_ACTIVE_SCAN_TIMEOUT = int(os.getenv("PENTEST_ZAP_ACTIVE_SCAN_TIMEOUT", "1800"))
+# A dedicated, longer budget for paging ZAP's accumulated alerts at the end of a
+# scan: on a big target this can exceed the 15s REQUEST_TIMEOUT, and losing it
+# would discard every ZAP finding. Kept separate so it is tuned independently.
+ZAP_RESULT_TIMEOUT = int(os.getenv("PENTEST_ZAP_RESULT_TIMEOUT", "120"))
+
+
+# Per-tool subprocess timeouts (seconds). Each heavy/deep tool gets a budget
+# matched to its workload so it finishes instead of being killed mid-scan (the
+# cause of run-to-run variance). Every one is overridable via
+# PENTEST_TOOL_TIMEOUT_<NAME>, with PENTEST_TOOL_TIMEOUT_DEFAULT as the fallback.
+_TOOL_TIMEOUT_DEFAULT = int(os.getenv("PENTEST_TOOL_TIMEOUT_DEFAULT", "600"))
+
+
+def _tool_timeout(name: str, fallback: int) -> int:
+    return int(os.getenv(f"PENTEST_TOOL_TIMEOUT_{name.upper()}", str(fallback)))
+
+
+TIMEOUT_SUBFINDER   = _tool_timeout("subfinder", 180)
+TIMEOUT_AMASS       = _tool_timeout("amass", 600)
+TIMEOUT_ASSETFINDER = _tool_timeout("assetfinder", 180)
+TIMEOUT_NAABU       = _tool_timeout("naabu", 300)
+TIMEOUT_NMAP        = _tool_timeout("nmap", 600)
+TIMEOUT_KATANA      = _tool_timeout("katana", 300)
+TIMEOUT_HAKRAWLER   = _tool_timeout("hakrawler", 300)
+TIMEOUT_ARJUN       = _tool_timeout("arjun", 600)
+TIMEOUT_FFUF        = _tool_timeout("ffuf", 600)
+TIMEOUT_GOBUSTER    = _tool_timeout("gobuster", 600)
+TIMEOUT_NUCLEI      = _tool_timeout("nuclei", 900)
+TIMEOUT_NIKTO       = _tool_timeout("nikto", 900)
+TIMEOUT_SQLMAP      = _tool_timeout("sqlmap", 900)
+TIMEOUT_GHAURI      = _tool_timeout("ghauri", 900)
+TIMEOUT_DALFOX      = _tool_timeout("dalfox", 600)
+TIMEOUT_XSSTRIKE    = _tool_timeout("xsstrike", 600)
+TIMEOUT_COMMIX      = _tool_timeout("commix", 900)
 WILDCARD_MATCH_STATUSES = {200, 204, 301, 302, 307, 401, 403}
 
 # Authentication header threaded into every tool call for this run, if the
@@ -629,7 +665,7 @@ def tool_availability() -> dict[str, tuple[bool, str]]:
 def run_subfinder(domain: str) -> list[dict[str, Any]]:
     if domain.lower() in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("Subdomain enumeration is not meaningful for a localhost target.")
-    proc = _run(["subfinder", "-d", domain, "-silent"], timeout=180)
+    proc = _run(["subfinder", "-d", domain, "-silent"], timeout=TIMEOUT_SUBFINDER)
     _check_process("subfinder", proc)
     return [_record("subfinder", kind="observation", name="Discovered subdomain", url=f"https://{line.strip()}", evidence=line.strip()) for line in proc.stdout.splitlines() if line.strip()]
 
@@ -637,7 +673,7 @@ def run_subfinder(domain: str) -> list[dict[str, Any]]:
 def run_amass(domain: str) -> list[dict[str, Any]]:
     if domain.lower() in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("Subdomain enumeration is not meaningful for a localhost target.")
-    proc = _run(["amass", "enum", "-passive", "-d", domain], timeout=300)
+    proc = _run(["amass", "enum", "-passive", "-d", domain], timeout=TIMEOUT_AMASS)
     _check_process("amass", proc)
     return [_record("amass", kind="observation", name="Discovered subdomain", url=f"https://{line.strip()}", evidence=line.strip()) for line in proc.stdout.splitlines() if line.strip()]
 
@@ -645,7 +681,7 @@ def run_amass(domain: str) -> list[dict[str, Any]]:
 def run_assetfinder(domain: str) -> list[dict[str, Any]]:
     if domain.lower() in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("Subdomain enumeration is not meaningful for a localhost target.")
-    proc = _run(["assetfinder", "--subs-only", domain], timeout=180)
+    proc = _run(["assetfinder", "--subs-only", domain], timeout=TIMEOUT_ASSETFINDER)
     _check_process("assetfinder", proc)
     return [_record("assetfinder", kind="observation", name="Discovered subdomain", url=f"https://{line.strip()}", evidence=line.strip()) for line in proc.stdout.splitlines() if line.strip()]
 
@@ -656,7 +692,7 @@ def run_naabu(hosts: list[str]) -> list[dict[str, Any]]:
     safe_hosts = [ensure_local_host(host) for host in hosts]
     if not safe_hosts:
         return []
-    proc = _run(["naabu", "-host", ",".join(safe_hosts), "-silent"], timeout=240)
+    proc = _run(["naabu", "-host", ",".join(safe_hosts), "-silent"], timeout=TIMEOUT_NAABU)
     _check_process("naabu", proc)
     results = []
     for line in proc.stdout.splitlines():
@@ -668,7 +704,7 @@ def run_naabu(hosts: list[str]) -> list[dict[str, Any]]:
 
 def run_nmap(host: str) -> list[dict[str, Any]]:
     safe_host = ensure_local_host(host)
-    proc = _run(["nmap", "-sV", "--reason", safe_host], timeout=360)
+    proc = _run(["nmap", "-sV", "--reason", safe_host], timeout=TIMEOUT_NMAP)
     _check_process("nmap", proc)
     output = (proc.stdout or "").strip()
     return [_record("nmap", kind="observation", name="Nmap service-detection output", severity="Informational", evidence=output[:12000], raw_output=output)] if output else []
@@ -727,17 +763,17 @@ def run_katana(url: str) -> list[dict[str, Any]]:
     attempts = [
         (
             ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-hl", "-xhr", "-j", *auth],
-            240,
+            TIMEOUT_KATANA,
             "headless JavaScript/XHR crawl",
         ),
         (
             ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-aff", "-j", *auth],
-            180,
+            TIMEOUT_KATANA,
             "JavaScript/form crawl without headless browser",
         ),
         (
             ["katana", "-u", safe_url, "-silent", "-depth", "3", "-jc", "-j", *auth],
-            180,
+            TIMEOUT_KATANA,
             "JavaScript endpoint parsing",
         ),
     ]
@@ -764,7 +800,7 @@ def run_hakrawler(url: str) -> list[dict[str, Any]]:
     cmd = ["hakrawler"]
     if CURRENT_AUTH_HEADER:
         cmd.extend(["-h", CURRENT_AUTH_HEADER])
-    proc = _run(cmd, input_data=safe_url + "\n", timeout=240)
+    proc = _run(cmd, input_data=safe_url + "\n", timeout=TIMEOUT_HAKRAWLER)
     _check_process("hakrawler", proc)
     return _discovered_url_records("hakrawler", proc.stdout, safe_url)
 
@@ -784,7 +820,7 @@ def run_arjun(url: str) -> list[dict[str, Any]]:
 
     discovered_params: list[str] = []
     with tempfile.NamedTemporaryFile("r", suffix=".json", delete=True) as handle:
-        proc = _run(["arjun", "-u", safe_url, "-oJ", handle.name, "-m", "GET"], timeout=600)
+        proc = _run(["arjun", "-u", safe_url, "-oJ", handle.name, "-m", "GET"], timeout=TIMEOUT_ARJUN)
         _check_process("arjun", proc)
         try:
             handle.seek(0)
@@ -888,7 +924,7 @@ def run_ffuf(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
     cmd = ["ffuf", "-u", f"{safe_url}/FUZZ", "-w", selected_wordlist, "-mc", "200,204,301,302,307,401,403", "-s"]
     if CURRENT_AUTH_HEADER:
         cmd.extend(["-H", CURRENT_AUTH_HEADER])
-    proc = _run(cmd, timeout=360)
+    proc = _run(cmd, timeout=TIMEOUT_FFUF)
     _check_process("ffuf", proc)
     results = []
     for line in proc.stdout.splitlines():
@@ -912,7 +948,7 @@ def run_gobuster(url: str, wordlist: str | None = None) -> list[dict[str, Any]]:
     cmd = ["gobuster", "dir", "-u", safe_url, "-w", selected_wordlist, "-q", "--no-color"]
     if CURRENT_AUTH_HEADER:
         cmd.extend(["-H", CURRENT_AUTH_HEADER])
-    proc = _run(cmd, timeout=360)
+    proc = _run(cmd, timeout=TIMEOUT_GOBUSTER)
     # Gobuster has its own server-side wildcard detector. If our probe did not
     # catch the fallback page but gobuster does, treat it as a clean skip rather
     # than a hard error, mirroring the ffuf behaviour above.
@@ -944,7 +980,7 @@ def run_nuclei(url: str) -> list[dict[str, Any]]:
     cmd = ["nuclei", "-u", safe_url, "-jsonl", "-silent", "-no-color"]
     if CURRENT_AUTH_HEADER:
         cmd.extend(["-H", CURRENT_AUTH_HEADER])
-    proc = _run(cmd, timeout=600)
+    proc = _run(cmd, timeout=TIMEOUT_NUCLEI)
     _check_process("nuclei", proc)
     findings = []
     for line in proc.stdout.splitlines():
@@ -977,7 +1013,7 @@ def run_nuclei(url: str) -> list[dict[str, Any]]:
 
 def run_nikto(url: str) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    proc = _run(["nikto", "-h", safe_url, "-nointeractive"], timeout=600)
+    proc = _run(["nikto", "-h", safe_url, "-nointeractive"], timeout=TIMEOUT_NIKTO)
     _check_process("nikto", proc)
     output = (proc.stdout or "").strip()
     # Nikto's text output is retained as a scanner observation; severity is not
@@ -995,7 +1031,15 @@ def zap_health_check() -> str:
         raise RuntimeError(f"ZAP API is not reachable at {ZAP_API}: {exc}") from exc
 
 
-def _zap_poll_status(endpoint: str, scan_id: str, timeout_seconds: int, label: str) -> None:
+def _zap_poll_status(endpoint: str, scan_id: str, timeout_seconds: int, label: str) -> bool:
+    """Poll a ZAP spider/active-scan until it reaches 100% or the budget runs out.
+
+    Returns True if it finished, False if it timed out. It deliberately does NOT
+    raise on timeout: ZAP accumulates spider URLs and alerts AS IT RUNS, so a scan
+    that is only partway done has still produced real results. The old behaviour
+    raised, which threw away every alert ZAP had already found when a big target
+    ran past the time budget. The caller now harvests whatever exists either way.
+    """
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         response = requests.get(
@@ -1007,9 +1051,10 @@ def _zap_poll_status(endpoint: str, scan_id: str, timeout_seconds: int, label: s
         status = str(response.json().get("status", "0"))
         print(f"  -> ZAP {label} progress: {status}%", flush=True)
         if status == "100":
-            return
+            return True
         time.sleep(5)
-    raise TimeoutError(f"ZAP {label} did not finish within {timeout_seconds} seconds.")
+    print(f"  -> ZAP {label} hit its {timeout_seconds}s budget; keeping the partial results found so far.", flush=True)
+    return False
 
 
 # ZAP 2.17.0's AJAX Spider results endpoint returns raw HTTP message records
@@ -1360,23 +1405,48 @@ def _run_zap_scan(safe_url: str, context_name: str, context_id: str) -> list[dic
     scan_id = str(scan_response.json().get("scan", ""))
     if not scan_id:
         raise RuntimeError(f"ZAP did not return an active scan ID: {scan_response.text[:500]}")
-    _zap_poll_status("/JSON/ascan/view/status/", scan_id, ZAP_ACTIVE_SCAN_TIMEOUT, "active scan")
+    finished = _zap_poll_status("/JSON/ascan/view/status/", scan_id, ZAP_ACTIVE_SCAN_TIMEOUT, "active scan")
+    active_scan_progress = 100
+    if not finished:
+        # Capture how far it got (for the report status line) before stopping it.
+        try:
+            _s = requests.get(f"{ZAP_API}/JSON/ascan/view/status/", params={"scanId": scan_id}, timeout=REQUEST_TIMEOUT)
+            active_scan_progress = int(str(_s.json().get("status", "0")) or "0")
+        except (requests.RequestException, ValueError):
+            active_scan_progress = -1
+        # Tell ZAP to stop the overrunning scan so it does not keep consuming the
+        # daemon and block the next run; the alerts it already raised are kept.
+        try:
+            requests.get(f"{ZAP_API}/JSON/ascan/action/stop/", params={"scanId": scan_id}, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException:
+            pass
 
     findings: list[dict[str, Any]] = []
     for found_url in all_spider_urls:
         if not is_valid_discovered_url(found_url, safe_url):
             continue
         findings.append(_record("zap", kind="observation", name="ZAP spider discovered URL", url=found_url, evidence=found_url))
+    # Harvest the alerts ZAP accumulated. This was the last silent "lose
+    # everything" path: it used the 15s REQUEST_TIMEOUT and was unwrapped, so a
+    # slow/large fetch threw and discarded every ZAP finding. It now gets its own
+    # longer budget (ZAP_RESULT_TIMEOUT) and any error ends pagination with the
+    # alerts collected so far, rather than aborting the whole ZAP step.
     offset = 0
     page_size = 500
+    alert_fetch_ok = True
     while True:
-        response = requests.get(
-            f"{ZAP_API}/JSON/core/view/alerts/",
-            params={"baseurl": safe_url, "start": offset, "count": page_size},
-            timeout=REQUEST_TIMEOUT,
-        )
-        response.raise_for_status()
-        alerts = response.json().get("alerts", [])
+        try:
+            response = requests.get(
+                f"{ZAP_API}/JSON/core/view/alerts/",
+                params={"baseurl": safe_url, "start": offset, "count": page_size},
+                timeout=ZAP_RESULT_TIMEOUT,
+            )
+            response.raise_for_status()
+            alerts = response.json().get("alerts", [])
+        except (requests.RequestException, ValueError) as exc:
+            print(f"  -> ZAP alert fetch stopped early ({type(exc).__name__}); keeping {len(findings)} record(s) collected so far.", flush=True)
+            alert_fetch_ok = False
+            break
         for alert in alerts:
             findings.append(_record(
                 "zap",
@@ -1397,6 +1467,24 @@ def _run_zap_scan(safe_url: str, context_name: str, context_id: str) -> list[dic
         if len(alerts) < page_size:
             break
         offset += page_size
+
+    # A single, explicit status record (not a finding) so the operator can always
+    # tell a complete ZAP scan from a partial one — the count no longer looks
+    # random. reporting.py surfaces this as a one-line note in the reports.
+    if finished:
+        status_note = "ZAP active scan completed in full."
+    elif active_scan_progress >= 0:
+        status_note = (f"ZAP active scan stopped at {active_scan_progress}% (time budget reached); "
+                       "ZAP findings are partial — raise PENTEST_ZAP_ACTIVE_SCAN_TIMEOUT for a full scan.")
+    else:
+        status_note = ("ZAP active scan did not complete (time budget reached); ZAP findings are partial — "
+                       "raise PENTEST_ZAP_ACTIVE_SCAN_TIMEOUT for a full scan.")
+    if not alert_fetch_ok:
+        status_note += " Alert download was cut short, so some alerts may be missing."
+    findings.insert(0, _record(
+        "zap", kind="tool_output", name="ZAP scan status",
+        severity="Unclassified", evidence=status_note, raw_output=status_note,
+    ))
     return findings
 
 
@@ -1433,7 +1521,7 @@ def run_sqlmap(url: str, param: str | None = None, data: str | None = None) -> l
     headers = _combined_headers_arg()
     if headers:
         cmd.extend(["--headers", headers])
-    proc = _run(cmd, timeout=600)
+    proc = _run(cmd, timeout=TIMEOUT_SQLMAP)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     # Verified against sqlmap 1.10.11's actual source (lib/controller/controller.py):
     # "is vulnerable" is the real per-technique confirmation, printed even in
@@ -1462,7 +1550,11 @@ def run_sqlmap(url: str, param: str | None = None, data: str | None = None) -> l
 
 def run_ghauri(url: str, param: str | None = None, data: str | None = None) -> list[dict[str, Any]]:
     safe_url = ensure_local_url(url)
-    cmd = ["ghauri", "-u", safe_url, "--batch"]
+    # --level 3 is ghauri's maximum detection level: on top of GET/POST points it
+    # also tests the Cookie and other HTTP headers, mirroring the sqlmap --level=5
+    # hardening. Ghauri has no destructive "risk" dial (it does not run data-
+    # altering payloads), so raising the level only widens WHERE it looks.
+    cmd = ["ghauri", "-u", safe_url, "--batch", "--level", "3"]
     if param:
         cmd.extend(["-p", param])
     if data:
@@ -1474,7 +1566,7 @@ def run_ghauri(url: str, param: str | None = None, data: str | None = None) -> l
     headers = _combined_headers_arg()
     if headers:
         cmd.extend(["--headers", headers])
-    proc = _run(cmd, timeout=600)
+    proc = _run(cmd, timeout=TIMEOUT_GHAURI)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     # Ghauri mirrors sqlmap's output: it prints "parameter '...' is vulnerable"
     # and the summary "identified the following injection point(s)" only after it
@@ -1504,7 +1596,7 @@ def run_dalfox(url: str, data: str | None = None) -> list[dict[str, Any]]:
     # take — so each header gets its own -H flag here, not _combined_headers_arg.
     for header_line in filter(None, (CURRENT_AUTH_HEADER, "Content-Type: application/json" if data else None)):
         cmd.extend(["-H", header_line])
-    proc = _run(cmd, timeout=600)
+    proc = _run(cmd, timeout=TIMEOUT_DALFOX)
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     # Require an actual proof-of-concept line, not the "XSS found N XSS" summary
     # count. Observed live (dalfox 3.2.4) against a local reflective endpoint: a
@@ -1536,7 +1628,7 @@ def run_xsstrike(url: str, data: str | None = None) -> list[dict[str, Any]]:
     if headers:
         cmd.extend(["--headers", headers])
     proc = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=600, cwd=str(XSSTRIKE_SCRIPT.parent), check=False,
+        cmd, capture_output=True, text=True, timeout=TIMEOUT_XSSTRIKE, cwd=str(XSSTRIKE_SCRIPT.parent), check=False,
     )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     # "Efficiency: 100" is XSStrike's own confirmation that a payload reflects
@@ -1580,7 +1672,7 @@ def run_commix(url: str, param: str | None = None, data: str | None = None) -> l
     if headers:
         cmd.extend(["--headers", headers])
     proc = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=600, cwd=str(COMMIX_SCRIPT.parent), check=False,
+        cmd, capture_output=True, text=True, timeout=TIMEOUT_COMMIX, cwd=str(COMMIX_SCRIPT.parent), check=False,
     )
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     # Tightened to match the other exploit tools (sqlmap/ghauri/dalfox/xsstrike):

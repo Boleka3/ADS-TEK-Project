@@ -114,6 +114,16 @@ def remember_verified_finding(
         documents=[description or "Unspecified verified finding"],
         metadatas=[merged],
     )
+    # The same finding started life in the OBSERVED tier (every scanner finding is
+    # auto-stored there). Once it is human-verified it must not appear twice, so
+    # remove the observed copy — memory then holds exactly one record for it, the
+    # verified one. Same id in both tiers, so this is an exact, safe delete; if no
+    # observed copy exists (e.g. a finding verified without a prior scan record),
+    # the delete is a harmless no-op.
+    try:
+        observed_collection.delete(ids=[finding_id])
+    except Exception:
+        pass
 
 
 def remember_finding(

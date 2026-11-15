@@ -178,9 +178,47 @@ def get_scan(job_id: str) -> JobDetail:
 def get_results(job_id: str) -> dict:
     _require_job(job_id)
     try:
-        return agent.load_results_payload(_manager().job_dir(job_id))
+        payload = agent.load_results_payload(_manager().job_dir(job_id))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="No results yet; the scan may still be running.") from exc
+    # Apply CVSS scores (scanner -> human-assessed override -> baseline for Low/Info)
+    # at read time so the Findings page shows an assessment made after the scan,
+    # and a baseline for low findings, instead of "not supplied". Non-destructive:
+    # load_results_payload re-reads from disk each call, so nothing is written back.
+    from reporting import enrich_findings_with_cvss
+    return enrich_findings_with_cvss(payload)
+
+
+@app.get("/findings/{finding_id}")
+def find_finding(finding_id: str) -> dict:
+    """Locate a finding by its 32-hex ID across every stored scan.
+
+    Powers the left-rail search: returns the owning job plus the finding (with
+    CVSS applied) so the dashboard can jump straight to it. Searches newest jobs
+    first and returns the first match; 404 if no stored scan contains the ID.
+    """
+    import re
+    from reporting import enrich_findings_with_cvss
+
+    if not re.fullmatch(r"[a-fA-F0-9]{32}", finding_id or ""):
+        raise HTTPException(status_code=400, detail="Finding ID must be 32 hexadecimal characters.")
+    for job in _manager().list_jobs():
+        job_id = job.get("job_id")
+        if not job_id:
+            continue
+        try:
+            payload = agent.load_results_payload(_manager().job_dir(job_id))
+        except FileNotFoundError:
+            continue
+        try:
+            target = ensure_local_url(str(payload.get("target") or ""))
+        except ValueError:
+            continue
+        enrich_findings_with_cvss(payload)
+        selected = agent.locate_finding(payload, finding_id, target)
+        if selected is not None:
+            return {"job_id": job_id, "target": payload.get("target"), "finding": selected}
+    raise HTTPException(status_code=404, detail=f"Finding {finding_id} was not found in any stored scan.")
 
 
 @app.get("/scans/{job_id}/reports/{report}", response_class=PlainTextResponse)

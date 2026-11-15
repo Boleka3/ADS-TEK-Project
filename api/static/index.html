@@ -15,7 +15,8 @@
   <svg width="0" height="0" aria-hidden="true" style="position:absolute">
     <defs>
       <g id="i-scans"><path d="M3 5h18M3 12h18M3 19h18" /></g>
-      <g id="i-findings"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></g>
+      <g id="i-findings"><path d="M6 21V4M6 4h11l-2.2 3.5L17 11H6" /></g>
+      <g id="i-search"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></g>
       <g id="i-reports"><path d="M6 3h8l4 4v14H6zM14 3v4h4" /><path d="M9 12h6M9 16h6" /></g>
       <g id="i-health"><path d="M3 12h4l2-5 4 10 2-5h6" /></g>
       <g id="i-plus"><path d="M12 5v14M5 12h14" /></g>
@@ -28,7 +29,9 @@
       <g id="i-sun"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19" /></g>
       <g id="i-moon"><path d="M20 14a8 8 0 1 1-10-10 7 7 0 0 0 10 10z" /></g>
       <g id="i-target"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3" /><path d="M12 1v3M12 20v3M1 12h3M20 12h3" /></g>
-      <g id="i-dot"><circle cx="12" cy="12" r="3.5" /></g>
+      <g id="i-dot"><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none" /></g>
+      <g id="i-gauge"><path d="M4 15a8 8 0 0 1 16 0" /><path d="M12 15l4.5-3.5" /></g>
+      <g id="i-shield"><path d="M12 3l7 3v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z" /></g>
     </defs>
   </svg>
 
@@ -44,6 +47,7 @@
       <nav class="rail__nav" id="nav">
         <a class="navitem" data-view="scans"    href="#/scans"><svg viewBox="0 0 24 24" class="ic"><use href="#i-scans"/></svg><span>Scans</span></a>
         <a class="navitem" data-view="findings" href="#/findings"><svg viewBox="0 0 24 24" class="ic"><use href="#i-findings"/></svg><span>Findings</span></a>
+        <a class="navitem" data-view="search"   href="#/search"><svg viewBox="0 0 24 24" class="ic"><use href="#i-search"/></svg><span>Search</span></a>
         <a class="navitem" data-view="reports"  href="#/reports"><svg viewBox="0 0 24 24" class="ic"><use href="#i-reports"/></svg><span>Reports</span></a>
         <a class="navitem" data-view="health"   href="#/health"><svg viewBox="0 0 24 24" class="ic"><use href="#i-health"/></svg><span>Health</span></a>
       </nav>

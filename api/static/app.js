@@ -362,13 +362,19 @@ async function viewFindings() {
     readout.innerHTML = "";
     readout.append(h("b", { text: String(shown.length) }), document.createTextNode(` shown · `), h("b", { text: String(verified) }), document.createTextNode(` verified · `), h("b", { text: String(shown.length - verified) }), document.createTextNode(` observed`));
     grid.replaceChildren(...shown.map((f) => findingCard(f, sid)));
+    if (state.expandFid) {
+      const hit = grid.querySelector('.finding[data-fid="' + CSS.escape(state.expandFid) + '"]');
+      if (hit) { hit.scrollIntoView({ behavior: "smooth", block: "center" }); hit.classList.add("finding--flash"); }
+      else notify("Finding is in this scan", "It may be filtered out; showing all severities.", "");
+      state.expandFid = null;
+    }
   }
   renderGrid();
 }
 
 function findingCard(f, sid) {
   const verified = f.verified === true || f.verification_status === "human_reproduced";
-  const card = h("div", { class: "finding " + (verified ? "verified" : "observed"), "aria-expanded": "false" });
+  const card = h("div", { class: "finding " + (verified ? "verified" : "observed"), dataset: { fid: f._id || "" }, "aria-expanded": (state.expandFid && f._id === state.expandFid) ? "true" : "false" });
   const row = h("button", { class: "finding__row", onClick: () => { const open = card.getAttribute("aria-expanded") === "true"; card.setAttribute("aria-expanded", open ? "false" : "true"); } }, [
     sevTag(f.severity),
     h("div", { class: "finding__name" }, [
@@ -395,7 +401,7 @@ function findingCard(f, sid) {
       verified
         ? h("span", { class: "vstate vstate--verified" }, [icon("stamp"), "Verified in memory"])
         : h("button", { class: "btn btn--sm btn--primary", onClick: (ev) => openVerify(f, sid, ev.currentTarget) }, [icon("stamp"), "Promote"]),
-      h("button", { class: "btn btn--sm", onClick: () => openCvss(f, sid) }, "Assess CVSS"),
+      h("button", { class: "btn btn--sm", onClick: () => openCvss(f, sid) }, [icon("gauge"), "Assess CVSS"]),
     ]),
   ]);
   card.append(row, body);
@@ -653,6 +659,42 @@ function renderMarkdown(md) {
 }
 
 /* ------------------------------- router ---------------------------------- */
+/* ------------------------------- search ---------------------------------- */
+function _searchErr(text) {
+  return h("div", { class: "search__err" }, [icon("close"), h("span", { text })]);
+}
+async function viewSearch() {
+  setView("search");
+  const input = h("input", { class: "input search__input", type: "text", maxlength: "64",
+    placeholder: "Paste a finding or scan ID…", autocomplete: "off", spellcheck: "false" });
+  const msg = h("div", { class: "search__msg" });
+  const run = async () => {
+    const id = (input.value || "").trim().toLowerCase();
+    msg.replaceChildren();
+    if (!/^[a-f0-9]{32}$/.test(id)) { msg.append(_searchErr("Enter a 32-character hex ID — findings and scans both use this format.")); return; }
+    try { await api("/scans/" + id); state.selectedId = id; location.hash = "#/scan/" + id; return; } catch (e) {}
+    try {
+      const r = await api("/findings/" + id);
+      state.selectedId = r.job_id; state.sevFilter = "all"; state.expandFid = id;
+      if (location.hash.replace(/^#\/?/, "") === "findings") viewFindings(); else location.hash = "#/findings";
+      return;
+    } catch (e) {}
+    msg.append(_searchErr("No scan or finding was found with that ID in any stored run."));
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); run(); } });
+  const panel = h("div", { class: "panel search__panel" }, [
+    h("div", { class: "search__box" }, [icon("search"), input]),
+    h("div", { class: "search__actions" }, [h("button", { class: "btn btn--primary", onClick: run }, [icon("search"), "Search"])]),
+    h("p", { class: "search__hint", text: "Looks up a scan by its job ID, or a finding by its finding ID, across every stored scan. A finding's ID is on its detail panel; a scan's ID is in its URL." }),
+    msg,
+  ]);
+  mount(h("div", { class: "wrap" }, [
+    h("div", { class: "viewhead" }, h("div", {}, [h("h1", { text: "Search" }), h("div", { class: "sub", text: "Jump straight to any scan or finding by its ID." })])),
+    panel,
+  ]));
+  setTimeout(() => { try { input.focus(); } catch {} }, 30);
+}
+
 function route() {
   stopPoll();
   const hash = location.hash.replace(/^#\/?/, "") || "scans";
@@ -660,6 +702,7 @@ function route() {
   if (parts[0] === "scan" && parts[1]) return viewScanDetail(parts[1]);
   switch (parts[0]) {
     case "findings": return viewFindings();
+    case "search": return viewSearch();
     case "reports": return viewReports();
     case "health": return viewHealth();
     default: return viewScans();

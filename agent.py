@@ -528,6 +528,26 @@ _FALLBACK_CATEGORY_PRIORITY = (
     "recon",
 )
 
+# Agent-mode coverage floor: the essential phases a scan should not skip. Agent
+# mode is LLM-driven, so the model can fixate on one category and leave whole
+# phases untested (one run finds lots, the next finds nothing). This is the fix:
+# when the remaining step budget is only just enough to still touch each uncovered
+# essential phase that currently HAS candidate actions, the agent forces one
+# deterministic action from the highest-priority uncovered phase instead of asking
+# the model. Early steps are untouched — the model still drives while budget is
+# ample — so this adds a floor without removing the model's freedom.
+_COVERAGE_FLOOR_CATEGORIES = (
+    "crawl",
+    "param_discovery",
+    "vuln_scan",
+    "deep_scan",
+    "exploit_confirm_sqli",
+    "exploit_confirm_xss",
+    "exploit_confirm_cmdi",
+    "exploit_confirm_lfi",
+    "exploit_confirm_ssti",
+)
+
 
 def _fallback_action(options: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Pick a deterministic, pre-validated action when the model will not choose.
@@ -615,6 +635,16 @@ def _format_memory_context(matches: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+# Identifies the scan that produced a finding, stamped into memory metadata so
+# the export can show which run each record came from. Set at the start of a run.
+_CURRENT_RUN_ID: str = "unknown"
+
+
+def _set_run_id(out_dir: Path, started_at: str) -> None:
+    global _CURRENT_RUN_ID
+    _CURRENT_RUN_ID = f"{out_dir.name} @ {started_at}"
+
+
 def _store_observed_finding(finding: dict[str, Any], target: str) -> str | None:
     """Automatically persist every scanner finding as unverified evidence."""
     description = _finding_description(finding).strip(" |")
@@ -641,6 +671,7 @@ def _store_observed_finding(finding: dict[str, Any], target: str) -> str | None:
         "remediation": str(finding.get("remediation") or ""),
         "reference": str(finding.get("reference") or ""),
         "recorded_at": utc_now(),
+        "source_run": _CURRENT_RUN_ID,
     }
     finding["finding_id"] = finding_id
     finding["observed_memory_id"] = finding_id
@@ -705,6 +736,7 @@ def _human_verify_and_store(
         "cvss_score": finding.get("cvss_score"),
         "dread_score": finding.get("dread_score"),
         "dread_ratings_json": json.dumps(ratings, sort_keys=True) if ratings else "",
+        "source_run": _CURRENT_RUN_ID,
     }
     finding["finding_id"] = finding_id
     finding["verified_memory_id"] = finding_id
@@ -818,6 +850,8 @@ def promote_finding(
         "dread_score": selected.get("dread_score"),
         "dread_ratings_json": json.dumps(ratings, sort_keys=True) if ratings else "",
         "manually_promoted": True,
+        "source_run": (str(selected.get("source_run")) if selected.get("source_run")
+                       else (output_dir.name if output_dir is not None else _CURRENT_RUN_ID)),
     }
     remember_verified_finding(
         finding_id=finding_id,
@@ -1058,6 +1092,7 @@ def run_agent(
               "(pass --auth-header or --juiceshop-auto-login to test behind a login).")
 
     started_at = utc_now()
+    _set_run_id(out_dir, started_at)
     payload: dict[str, Any] = {
         "target": target,
         "model": MODEL,
@@ -1077,6 +1112,7 @@ def run_agent(
     print(f"Memory at start: {payload['memory_counts_at_start']}")
     print("Historical memory matches are added to Qwen's next decision context.\n")
 
+    exercised_categories: set[str] = set()
     for step_number in range(1, max_steps + 1):
         if stopped():
             print("Stop requested by the operator; ending the run after the completed steps.")
@@ -1087,23 +1123,45 @@ def run_agent(
             print("No unused, installed, in-scope actions remain. Stopping.")
             break
 
-        try:
-            action = choose_action(context, options)
-        except Exception as exc:
-            # The model failed to return a valid choice. The old behavior burned
-            # the step and, after 3 such failures in a row, stopped the whole
-            # run "safely" — which in practice left a stale, empty, prematurely
-            # "finished" scan (confirmed in output/jobs/*/run.log: real runs
-            # ended at step 3-4 with few or no findings). Instead, fall back to a
-            # deterministic, pre-validated, in-scope action so coverage keeps
-            # advancing. `options` is non-empty here, so a fallback always exists.
-            action = _fallback_action(options)
-            if action is None:  # defensive; unreachable while options is non-empty
-                print(f"[Step {step_number}] Selection failed and no fallback action was available: {exc}. Stopping.")
-                break
-            print(f"[Step {step_number}] Model selection failed ({exc}); using deterministic fallback: "
-                  f"{action['category']}/{action['tool']}.")
+        # Coverage floor: once the remaining budget is only just enough to still
+        # touch each uncovered essential phase that currently has candidates, force
+        # a deterministic pick from the highest-priority uncovered phase so no
+        # essential phase is left untested (see _COVERAGE_FLOOR_CATEGORIES).
+        available_categories = {o["category"] for o in options}
+        uncovered = [c for c in _COVERAGE_FLOOR_CATEGORIES
+                     if c not in exercised_categories and c in available_categories]
+        remaining_steps = max_steps - step_number + 1
+        forced_action = None
+        if uncovered and remaining_steps <= len(uncovered):
+            forced_action = next((o for o in options if o["category"] == uncovered[0]), None)
+
+        if forced_action is not None:
+            action = forced_action
+            action.setdefault(
+                "rationale",
+                f"Coverage floor: ensuring the {action['category']} phase runs before the step budget ends.",
+            )
+            print(f"[Step {step_number}] Coverage floor -> forcing {action['category']}/{action['tool']} "
+                  f"({len(uncovered)} essential phase(s) still uncovered, {remaining_steps} step(s) left).")
+        else:
+            try:
+                action = choose_action(context, options)
+            except Exception as exc:
+                # The model failed to return a valid choice. The old behavior burned
+                # the step and, after 3 such failures in a row, stopped the whole
+                # run "safely" — which in practice left a stale, empty, prematurely
+                # "finished" scan (confirmed in output/jobs/*/run.log: real runs
+                # ended at step 3-4 with few or no findings). Instead, fall back to a
+                # deterministic, pre-validated, in-scope action so coverage keeps
+                # advancing. `options` is non-empty here, so a fallback always exists.
+                action = _fallback_action(options)
+                if action is None:  # defensive; unreachable while options is non-empty
+                    print(f"[Step {step_number}] Selection failed and no fallback action was available: {exc}. Stopping.")
+                    break
+                print(f"[Step {step_number}] Model selection failed ({exc}); using deterministic fallback: "
+                      f"{action['category']}/{action['tool']}.")
         used_actions.add(_action_key(action))
+        exercised_categories.add(action["category"])
         category = action["category"]
         tool_name = action["tool"]
         arguments = action["arguments"]
@@ -1232,6 +1290,7 @@ def run_full_scan(
               "(pass --auth-header or --juiceshop-auto-login to test behind a login).")
 
     started_at = utc_now()
+    _set_run_id(out_dir, started_at)
     payload: dict[str, Any] = {
         "target": target,
         "model": "deterministic-full-scan",

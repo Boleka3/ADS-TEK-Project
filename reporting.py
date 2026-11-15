@@ -177,6 +177,46 @@ def _result_items(result: Any) -> list[dict[str, Any]]:
     return []
 
 
+def enrich_findings_with_cvss(
+    payload: dict[str, Any], cvss_overrides: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Attach a CVSS score to each raw finding, in place, using the same 3-tier
+    precedence as the reports: (1) a vector the scanner itself supplied, (2) a
+    human-assessed override from cvss_assessments.json (keyed tool|name), (3) a
+    baseline vector for Low/Info only.
+
+    The Findings page reads the raw results, which carry CVSS only when the
+    scanner supplied one — so a human assessment made AFTER the scan never showed
+    there. Applying this at read time (never written back to disk) makes the
+    dashboard match the report: the assessed number appears the moment it exists,
+    and Low/Info findings show their baseline instead of "not supplied".
+    """
+    overrides = cvss_overrides if cvss_overrides is not None else load_cvss_overrides()
+    for step in payload.get("steps", []):
+        for item in _result_items(step.get("result")):
+            if item.get("kind") != "finding":
+                continue
+            if item.get("cvss_score") is not None:
+                item.setdefault("cvss_source", "scanner")
+                continue
+            key = f"{item.get('tool')}|{item.get('name')}"
+            override = overrides.get(key)
+            if override is not None:
+                item["cvss_score"] = override.get("score")
+                item["cvss_vector"] = override.get("vector")
+                item["cvss_source"] = "human_assessed"
+                item["cvss_note"] = override.get("note") or "Human-assessed for this finding type."
+            elif normalize_severity(item.get("severity")) in ("low", "info"):
+                baseline = _baseline_cvss_for(item.get("name"))
+                if baseline is not None:
+                    vector, score, justification = baseline
+                    item["cvss_score"] = score
+                    item["cvss_vector"] = vector
+                    item["cvss_source"] = "baseline_reference"
+                    item["cvss_note"] = f"{BASELINE_NOTE} ({justification})"
+    return payload
+
+
 def extract_records(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Pull findings/observations/tool_outputs/errors out of a results payload."""
     findings: list[dict[str, Any]] = []
@@ -337,15 +377,35 @@ def find_high_leverage_fixes(aggregated: list[dict[str, Any]]) -> list[dict[str,
 # Shared header
 # --------------------------------------------------------------------------
 
+def _zap_status_note(payload: dict[str, Any]) -> str | None:
+    """Return the ZAP scan completion note (complete vs partial), if ZAP ran.
+
+    run_zap emits one 'ZAP scan status' record per run. Surfacing it tells the
+    reader that a smaller ZAP count is a *partial* scan that hit its time budget,
+    not a quiet failure — the thing that made run-to-run counts look random.
+    """
+    for step in payload.get("steps", []):
+        for item in _result_items(step.get("result")):
+            if item.get("tool") == "zap" and item.get("name") == "ZAP scan status":
+                note = str(item.get("evidence") or "").strip()
+                if note:
+                    return note
+    return None
+
+
 def _common_header(payload: dict[str, Any]) -> list[str]:
-    return [
+    lines = [
         f"- **Target:** `{payload.get('target')}`",
         f"- **Model:** `{payload.get('model')}`",
         f"- **Scope:** {payload.get('scope', 'localhost only')}",
         f"- **Started (UTC):** {payload.get('started_at')}",
         f"- **Updated (UTC):** {payload.get('updated_at')}",
-        "",
     ]
+    zap_note = _zap_status_note(payload)
+    if zap_note:
+        lines.append(f"- **ZAP scan:** {zap_note}")
+    lines.append("")
+    return lines
 
 
 # --------------------------------------------------------------------------
