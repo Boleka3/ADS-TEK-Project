@@ -1,7 +1,8 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-01 · **Phase:** S0 done · **P0 in progress** — the local pipeline runs; the
-staging lab needs Boleka at the Mac · **`pytest -m unit`: 352 passed**
+**Updated:** 2026-12-01 · **Phase:** S0 done · **P0 in progress** — the local pipeline runs and the
+capability boundaries are enforced; the staging lab is **blocked on a wedged Docker container** ·
+**`pytest -m unit`: 364 passed**
 
 ## Where we are
 
@@ -85,7 +86,8 @@ request would inflate every metric and make a silent source look busy.
 bound to `host_ip 127.0.0.1` only, DetectionOnly, parts ABCFHKZ), `reset.sh` and the locustfile
 parse. **Nothing has been run**, because it needs an image pull.
 
-`staging/README.md` holds the §26 checklist, now **seven** items. None of it is confirmed.
+`staging/README.md` holds the §26 checklist. **Four of its items are now settled by inspecting the
+pulled image** (see the table below); the rest need the stack running.
 
 **The adapters are in this category too, not in "verified".** Their golden lines are ones I wrote
 from the documented Coraza v3 JSON shape. A real audit entry may differ in field names, in where
@@ -111,12 +113,13 @@ and `reset.sh` would have failed every time. It now uses node.
 
 ## What I need from Boleka, in order
 
-1. **May I list the `coraza-crs` tags and pull the nginx variant?** One yes/no — you do not need
-   to choose a tag from your phone. I would query `ghcr.io` for the available tags, confirm an
-   **nginx** variant exists at all (the `conf.d` mount, `ACCESSLOG` and the adapter all assume
-   one), propose a specific immutable tag, and pull it. If no nginx variant exists, that is a spec
-   conflict with §8 and I will stop and ask rather than improvise. Nothing in the lab can be
-   verified until the image is on the Mac.
+1. **Restart Docker Desktop.** The WAF container wedged in `created` while starting, and the
+   daemon can no longer start or remove it — `docker rm -f staging-waf` times out. Read-only
+   docker calls still work and Juice Shop is still healthy, so only that container is stuck.
+   Nothing else can be verified until it is cleared, and a restart is your call because it affects
+   anything else you have running. The likely cause is already fixed: a **single-file** bind mount
+   into `/config/nginx`, whose parent directories do not exist in the image, which is a known
+   Docker Desktop trap. It is now a directory mount.
 2. **The Ollama context change**, when convenient. Not blocking: nothing built so far touches the
    model. The §7 conflict stands — Ollama is a Homebrew LaunchAgent, not `/Applications/Ollama.app`:
 
@@ -166,11 +169,12 @@ None. No shortcut was taken, and no `# TEMPORARY:` marker exists in the code.
 
 | Item | State |
 | --- | --- |
-| coraza-crs env var names and listen port for the pinned tag | **Blocked**: needs the image (item 1) |
-| That `/etc/nginx/conf.d/*.conf` is read, so the SOC log format applies | **Blocked**: needs the image |
-| One shared request ID across the access line and the audit entry | **Code ready, unverified.** nginx's `$request_id` is logged, returned as `X-Request-ID` and sent upstream; the adapter prefers that header over Coraza's `transaction.id`, which nginx cannot log. If neither appears, §26's (time, client IP, method, URI) fallback with a recorded join confidence is still to build |
-| Where matched rule IDs live in Coraza's JSON audit entry | **Assumed** `transaction.messages[].details.ruleId`, as a class attribute so correcting it is one line. Unconfirmed |
-| That an audit entry contains the POST JSON body (part C) | **Blocked.** §25 scenario 1 is unreachable without it |
+| coraza-crs env var names and listen port | ✅ **CONFIRMED** on `4.31.0-nginx-202611300811`. All seven names appear in the image's own `/templates/coraza.conf` and `/templates/nginx.conf`; `PORT=8080` and it exposes 8080/8443. Also confirmed §8's warning: the shipped defaults are `SecRuleEngine On`, `SecAuditEngine RelevantOnly`, parts `ABIJDEFHZ` (**no part C**) and both logs to stdout — all now overridden |
+| That `/etc/nginx/conf.d/*.conf` is read | ❌ **FAILED, and it mattered.** The image's template has **no conf.d include**, so my snippet would have been silently ignored and the access log would have kept the default format with no host and no request id. Replaced with a complete `nginx.conf` mounted at `/config/nginx`, which the entrypoint copies over the template |
+| One shared request ID across the access line and the audit entry | ✅ **Solved by inspection.** The Coraza module binary exports `coraza_transaction_id`, so the access line now logs **Coraza's own transaction id** — the same value the audit entry carries as `transaction.id`. That is §26's preferred option and needs no guessing about which audit part carries a header. Still to confirm at runtime that the two values actually match |
+| Where matched rule IDs live in Coraza's JSON audit entry | Still **assumed** `transaction.messages[].details.ruleId`, as a class attribute so correcting it is one line. Needs a real entry |
+| That an audit entry contains the POST JSON body (part C) | **Reachable:** `CORAZA_REQ_BODY_ACCESS=On` and rule 200001 sets `ctl:requestBodyProcessor=JSON` for `application/json`, which is what I4 needs. Parts set to ABCFHKZ. Needs a real entry to confirm |
+| Log files `0600` (B9) | ❌ **Will not happen by itself.** The WAF runs as uid 101 with umask 0022, so it creates logs `0644`. Needs the files pre-created `0600` (truncation in `reset.sh` preserves permissions) or another fix |
 | SigmaHQ web-rule field names for the processing pipeline | Not started (P1) |
 | A working CSIC 2010 mirror and its file layout | Not started; needs item 3 |
 | `ollama pull qwen3:8b` reuses the existing files; `ollama ps` shows one model | **Half verified** (2026-12-01): `ollama list` shows both tags at ID `500a1f067a9f`. "One loaded model" not verified: `ollama ps` is empty, nothing loaded |
