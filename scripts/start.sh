@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Bring up the ADS-TEK Security Agent's local services, in order, each health-checked (I3).
+#
+# BUILD-SPEC §7 gives the order:
+#   Ollama check (name, context) -> Chroma server -> staging stack -> model gateway -> SOC loop
+#   -> dashboard
+#
+# Only the steps whose code EXISTS are run. The rest print what they are waiting on and are
+# skipped, so this script never reports a service as started when nothing was started. As each
+# phase lands, its step here changes from `pending` to a real check.
+#
+#   ./scripts/start.sh                 # everything that exists
+#   ./scripts/start.sh --staging-only  # just the lab (no Ollama check)
+#   ./scripts/start.sh --check         # check, start nothing
+#
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+compose_file="$repo_root/staging/compose.yaml"
+
+staging_only=false
+check_only=false
+for arg in "$@"; do
+    case "$arg" in
+        --staging-only) staging_only=true ;;
+        --check) check_only=true ;;
+        -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+
+failures=0
+step() { printf '\n==> %s\n' "$1"; }
+ok()   { printf '    OK      %s\n' "$1"; }
+warn() { printf '    WARN    %s\n' "$1"; }
+bad()  { printf '    FAILED  %s\n' "$1"; failures=$((failures + 1)); }
+skip() { printf '    PENDING %s\n' "$1"; }
+
+# --- 1. Ollama: the right model, with the right context (§3, §15) ----------------------------
+if [[ "$staging_only" == false ]]; then
+    step "Ollama (model qwen3:8b, context 32768)"
+    if ! curl -fsS -m 5 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+        bad "Ollama is not answering on 127.0.0.1:11434 — start it with: brew services start ollama"
+    else
+        ok "Ollama is up ($(curl -fsS -m 5 http://127.0.0.1:11434/api/version 2>/dev/null))"
+        if curl -fsS -m 10 http://127.0.0.1:11434/api/tags 2>/dev/null | grep -q '"qwen3:8b"'; then
+            ok "model qwen3:8b is pulled"
+        else
+            bad "model qwen3:8b is not pulled — run: ollama pull qwen3:8b"
+        fi
+        # OLLAMA_CONTEXT_LENGTH is a server-wide setting; the agent also sends num_ctx per call,
+        # so this is a warning, not a failure.
+        ctx="$(launchctl getenv OLLAMA_CONTEXT_LENGTH 2>/dev/null || true)"
+        if [[ "$ctx" == "32768" ]]; then
+            ok "OLLAMA_CONTEXT_LENGTH=32768"
+        else
+            warn "OLLAMA_CONTEXT_LENGTH is '${ctx:-unset}', not 32768 (the agent still sends num_ctx per call)"
+        fi
+    fi
+fi
+
+# --- 2. Chroma server (§14) -------------------------------------------------------------------
+step "Chroma recall index (127.0.0.1:8001)"
+skip "not built yet — memory lands in P2. Nothing started."
+
+# --- 3. the staging lab (§8) ------------------------------------------------------------------
+step "staging lab (Juice Shop behind coraza-crs)"
+if [[ ! -f "$compose_file" ]]; then
+    bad "compose file not found: $compose_file"
+else
+    # B9 before the containers, so nginx opens files that are already 0600.
+    if "$repo_root/staging/ensure-logs.sh"; then
+        ok "log files pre-created at 0600 in 0700 directories (B9)"
+    else
+        bad "could not prepare the staging log files"
+    fi
+
+    if [[ "$check_only" == true ]]; then
+        state="$(docker inspect -f '{{.State.Status}}' staging-waf 2>/dev/null || echo missing)"
+        [[ "$state" == "running" ]] && ok "staging-waf is running" || warn "staging-waf is $state"
+    elif docker compose -f "$compose_file" up -d; then
+        ok "compose up returned 0"
+    else
+        bad "docker compose up failed"
+    fi
+
+    # Health, measured rather than assumed: a request has to come back through the WAF.
+    if [[ "$failures" -eq 0 ]]; then
+        for _ in $(seq 1 30); do
+            code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/ 2>/dev/null)"
+            [[ "$code" == "200" ]] && break
+            sleep 2
+        done
+        if [[ "${code:-}" == "200" ]]; then
+            ok "http://127.0.0.1:8088/ serves 200 through the WAF"
+        else
+            bad "the WAF did not serve a request (last status: ${code:-none})"
+        fi
+
+        # §8: Juice Shop must NOT be reachable except through the WAF.
+        if curl -s -m 3 -o /dev/null http://127.0.0.1:3000/ 2>/dev/null; then
+            bad "port 3000 is reachable from the host — Juice Shop must only be reachable via the WAF"
+        else
+            ok "port 3000 is not reachable from the host"
+        fi
+
+        if "$repo_root/staging/ensure-logs.sh" --verify; then
+            ok "log permissions are still 0600 after start (B9)"
+        else
+            bad "log permissions drifted from 0600"
+        fi
+    fi
+fi
+
+# --- 4-6. the rest of §7's order --------------------------------------------------------------
+step "model gateway (127.0.0.1:8002)"
+skip "not built yet — the gateway lands in P2. Nothing started."
+
+step "SOC loop"
+skip "not built yet — detection lands in P1. Ingest runs on demand: security-agent ingest"
+
+step "dashboard (127.0.0.1:8010)"
+skip "not built yet — the dashboard lands in P2. Nothing started."
+
+printf '\n'
+if [[ "$failures" -eq 0 ]]; then
+    echo "start: all available steps OK. Pending steps are named above and were NOT started."
+    exit 0
+fi
+echo "start: $failures step(s) FAILED (see above)." >&2
+exit 1

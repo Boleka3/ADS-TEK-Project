@@ -31,13 +31,12 @@ if [[ ! -f "$compose_file" ]]; then
   exit 1
 fi
 
-# CORAZA_IMAGE has no default on purpose (see compose.yaml), so say so clearly rather than
-# letting compose fail with a variable-substitution error.
-if [[ -z "${CORAZA_IMAGE:-}" && ! -f "$here/.env" ]]; then
-  echo "CORAZA_IMAGE is not set and $here/.env does not exist." >&2
-  echo "Copy staging/.env.example to staging/.env and pin a coraza-crs nginx tag first." >&2
-  exit 1
-fi
+# Both images are now pinned BY DIGEST directly in compose.yaml, so there is no CORAZA_IMAGE
+# variable to set and no staging/.env to copy. The earlier check for them is gone: it would have
+# refused to run at all.
+
+# B9 before anything starts, so nginx opens log files that are already 0600 (see ensure-logs.sh).
+"$here/ensure-logs.sh"
 
 echo "==> recreating staging-juice-shop from the pinned image"
 docker compose -f "$compose_file" rm --stop --force --volumes juice-shop
@@ -66,6 +65,8 @@ if [[ "$truncate_logs" == true ]]; then
       echo "    truncated $log"
     fi
   done
+  # Truncation keeps the inode and so the mode, but re-assert it rather than rely on that.
+  "$here/ensure-logs.sh" --verify
 fi
 
 echo "==> restarting the WAF so it reopens its log files"

@@ -6,7 +6,7 @@ failures matter: a detector that calls every failed login an attack is useless, 
 (§11) are learned from this traffic and the false-positive rate in §22 is measured against it.
 
 **The answer file.** Every request's nginx ``X-Request-ID`` (returned by
-``staging/nginx/soc-logging.conf``) is appended to ``ANSWER_FILE`` as labeled benign. The SOC
+``staging/nginx/detection/nginx.conf``) is appended to ``ANSWER_FILE`` as labeled benign. The SOC
 **never reads this file** (§8): it is the truth key used afterwards to score, and an alert on any
 id in it is a false positive. The label travels in the *response* header, so it never appears in a
 log line the SOC ingests.
