@@ -19,24 +19,24 @@ Nothing here may point at confira.adstek.co or any other external host.
 
 ## Before the first run
 
-**1. Pin the WAF image.** `CORAZA_IMAGE` has **no default** in `compose.yaml` on purpose: an
-unpinned `:latest` would make every run unreproducible, so compose fails with a message instead of
-pulling something new. Create `staging/.env` (gitignored) with the **nginx** variant at a real,
-immutable tag:
+**Nothing to set up.** Both images are pinned **by digest** directly in `compose.yaml`, so there
+is no `CORAZA_IMAGE` variable and no `staging/.env` to create (an earlier version of this file told
+you to make one, and `reset.sh` refused to run without it — both are fixed):
+
+- `ghcr.io/coreruleset/coraza-crs@sha256:5f67cad0…` = **4.31.0-nginx-202611300811** (CRS 4.31.0,
+  nginx 1.30.6, Apache-2.0, linux/arm64)
+- `bkimminich/juice-shop@sha256:e68144772eba…` = **v20.1.1** (MIT, linux/arm64)
+
+Just start it:
 
 ```bash
-printf 'CORAZA_IMAGE=ghcr.io/coreruleset/coraza-crs:<pinned-nginx-tag>\n' > staging/.env
+./scripts/start.sh
 ```
 
-Once pulled, prefer pinning the digest:
-
-```bash
-docker image inspect ghcr.io/coreruleset/coraza-crs:<tag> --format '{{index .RepoDigests 0}}'
-```
-
-Juice Shop is already pinned by digest in `compose.yaml`
-(`sha256:e68144772eba…` = **v20.1.1**, MIT, linux/arm64), which is the image already on this Mac,
-so it needs no download.
+That pre-creates the logs `0600` in `0700` directories **before** the containers start (B9 — the
+WAF runs as uid 101 with umask 0022, so anything *it* creates is `0644`), brings the stack up, and
+then health-checks it by actually sending a request through the WAF and confirming port 3000 is
+unreachable.
 
 **2. Start it.**
 
@@ -65,7 +65,8 @@ docker compose -f staging/compose.yaml --profile traffic up --build traffic
 One request must be **one** request in the metrics, so the nginx access line and the Coraza audit
 entry have to carry the same id (I14).
 
-`staging/nginx/soc-logging.conf` uses nginx's own `$request_id` three ways:
+`staging/nginx/detection/nginx.conf` — a **complete** nginx.conf, because the image includes no
+`conf.d` — uses nginx's own `$request_id` three ways:
 
 1. written into the JSON access line, which the `nginx_access` adapter reads;
 2. returned as the `X-Request-ID` response header, so the Locust generator can record it in its
@@ -73,25 +74,34 @@ entry have to carry the same id (I14).
    ingests;
 3. sent upstream as a request header.
 
-The `coraza_audit` adapter therefore looks for `X-Request-ID` in the audit entry's response
-headers (part F), then its request headers (part B), and only then falls back to Coraza's own
-`transaction.id` — which nginx cannot log, so it would look like a successful join while producing
-none.
+The `coraza_audit` adapter reads `X-Request-ID` from the audit entry's **response** headers
+(part F) and nowhere else. There is deliberately no fallback — see the measurements below.
 
-## §26 verification checklist — none of this is confirmed yet
+## §26 verification checklist — MEASURED
 
-These need a real entry from the tag you pin. **Nothing below has been checked**, because it needs
-the image pulled, and an unverified assumption is not a result.
+Run `./probe.sh` against a running lab to reproduce any of this; it sends one request per shape and
+regenerates the committed test fixtures. Full output in
+[../docs/progress/PHASE-P0-REPORT.md](../docs/progress/PHASE-P0-REPORT.md).
 
-| # | To confirm | Where it matters |
+| # | Item | Result |
 | --- | --- | --- |
-| 1 | The env var names in `compose.yaml` (`CORAZA_RULE_ENGINE`, `CORAZA_AUDIT_ENGINE`, `CORAZA_AUDIT_LOG_PARTS`, `CORAZA_AUDIT_LOG`, `CORAZA_AUDIT_LOG_FORMAT`, `ACCESSLOG`, `BACKEND`) and that it listens on 8080 | the whole lab |
-| 2 | That `/etc/nginx/conf.d/*.conf` is read, so `soc-logging.conf` takes effect | the access log format, the host, the request id |
-| 3 | Whether the audit entry carries nginx's `X-Request-ID` | the join; if not, §26's fallback on (time, client IP, method, URI) with a recorded join confidence |
-| 4 | Where matched rule ids live in a real JSON audit entry (assumed `transaction.messages[].details.ruleId`) | §11's second L1 alert source |
-| 5 | That an audit entry really contains the POST JSON body (part C) | §25 scenario 1 is unreachable without it |
-| 6 | That `add_header`/`proxy_set_header` in a `conf.d` snippet apply at all. nginx inherits these, and a **more specific** directive wins regardless of file order: an `access_log` in the image's own `server` block, or an `add_header` in any `location`, replaces ours. Read `nginx -T` first | items 2 and 3 |
-| 7 | The Locust base image tag `locustio/locust:2.32.4`, and its digest once pulled | the benign baseline |
+| 1 | The env var names in `compose.yaml` and that it listens on 8080 | ✅ all seven names appear in the image's own templates; `PORT=8080`. §8 was right that the shipped defaults are wrong for us (`SecRuleEngine On`, `RelevantOnly`, parts `ABIJDEFHZ` with **no part C**, both logs to stdout) — all overridden |
+| 2 | That `/etc/nginx/conf.d/*.conf` is read | ❌ **it is not.** The image has no `conf.d` include, so a dropped-in snippet is **silently ignored**. Replaced with a complete `nginx.conf` at `/config/nginx`, which the entrypoint copies over the template |
+| 3 | Whether the audit entry carries nginx's `X-Request-ID` | ✅ **yes, in the response headers: 16/16 present, 16/16 distinct, 16/16 joined.** This is the join. Note the value is a **list**, `["…"]`, as all Coraza header values are |
+| 4 | Where matched rule ids live | ✅ **top-level `messages[].data.id`, an int** — not `transaction.messages[].details.ruleId`. There is no `details` key, and `messages` is a sibling of `transaction` |
+| 5 | That an audit entry contains the POST JSON body (part C) | ✅ **yes**: `{"email":"admin@juice-sh.op","password":"hunter2"}` |
+| 6 | That `add_header`/`proxy_set_header` apply | ✅ moot — we supply the whole config. `proxy_set_header` sits in `location /` and `add_header … always` in the server block; the `X-Request-ID` response header is confirmed present |
+| 7 | The Locust base image digest | ❌ **still a tag**, not a digest. The generator has not been run |
+
+Two more things the real image settled, which §26 did not ask about:
+
+- **`$coraza_transaction_id` does not exist.** The module exports a C function of that name but
+  registers **no nginx variables**, so referencing one is a hard startup failure. An earlier
+  version of this lab logged it and the WAF would not boot.
+- **Coraza's `transaction.id` is not unique**: 16 real requests produced **9 distinct values**, so
+  it must never be used as a request id.
+- **`transaction.timestamp` is naive local text** (`2026/12/01 23:29:12`). The usable clock is
+  `transaction.unix_timestamp`, in nanoseconds.
 
 ```bash
 docker compose -f staging/compose.yaml exec waf nginx -T
@@ -102,8 +112,10 @@ Juice Shop's own image needed no verification pass: exporting the local copy sho
 the healthcheck uses node. A `wget` healthcheck would never have passed, the WAF waits for
 `service_healthy`, and `reset.sh` would have failed every time.
 
-Report which join was used, as §26 requires. If item 2 fails, the log format has to move into the
-image's own template instead of a `conf.d` snippet.
+> **Truncating the logs:** always use `./reset.sh --logs`, never a bare `: > access.log`. nginx
+> keeps writing at its old offset, so truncating without making it reopen leaves a **sparse** file
+> that begins with NUL padding. Ingest rejects and counts that line, which is correct, but the data
+> is lost.
 
 ## Scope reminders
 

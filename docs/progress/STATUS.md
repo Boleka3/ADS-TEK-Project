@@ -1,20 +1,34 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-01 · **Phase:** S0 done · **P0 in progress** — the local pipeline runs and the
-capability boundaries are enforced; the staging lab is **blocked on a wedged Docker container** ·
-**`pytest -m unit`: 364 passed**
+**Updated:** 2026-12-02 · **Phase:** S0 done · **P0 near-complete, NOT passed** — the lab runs and
+9 of 11 gate clauses are proven against real WAF traffic; **2 clauses are unmet and both need
+Boleka** · **`pytest -m unit`: 404 passed**
 
 ## Where we are
 
 S0 is complete and its gate passed ([PHASE-S0-REPORT.md](PHASE-S0-REPORT.md)). Boleka said to
 start P0 on 2026-12-01.
 
-**P0 split in two.** Everything that runs locally is built, tested and verified by hand. Everything
-that needs a Docker pull, the Ollama context change, or a real Coraza audit entry is written but
-**unverified**, and waits for Boleka at the Mac. No pentest file was touched.
+**The staging lab now runs.** Docker Desktop was restarted (Boleka's go-ahead, 2026-12-02), which
+cleared the wedged container. Real traffic has been through the WAF, both logs ingested, and the
+whole pipeline proven end to end — see [PHASE-P0-REPORT.md](PHASE-P0-REPORT.md).
 
-Local commits on `main`, nothing pushed: `ce5baea`, `af03957`, `663dde4`, `5322b48`, `7b97ca9`,
-`0b70921`, `db8373c`, `cb06487`, `af5943d`.
+**P0 is NOT passed.** 9 of the 11 gate clauses are proven with real output. Two are unmet, and both
+are Boleka's:
+
+1. **CSIC ingested twice** — no dataset. Not started on purpose: CLAUDE.md says to stop and ask
+   when a dataset licence is unclear. Needs a mirror Boleka is happy with and his go-ahead.
+2. **`ollama ps` shows one `qwen3:8b` at 32768** — `OLLAMA_CONTEXT_LENGTH` is unset. The spec's own
+   step ends with *Boleka re-runs one pentest scan*, and restarting Ollama affects whatever else is
+   running. Nothing in P0 is blocked on it: no SOC code calls the model until the P2 gateway.
+
+**What the real traffic cost in corrections.** Running it found three more secret leaks (all B9
+gate violations), a masking bug that produced invalid JSON and destroyed the nanosecond timestamp,
+five wrong field paths in the Coraza adapter, and — the serious one — that **the join I reported as
+solved last session was impossible**. Details in the phase report §3 and §5. No pentest file was
+touched.
+
+Local commits on `main`, nothing pushed (most recent first): `0b8267d`, `9c4a9f1`, `6e68c54`, `685e481`, `1b86fbc`, `83b6656`, `7b4b418`, `af5943d`, `cb06487`, `db8373c`, `0b70921`, `7b97ca9`.
 
 ## P0 — done and verified (§24)
 
@@ -25,23 +39,25 @@ Local commits on `main`, nothing pushed: `ce5baea`, `af03957`, `663dde4`, `5322b
 | SQLite store: WAL + busy timeout, `REGEXP` registered (I5) | `core/store.py` |
 | Idempotent ingest: unique `(source, offset, sha256)` (I5) | `soc/event_store.py` |
 | Metrics: access line + audit entry = one request (I14) | `event_store.count_requests()` |
-| Adapters registered by type (I4) | `soc/adapters/` — but see **"written but not verified"**: the golden lines are ones I wrote, not real log output |
+| Adapters registered by type (I4) | `soc/adapters/` — now tested against **real** entries from the pinned image, committed as fixtures (`soc/tests/fixtures/*.jsonl`) |
 | Rotation-aware tailing | `soc/tailer.py` |
 | Heartbeat + synthetic canary; "source silent" | `soc/ingest.py` |
 | Retention: purge by ingest time, keep cited, exempt datasets (I13) | `soc/retention.py` |
 | Ledger: one serialized writer, hash chain, UPDATE/DELETE triggers, `data/ledger.head`, `verify_ledger` (I5, I14) | `core/ledger/`, `security-agent verify-ledger` |
 | A runnable, config-driven ingest command | `security-agent ingest [--purge]` |
 
-Proven by running it, not by tests passing alone:
+Proven against **real WAF traffic**, not by tests passing alone (full output in
+[PHASE-P0-REPORT.md](PHASE-P0-REPORT.md)):
 
-- re-reading both logs from the start inserts **0** and reports **2 duplicates**; 2 events join to
-  **1 request**; a malformed line is rejected with its offset and reason
-- `security-agent ingest` against the real `config/default.yaml`, one line in each log: 2 stored,
-  **1 distinct request** (the two logs joined on one id, I14), the bad line rejected at its byte
-  offset, a second run reported 0 new, `verify-ledger` said 7 entries and chain intact
-- all **23 columns** of the resulting `soc.db` checked for a planted password, a JWT, a card number
-  and a Basic credential: **none present**, while `' OR 1=1--`, `user=admin`, CRS rules
-  942100/942110 and the sqlmap user agent all survive as evidence
+- 16 real requests through the WAF -> 16 access lines + 16 audit entries -> **32 events, 16
+  distinct requests**; a second ingest inserts **0**; `verify-ledger` reports the chain intact
+- the two logs join **16/16** on the response header `x-request-id`
+- all **23 columns** of `soc.db` checked for **6** planted secrets (two passwords, a Basic
+  credential, a JWT signature, a card number, a session id): **no leaks**, while `sqlmap`,
+  `script`, `UNION`, `etc/passwd` and the CRS rule ids all survive as evidence
+- editing a ledger row is refused by the database; tampering on a copy makes `verify-ledger` fail
+  at the exact row; a source with nothing new raises **source silent** into the ledger as `empty`
+- the logs are `0600` in `0700` directories, created that way *before* the WAF starts
 - editing or deleting a ledger row is **refused** by the database; dropping the trigger and editing
   anyway **breaks** `verify_ledger` with `seq 2: contents do not match the stored hash`
 - recording an empty result as `"benign"` is **refused** with a message naming the rule
@@ -79,47 +95,41 @@ Each has a regression test. Four were secret leaks, i.e. P0-gate violations.
 Also hardened: reads now hide the agent's own synthetic events by default. A canary counted as a
 request would inflate every metric and make a silent source look busy.
 
-## P0 — written but NOT verified (needs Boleka at the Mac)
+## P0 — written but NOT verified
 
-`staging/compose.yaml`, `staging/nginx/soc-logging.conf`, `staging/locust/`, `staging/reset.sh`,
-`staging/README.md`. The compose file resolves correctly (Juice Shop publishes nothing, the WAF is
-bound to `host_ip 127.0.0.1` only, DetectionOnly, parts ABCFHKZ), `reset.sh` and the locustfile
-parse. **Nothing has been run**, because it needs an image pull.
+Only one item is left in this category:
 
-`staging/README.md` holds the §26 checklist. **Four of its items are now settled by inspecting the
-pulled image** (see the table below); the rest need the stack running.
+- **The Locust benign generator.** `staging/locust/` and its compose profile exist, and the
+  locustfile reads `X-Request-ID` from the **response** so the benign label never enters a log the
+  SOC ingests. **No run has been made**, so the answer file is unproven end to end. The Locust
+  image is also pinned by **tag**, not digest, unlike the other two.
 
-**The adapters are in this category too, not in "verified".** Their golden lines are ones I wrote
-from the documented Coraza v3 JSON shape. A real audit entry may differ in field names, in where
-rule ids live, and in whether it carries the `X-Request-ID` header the join depends on. The join
-shown working above proves the *code*, not the *format*.
+Everything else formerly here has now been run: `staging/compose.yaml`, the nginx config,
+`staging/reset.sh`, `scripts/start.sh`, `staging/probe.sh` and both adapters.
 
-One thing was checked without a download: Juice Shop's image is **distroless** — exporting the
-local copy shows `/nodejs/bin/node` is the only executable, with no shell, `wget` or `curl`. My
-first healthcheck used `wget`, so it would never have passed, the WAF waits for `service_healthy`,
-and `reset.sh` would have failed every time. It now uses node.
+Two things `reset.sh` hid until it was actually run: it demanded a `CORAZA_IMAGE` variable and a
+`staging/.env` that the digest-pinned compose file no longer uses, so **it would have refused to
+run at all**; and truncating the logs without restarting the WAF leaves a NUL-padded sparse file
+(now a regression test — see the phase report §8).
 
 ## P0 — not started
 
-- **Logs `0600`** (B9). The agent does not set or check the permissions; the compose stack has to
-  create them that way. When I created the sample logs by hand they happened to be `0600`, which
-  proves nothing about how the WAF container will create them.
-- Locust answer file proven end to end (needs the stack running)
-- `scripts/start.sh` with health checks (I3)
-- Dataset loaders: CSIC template split + hand-labeled subset procedure; BOTS web sourcetypes
-  (B4–B6). Needs a mirror and Boleka's go-ahead on its terms
-- The §26 fallback join on (time, client IP, method, URI) with a recorded join confidence, needed
-  only if the real audit entry carries no shared id
+- **Dataset loaders**: CSIC template split + hand-labeled subset procedure; BOTS web sourcetypes
+  (B4–B6). Needs a mirror and Boleka's go-ahead on its terms. **This is gate clause 1**, so P0
+  cannot pass without it.
+- **Ollama at 32768** and the confirming pentest scan. **This is gate clause 11.**
+- Locust answer file proven end to end; pin the Locust image by digest.
+- The §26 fallback join on (time, client IP, method, URI) with a recorded join confidence:
+  **not needed and deliberately not built** — the response-header join is 16/16.
+
+Done since the last update: `scripts/start.sh` (I3) and logs `0600` (B9), both verified.
 
 ## What I need from Boleka, in order
 
-1. **Restart Docker Desktop.** The WAF container wedged in `created` while starting, and the
-   daemon can no longer start or remove it — `docker rm -f staging-waf` times out. Read-only
-   docker calls still work and Juice Shop is still healthy, so only that container is stuck.
-   Nothing else can be verified until it is cleared, and a restart is your call because it affects
-   anything else you have running. The likely cause is already fixed: a **single-file** bind mount
-   into `/config/nginx`, whose parent directories do not exist in the image, which is a known
-   Docker Desktop trap. It is now a directory mount.
+1. ~~Restart Docker Desktop.~~ **Done 2026-12-02**, and it cleared the wedged container. Worth
+   noting: a second container with no bind mounts at all was stuck the same way, so the
+   single-file mount was probably not the whole cause — the daemon's container-start path looked
+   broken more generally. The mount is a directory mount now either way.
 2. **The Ollama context change**, when convenient. Not blocking: nothing built so far touches the
    model. The §7 conflict stands — Ollama is a Homebrew LaunchAgent, not `/Applications/Ollama.app`:
 
@@ -138,7 +148,9 @@ and `reset.sh` would have failed every time. It now uses node.
 
 ## Blockers
 
-Item 1 above blocks the P0 gate. Everything else in P0 that does not need Docker is done.
+**Two gate clauses, both Boleka's** (items 2 and 3 under "What I need"): the CSIC dataset (clause
+1) and Ollama at 32768 (clause 11). Nothing else in P0 is outstanding, and neither blocks starting
+P1 — detection reads from `soc.db`, which is populated and proven.
 
 ## Honest limits found while building (for the report footers)
 
@@ -150,6 +162,21 @@ Item 1 above blocks the P0 gate. Everything else in P0 that does not need Docker
 - An over-long line is skipped and counted, so its content is never available as evidence.
 - A plain nginx combined line carries no request id, so for a client without a custom log format
   the join needs the §26 fallback and its confidence, not an exact match.
+- **The join depends on our own nginx config**, not on anything Coraza provides. Coraza's
+  `transaction.id` collides (9 distinct for 16 requests) and the module exposes no nginx variable,
+  so a client WAF we do not configure may give us no exact join at all.
+- **CRS rule 920350 fires on every host-originated request** ("Host header is a numeric IP
+  address"), because the Mac reaches the WAF as `127.0.0.1:8088`. Locust's Host is `waf:8080` and
+  should not trip it, so a naive "has a CRS match" signal would separate pentest from benign
+  traffic **for the wrong reason** and look far more accurate than it is. P1 must exclude 920350
+  from its L1 signal or give the WAF a server name the host also uses.
+- **Masking rewrites text that is also evidence.** A masked line stays valid JSON (now a test), but
+  a CRS `error_message` that echoes a matched secret is redacted inside, so the exact matched bytes
+  for those rules are not recoverable from our store — only the rule id and the hash of the
+  original line.
+- **B9's `0600` relies on the host.** It works because Docker Desktop/macOS maps bind mounts to the
+  mounting user. A Linux host with a real uid mapping would need the container's user to own the
+  files.
 
 ## `# TEMPORARY:` items
 
@@ -158,8 +185,13 @@ None. No shortcut was taken, and no `# TEMPORARY:` marker exists in the code.
 ## Notes worth keeping
 
 - `staging/.env.example` could not be created: the repo's own
-  `Read(./.env.*)` deny rule in `.claude/settings.json` blocks it. That rule is doing its job, so
-  the guidance lives in `staging/README.md` instead and Boleka creates `staging/.env` himself.
+  `Read(./.env.*)` deny rule in `.claude/settings.json` blocks it. That rule is doing its job.
+  **It is also no longer needed**: both images are pinned by digest in `compose.yaml`, so there is
+  no `CORAZA_IMAGE` to set and no `staging/.env` to create.
+- **The test fixtures contain fake secrets on purpose.** `soc/tests/fixtures/*.jsonl` hold
+  `hunter2`, `admin123`, a Basic credential, a fake JWT and Stripe's published test card number.
+  None is a credential for anything; they are the only way to prove B9 against real bytes, and
+  `staging/probe.sh` regenerates them.
 - Spec-silent choices made: `core/store.py` as a module beside `core/config.py` (§6.1 lists core
   folders plus `config.py`); core tests in `security_agent/core/tests/unit/`; dataset events marked
   by an `ingest.source` of `dataset:<name>`, which is how retention's `datasets` exemption finds
@@ -171,10 +203,10 @@ None. No shortcut was taken, and no `# TEMPORARY:` marker exists in the code.
 | --- | --- |
 | coraza-crs env var names and listen port | ✅ **CONFIRMED** on `4.31.0-nginx-202611300811`. All seven names appear in the image's own `/templates/coraza.conf` and `/templates/nginx.conf`; `PORT=8080` and it exposes 8080/8443. Also confirmed §8's warning: the shipped defaults are `SecRuleEngine On`, `SecAuditEngine RelevantOnly`, parts `ABIJDEFHZ` (**no part C**) and both logs to stdout — all now overridden |
 | That `/etc/nginx/conf.d/*.conf` is read | ❌ **FAILED, and it mattered.** The image's template has **no conf.d include**, so my snippet would have been silently ignored and the access log would have kept the default format with no host and no request id. Replaced with a complete `nginx.conf` mounted at `/config/nginx`, which the entrypoint copies over the template |
-| One shared request ID across the access line and the audit entry | ✅ **Solved by inspection.** The Coraza module binary exports `coraza_transaction_id`, so the access line now logs **Coraza's own transaction id** — the same value the audit entry carries as `transaction.id`. That is §26's preferred option and needs no guessing about which audit part carries a header. Still to confirm at runtime that the two values actually match |
-| Where matched rule IDs live in Coraza's JSON audit entry | Still **assumed** `transaction.messages[].details.ruleId`, as a class attribute so correcting it is one line. Needs a real entry |
-| That an audit entry contains the POST JSON body (part C) | **Reachable:** `CORAZA_REQ_BODY_ACCESS=On` and rule 200001 sets `ctl:requestBodyProcessor=JSON` for `application/json`, which is what I4 needs. Parts set to ABCFHKZ. Needs a real entry to confirm |
-| Log files `0600` (B9) | ❌ **Will not happen by itself.** The WAF runs as uid 101 with umask 0022, so it creates logs `0644`. Needs the files pre-created `0600` (truncation in `reset.sh` preserves permissions) or another fix |
+| One shared request ID across the access line and the audit entry | ✅ **SETTLED AT RUNTIME: the response header `x-request-id`, 16/16.** It carries nginx's `$request_id`. **My earlier "solved by inspection" claim here was wrong** — `coraza_transaction_id` is a C function in the module, not an nginx variable; referencing it is a hard startup failure (`[emerg] unknown "coraza_transaction_id" variable`), and the module registers no nginx variables at all. Coraza's `transaction.id` is also **unusable**: 16 real requests produced only **9 distinct values**, so joining on it would silently merge unrelated requests. A request-header fallback is client-controlled, so spoofable. There is now no fallback: absent means `None`. See PHASE-P0-REPORT.md §3 |
+| Where matched rule IDs live in Coraza's JSON audit entry | ✅ **MEASURED: top-level `messages[].data.id`, an int.** Not `transaction.messages[].details.ruleId` — `messages` is a sibling of `transaction` and there is no `details` key. Four more paths were wrong too (`response.status` not `http_code`; `timestamp` is naive `2026/12/01 23:29:12` so the clock is `unix_timestamp` in ns; header values are **lists**). Before the fix the adapter **rejected all 16 real entries** — it refused rather than storing wrong data, which is what §10 asks for. Real entries are now committed as test fixtures |
+| That an audit entry contains the POST JSON body (part C) | ✅ **CONFIRMED on a real entry.** `transaction.request.body` = `{"email":"admin@juice-sh.op","password":"hunter2"}` — the §25 scenario-1 route, which no Sigma URL rule can see |
+| Log files `0600` (B9) | ✅ **FIXED and verified.** `staging/ensure-logs.sh` pre-creates the logs `0600` in `0700` directories before the containers start; nginx opens an existing file and appends without changing its mode. Proven: a request arrived, both logs grew, the mode stayed `0600`. Called by both `scripts/start.sh` and `staging/reset.sh`. Caveat recorded in that script: this relies on Docker Desktop/macOS mapping bind mounts to the mounting user; a Linux host with a real uid mapping would need the container's user to own the files |
 | SigmaHQ web-rule field names for the processing pipeline | Not started (P1) |
 | A working CSIC 2010 mirror and its file layout | Not started; needs item 3 |
 | `ollama pull qwen3:8b` reuses the existing files; `ollama ps` shows one model | **Half verified** (2026-12-01): `ollama list` shows both tags at ID `500a1f067a9f`. "One loaded model" not verified: `ollama ps` is empty, nothing loaded |
