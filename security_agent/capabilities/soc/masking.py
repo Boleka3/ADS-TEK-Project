@@ -33,7 +33,25 @@ DEFAULT_SENSITIVE_FIELDS: tuple[str, ...] = (
     "authorization", "auth", "credentials",
     "session", "sessionid", "sessionkey", "cookie", "csrf", "csrftoken", "xsrftoken",
     "privatekey", "secretkey", "signature",
-    "creditcard", "cardnumber", "cardno", "cvv", "cvc", "pin", "otp", "mfa", "totp",
+    "creditcard", "cardnumber", "cardno", "cardnum", "cvv", "cvc", "pin", "otp", "mfa", "totp",
+)
+
+#: Issuer prefixes of the major card brands, with the lengths each one uses. Luhn alone is not a
+#: card test: it passes for 1 in 10 arbitrary digit runs, and Coraza's `unix_timestamp` is a
+#: 19-digit nanosecond value that really did pass it — masking destroyed the most precise
+#: timestamp in the entry AND left `"unix_timestamp":***`, which is not parseable JSON. Found on a
+#: real audit entry from the pinned image, not in a hand-made sample.
+_CARD_PREFIXES: tuple[tuple[tuple[str, ...], frozenset[int]], ...] = (
+    (("4",), frozenset({13, 16, 19})),                                    # Visa
+    (tuple(str(n) for n in range(51, 56)), frozenset({16})),              # Mastercard
+    (tuple(str(n) for n in range(2221, 2721)), frozenset({16})),          # Mastercard 2-series
+    (("34", "37"), frozenset({15})),                                      # American Express
+    (("6011", "65"), frozenset({16, 19})),                                # Discover
+    (tuple(str(n) for n in range(644, 650)), frozenset({16, 19})),        # Discover
+    (tuple(str(n) for n in range(3528, 3590)), frozenset({16, 17, 18, 19})),  # JCB
+    (("36", "38", "39"), frozenset({14, 15, 16, 17, 18, 19})),            # Diners
+    (tuple(str(n) for n in range(300, 306)), frozenset({14})),            # Diners
+    (("62", "81"), frozenset({16, 17, 18, 19})),                          # UnionPay
 )
 
 #: Auth schemes worth keeping: which scheme was offered is evidence.
@@ -47,7 +65,10 @@ _COOKIE_ATTRS = frozenset(
 
 _QUOTED_FIELD_RE = re.compile(
     r"""(?P<q>["'])(?P<key>[A-Za-z0-9_\-. ]{1,64})(?P=q)\s*:\s*"""
-    r"""(?P<val>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\}\]\s]+)""",
+    # The bare alternative deliberately excludes `[` and `{`: a list or object value is NOT a
+    # scalar, and matching its first token (`["Basic`) replaced only the opening bracket and left
+    # the credential behind it in place. Those shapes belong to `_LIST_FIELD_RE` and to recursion.
+    r"""(?P<val>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\}\]\s\[\{]+)""",
 )
 #: A JSON document carried **inside** a JSON string, as Coraza's audit entry carries the request
 #: body: there the delimiter is ``\"``, not ``"``, so the pattern above does not see the field at
@@ -62,7 +83,29 @@ _AUTH_HEADER_RE = re.compile(
     rf"""(?i)(?<!["'])\bAuthorization\s*:\s*"""
     rf"""(?P<scheme>(?:{_AUTH_SCHEMES})\s+)?(?P<val>[^\s,;"']+)""",
 )
-_QUERY_PARAM_RE = re.compile(r"(?P<key>[A-Za-z0-9_\-.\[\]%]{1,64})=(?P<val>[^&\s\"';]*)")
+#: A JSON field whose value is a **list**, which is how Coraza reports every HTTP header:
+#: ``"authorization":["Basic …"]``. The scalar pattern above matches `["Basic` and stops at the
+#: space, so the credential survived. Found on a real audit entry.
+_LIST_FIELD_RE = re.compile(
+    r"""(?P<q>["'])(?P<key>[A-Za-z0-9_\-. ]{1,64})(?P=q)\s*:\s*"""
+    r"""\[(?P<items>(?:[^\[\]\\]|\\.)*)\]""",
+)
+_LIST_ITEM_RE = re.compile(r"""(?P<q>["'])(?P<val>(?:[^"'\\]|\\.)*)(?P=q)""")
+_SCHEME_PREFIX_RE = re.compile(rf"(?i)^(?P<scheme>(?:{_AUTH_SCHEMES})\s+)")
+
+#: ``sep`` matters. Coraza's JSON encoder escapes ``&`` as ``&`` (Go escapes ``&``, ``<`` and
+#: ``>`` by default), so without it one parameter's value ran to the end of the query string and
+#: the sensitive key after it was never seen as a key — a real leak on a real entry. Capturing the
+#: separator also stops ``u0026password`` being read as the key name.
+_QUERY_PARAM_RE = re.compile(
+    r"""(?P<sep>\A|\\u0026|[?&;,"'\s{\[])"""
+    r"""(?P<key>[A-Za-z0-9_\-.\[\]%]{1,64})="""
+    # A backslash ends the value. That is what stops it at `&`, and it also keeps masking from
+    # eating the escape in `password=hunter2\"]` inside Coraza's `error_message`, where the text is
+    # escaped twice: removing that backslash closed the JSON string early and the stored line no
+    # longer parsed. A real query value never contains a bare backslash; it would be %5C.
+    r"""(?P<val>[^&\s"';\\]*)""",
+)
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}")
 _CARD_RE = re.compile(r"(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])")
 _COOKIE_PAIR_RE = re.compile(r"(?P<key>[^=;,\s]+)=(?P<val>[^;]*)")
@@ -83,6 +126,23 @@ def _luhn_ok(digits: str) -> bool:
         total += d
         double = not double
     return total % 10 == 0
+
+
+def _is_card_number(digits: str) -> bool:
+    """A card number: a known issuer prefix, a length that issuer uses, and a valid Luhn.
+
+    All three are required. Luhn alone has a 1-in-10 false-positive rate on arbitrary digit runs,
+    which is how a nanosecond timestamp came to be masked as a card.
+    """
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    if not any(
+        digits.startswith(prefix) and len(digits) in lengths
+        for prefixes, lengths in _CARD_PREFIXES
+        for prefix in prefixes
+    ):
+        return False
+    return _luhn_ok(digits)
 
 
 @dataclass(frozen=True)
@@ -115,11 +175,13 @@ class Masker:
             if not self.is_sensitive(m.group("key")):
                 return m.group(0)
             value, quote = m.group("val"), m.group("q")
-            # Keep the original quoting style; an unquoted value is replaced bare.
+            # Keep the original quoting style. An UNQUOTED value (a JSON number or bare token) is
+            # replaced with a QUOTED placeholder: `"pin":1234` -> `"pin":"***"` keeps the stored
+            # line parseable, where a bare `***` would not be valid JSON.
             if value[:1] in ("\"", "'"):
                 replacement = f"{value[0]}{self._placeholder}{value[0]}"
             else:
-                replacement = self._placeholder
+                replacement = f'"{self._placeholder}"'
             return m.group(0)[: m.start("val") - m.start(0)] + replacement
 
         return _QUOTED_FIELD_RE.sub(repl, line)
@@ -137,6 +199,32 @@ class Masker:
             return m.group(0)[: m.start("val") - m.start(0)] + replacement
 
         return _ESCAPED_FIELD_RE.sub(repl, line)
+
+    def _mask_list_fields(self, line: str) -> str:
+        """Mask a sensitive field whose value is a JSON **list** of strings.
+
+        Coraza reports every HTTP header this way. ``cookie`` and ``set-cookie`` are left to the
+        cookie rules, which keep the cookie NAMES as evidence; here the whole element goes, except
+        an auth scheme prefix, because which scheme was offered is evidence too.
+        """
+
+        def repl(m: re.Match[str]) -> str:
+            key = m.group("key")
+            if _normalize(key) in ("cookie", "setcookie"):
+                return m.group(0)
+            if not (self.is_sensitive(key) or self.is_sensitive(unquote_plus(key))):
+                return m.group(0)
+
+            def item(im: re.Match[str]) -> str:
+                quote, value = im.group("q"), im.group("val")
+                scheme = _SCHEME_PREFIX_RE.match(value)
+                kept = scheme.group("scheme") if scheme else ""
+                return f"{quote}{kept}{self._placeholder}{quote}"
+
+            items = _LIST_ITEM_RE.sub(item, m.group("items"))
+            return m.group(0)[: m.start("items") - m.start(0)] + items + "]"
+
+        return _LIST_FIELD_RE.sub(repl, line)
 
     def _mask_cookie_header(self, line: str, *, set_cookie: bool) -> str:
         pattern = _SET_COOKIE_RE if set_cookie else _COOKIE_RE
@@ -176,7 +264,8 @@ class Masker:
             # replaced where it sits, so the line stays the original text minus the secret.
             if not (self.is_sensitive(key) or self.is_sensitive(unquote_plus(key))):
                 return m.group(0)
-            return f"{key}={self._placeholder}"
+            # `sep` is re-emitted unchanged: it is part of the surrounding text, not the parameter.
+            return f"{m.group('sep')}{key}={self._placeholder}"
 
         return _QUERY_PARAM_RE.sub(repl, line)
 
@@ -184,8 +273,13 @@ class Masker:
         def repl(m: re.Match[str]) -> str:
             raw = m.group(0)
             digits = re.sub(r"[ -]", "", raw)
-            if not (13 <= len(digits) <= 19) or not _luhn_ok(digits):
+            if not _is_card_number(digits):
                 return raw
+            # In a JSON numeric position (`"cardNum":4242…`) a bare `***` would not be parseable,
+            # so the placeholder is quoted there.
+            before = line[: m.start(0)].rstrip()
+            if before.endswith(":"):
+                return f'"{self._placeholder}"'
             return self._placeholder
 
         return _CARD_RE.sub(repl, line)
@@ -198,6 +292,7 @@ class Masker:
 
         masked = self._mask_quoted_fields(line)
         masked = self._mask_escaped_fields(masked)
+        masked = self._mask_list_fields(masked)
         masked = self._mask_cookie_header(masked, set_cookie=True)
         masked = self._mask_cookie_header(masked, set_cookie=False)
         masked = self._mask_auth_header(masked)
