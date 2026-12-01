@@ -12,8 +12,14 @@
 #   - the WAF is published ONLY on 127.0.0.1:8088 (host 8088 -> container 8080), never 0.0.0.0.
 #     8088 because the pentest code's PENTEST_ZAP_API already owns 8080.
 #
-# Images are pinned. CORAZA_IMAGE has no default on purpose: an unpinned ":latest" pull would make
-# runs unreproducible, so compose fails with a message instead. See staging/README.md.
+# Both images are pinned BY DIGEST. Verified against
+# ghcr.io/coreruleset/coraza-crs:4.31.0-nginx-202611300811 (CRS 4.31.0, nginx 1.30.6, arm64):
+# every CORAZA_* / ACCESSLOG / BACKEND name below appears in the image's own
+# /templates/coraza.conf and /templates/nginx.conf, and it listens on 8080 by default.
+#
+# The image's DEFAULTS are wrong for us, exactly as §8 warned. Its own values are
+# SecRuleEngine On (blocking), SecAuditEngine RelevantOnly, audit parts ABIJDEFHZ (no part C, so
+# no request body), and both logs to stdout. Every one of those is overridden below.
 #
 # Profiles:
 #   (default)  CORAZA_RULE_ENGINE=DetectionOnly — log and score, never block
@@ -46,7 +52,7 @@ services:
       start_period: 40s
 
   waf:
-    image: ${CORAZA_IMAGE:?set CORAZA_IMAGE in staging/.env to a pinned coraza-crs nginx tag (see staging/README.md)}
+    image: ghcr.io/coreruleset/coraza-crs@sha256:5f67cad0f0aaabb56f35ca5de4f2468549aed876b2d296a70f858a628313a149
     container_name: staging-waf
     restart: unless-stopped
     depends_on:
@@ -60,12 +66,24 @@ services:
       # C = request body (the POST login payload), K = matched rules (§11's second L1 source)
       CORAZA_AUDIT_LOG_PARTS: ABCFHKZ
       CORAZA_AUDIT_LOG: /logs/coraza/audit.log
-      CORAZA_AUDIT_LOG_FORMAT: json
+      CORAZA_AUDIT_LOG_FORMAT: JSON
+      # Audit every transaction, not only "relevant" ones: a benign request is evidence too, and
+      # the L3 baselines (§11) are learned from benign traffic.
+      CORAZA_AUDIT_LOG_RELEVANT_STATUS: ""
+      # Part C needs this. It is On by default, but the default is not ours to rely on.
+      CORAZA_REQ_BODY_ACCESS: "On"
       ACCESSLOG: /logs/nginx/access.log
+      ERRORLOG: /dev/stderr
     volumes:
       - ./logs:/logs
-      # Adds the host and the shared request id to the access line (B1, §26).
-      - ./nginx/soc-logging.conf:/etc/nginx/conf.d/zz-soc-logging.conf:ro
+      # A COMPLETE nginx.conf, not a snippet: the image's template has no conf.d include, so a
+      # dropped-in file is silently ignored. See the header of that file.
+      #
+      # Mounted as a DIRECTORY, not as a single file. A single-file bind mount into /config/nginx,
+      # whose parent directories do not exist in the image, wedged the container in "created" on
+      # Docker Desktop and left the daemon unable to start or remove it. A directory mount
+      # avoids that.
+      - ./nginx/detection:/config/nginx:ro
     ports:
       - "127.0.0.1:8088:8080"
     networks: [lab, edge]
@@ -73,7 +91,7 @@ services:
   # The same WAF with blocking turned on, for the ONE comparison run (decision 1).
   waf-blocking:
     profiles: [blocking]
-    image: ${CORAZA_IMAGE:?set CORAZA_IMAGE in staging/.env to a pinned coraza-crs nginx tag}
+    image: ghcr.io/coreruleset/coraza-crs@sha256:5f67cad0f0aaabb56f35ca5de4f2468549aed876b2d296a70f858a628313a149
     container_name: staging-waf-blocking
     depends_on:
       juice-shop:
@@ -84,11 +102,13 @@ services:
       CORAZA_AUDIT_ENGINE: "On"
       CORAZA_AUDIT_LOG_PARTS: ABCFHKZ
       CORAZA_AUDIT_LOG: /logs/coraza-blocking/audit.log
-      CORAZA_AUDIT_LOG_FORMAT: json
+      CORAZA_AUDIT_LOG_FORMAT: JSON
+      CORAZA_AUDIT_LOG_RELEVANT_STATUS: ""
+      CORAZA_REQ_BODY_ACCESS: "On"
       ACCESSLOG: /logs/nginx-blocking/access.log
     volumes:
       - ./logs:/logs
-      - ./nginx/soc-logging.conf:/etc/nginx/conf.d/zz-soc-logging.conf:ro
+      - ./nginx/blocking:/config/nginx:ro
     ports:
       - "127.0.0.1:8089:8080"
     networks: [lab, edge]
