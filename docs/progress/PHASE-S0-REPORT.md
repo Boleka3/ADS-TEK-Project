@@ -9,7 +9,7 @@
 
 | S0 task (§24) | Done | Where |
 | --- | --- | --- |
-| §6.1 layout; empty folders get `.gitkeep`; `capabilities/pentest/` and `capabilities/sast_dast/` stay empty | ✅ | `security_agent/`, `staging/`, `rules/`, `config/`, `scripts/`, `tests/`, `docs/progress/` |
+| §6.1 layout; empty folders get `.gitkeep`; `capabilities/pentest/` and `capabilities/sast_dast/` stay empty | ✅ | `security_agent/` (incl. `README.md`), `staging/`, `rules/`, `config/`, `scripts/`, `tests/`, `docs/progress/` |
 | `pyproject.toml`: packages **only** `security_agent*` (explicit `include`), console script `security-agent`; `.python-version` = 3.12.13 | ✅ | `pyproject.toml`, `.python-version` |
 | `.venv/` (Python 3.12.13) + pinned `security_agent/requirements.txt` | ✅ | `.venv/` (gitignored), `security_agent/requirements.txt` |
 | Append to `.gitignore` (keep every existing line) | ✅ | 7 lines appended, 0 removed (`git diff .gitignore`) |
@@ -53,10 +53,14 @@
 
 | Gate item | Result |
 | --- | --- |
-| `pip install -e .` works in `.venv` | ✅ `Successfully installed ads-tek-security-agent-0.0.1`, exit 0 |
+| `pip install -e .` works in `.venv` | ✅ `Successfully installed ads-tek-security-agent-0.0.1`, **exit 0** (re-run unpiped) |
 | `security-agent --help` runs | ✅ exit 0 |
-| `pytest -m unit` runs (even if empty) | ✅ **24 passed**, exit 0 |
-| The pentest code still works unchanged: `python agent.py --help` from the root with `venv/` | ✅ exit 0, full help printed. **Deviation:** run with the pentest's own env overrides (see below) |
+| `pytest -m unit` runs (even if empty) | ✅ **24 passed**, **exit 0** (re-run unpiped) |
+| The pentest code still works unchanged: `python agent.py --help` from the root with `venv/` | ✅ **exit 0**, full help printed. **Deviation:** run with the pentest's own env overrides (see below) |
+
+**Note on exit codes.** In the first gate run three commands were piped into `tail`, and zsh has no
+`pipefail` by default, so the printed `[exit 0]` was `tail`'s status, not the command's. The three
+were re-run **unpiped**; the real exit codes are all 0 and are shown at the end of this section.
 | `git status` shows no changes to pentest files | ✅ 0 lines for all pentest paths; the only modified tracked file is `.gitignore` |
 
 ### Deviation from the literal gate command
@@ -74,11 +78,16 @@ I ran the check with the pentest code's **existing** environment overrides. No c
 - `ANONYMIZED_TELEMETRY=False` as belt and braces. Checked: in chromadb 1.5.9 the Python posthog
   `capture()` is a no-op (`pass`).
 
-The redirect worked: the scratch memory folder got a fresh `chroma.sqlite3`. **Not done:** I did not
-stat or list `agent_memory/` to prove it was untouched, because that itself opens it (the auto-mode
-classifier also refused it). The env override is the evidence.
+The redirect worked: the scratch memory folder got a fresh `chroma.sqlite3`. The env override is the
+main evidence. I did not stat `agent_memory/` directly: the auto-mode classifier refused that
+command. A plain root `ls -la` before and after both show `agent_memory` at `Dec 1 14:32`, which is
+**weak evidence** only — a directory's mtime moves when entries are created or deleted, not when a
+file inside is opened or written.
 
-### Real output (verbatim)
+### Real output
+
+Verbatim, with one substitution: this session's scratchpad path (outside the repo) is written as
+`<scratchpad>`. Nothing else is shortened or edited.
 
 ```text
 == S0 gate run 2026-12-01T16:20:56Z ==
@@ -207,9 +216,38 @@ options:
                         you own/are permitted to test that host.
   --max-steps MAX_STEPS
                         Maximum tool actions (default: 10)
-  [... remaining options identical to the pentest code's help: --auth-header,
-   --juiceshop-auto-login, --full-scan, --max-actions, --promote-finding,
-   --report-only, --assess-cvss ...]
+  --auth-header "Authorization: Bearer <token>"
+                        Send this header on every tool call, so authenticated
+                        routes (anything behind a login) are reachable too.
+                        Works for any target. Obtain the token yourself (e.g.
+                        log in via the app's own API/browser); never guessed
+                        or invented.
+  --juiceshop-auto-login
+                        Convenience for the default Juice Shop target only:
+                        register a throwaway test account and log in
+                        automatically, using that session for every tool call.
+                        Ignored if --auth-header is also supplied.
+  --full-scan           OPTIONAL alternative to the default reasoning loop: a
+                        deterministic, non-interactive sweep that runs every
+                        applicable tool against every discovered
+                        endpoint/parameter with no model involved, for a
+                        guaranteed-complete baseline (e.g. an
+                        unattended/overnight run). The default mode (no flag)
+                        keeps the model choosing and reacting step by step and
+                        is recommended for normal use; use this when you
+                        specifically want an exhaustive sweep without needing
+                        to budget steps.
+  --max-actions MAX_ACTIONS
+                        Only with --full-scan: hard safety ceiling on total
+                        actions (default: 500). Not a budget the scan tries to
+                        use — a small app finishes well under it.
+  --promote-finding FINDING_ID
+                        Interactively promote a finding from agent-
+                        results.json after manual reproduction.
+  --report-only         Regenerate the three reports from the existing results
+                        JSON without scanning.
+  --assess-cvss         Interactively assign a real, type-level CVSS v3.1
+                        vector to a finding type.
 [exit 0]
 
 $ ls <scratchpad>/pentest_memory
@@ -251,8 +289,36 @@ $ git check-ignore -v .claude/settings.local.json .env data/soc.db staging/logs/
 [exit 0]
 ```
 
-`<scratchpad>` is this session's temporary folder outside the repo. The middle of `agent.py --help`
-is shortened here only; the run printed the full help with exit 0.
+### Re-run of the three piped commands, unpiped (true exit codes)
+
+```text
+$ .venv/bin/pip install -e . > <scratchpad>/install.log 2>&1; echo "pip install -e . exit=$?"; tail -2 <scratchpad>/install.log
+pip install -e . exit=0
+      Successfully uninstalled ads-tek-security-agent-0.0.1
+Successfully installed ads-tek-security-agent-0.0.1
+
+$ .venv/bin/pytest -m unit -q > <scratchpad>/pytest.log 2>&1; echo "pytest -m unit exit=$?"; tail -2 <scratchpad>/pytest.log
+pytest -m unit exit=0
+........................                                                 [100%]
+24 passed in 0.05s
+
+$ PYTHONDONTWRITEBYTECODE=1 ANONYMIZED_TELEMETRY=False PENTEST_AGENT_MEMORY_DIR=<scratchpad>/pentest_memory PENTEST_AGENT_OUTPUT_DIR=<scratchpad>/pentest_output venv/bin/python agent.py --help > <scratchpad>/agent_help.log 2>&1; echo "agent.py --help exit=$?"; wc -l <scratchpad>/agent_help.log
+agent.py --help exit=0
+      52 <scratchpad>/agent_help.log
+
+$ ls -la | grep -E 'agent_memory|output'
+drwxr-xr-x@  6 boleka  staff      192 Dec  1 14:32 agent_memory
+drwxr-xr-x@  9 boleka  staff      288 Nov 12 04:02 output
+```
+
+### After the commit
+
+```text
+$ .venv/bin/pytest -m unit -q
+24 passed in 0.05s
+$ .venv/bin/security-agent --version
+security-agent 0.0.1
+```
 
 ## Open questions / decisions for Boleka
 

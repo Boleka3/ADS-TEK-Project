@@ -25,7 +25,11 @@ The build order is S0 → **P0** → P1 → P2 → P3 → P4 → SAST/DAST (plan
 - CLI with one real command, `security-agent config`.
 - pytest: five markers registered, `--strict-markers`, `testpaths` limited to our trees.
   **`pytest -m unit`: 24 passed.**
+- `security_agent/README.md` (§6.1): what the package is, plus the real install, run and test commands.
 - `docs/progress/` with this file and the S0 report.
+
+**Committed locally** as `ce5baea` on `main` (plus a follow-up commit for the report fixes).
+Nothing was pushed, so your next push carries them.
 
 ## Next (P0 — Foundations, BUILD-SPEC §24)
 
@@ -79,9 +83,7 @@ None. No shortcut was taken in S0, and no `# TEMPORARY:` marker exists in the co
 | Memory at 32k stays 100% GPU with the staging stack + Chroma running | Not started (P0) |
 | Exact sqlmap flags for non-destructive verification | Not started (Combine) |
 | Whether the pentest results JSON can score purple team by step | Not started (P3) |
-| **New, found in S0:** whether the Chroma **server** (`chroma run`, P2) phones home. The Python
-  client's posthog `capture()` in chromadb 1.5.9 is a no-op (`pass`); the Rust server binary is
-  unchecked | Open, P2 |
+| **New, found in S0:** whether the Chroma **server** (`chroma run`, P2) phones home. In chromadb 1.5.9 the Python client's posthog `capture()` is a no-op (`pass`); the `chroma run` server is unchecked | Open, P2 |
 
 ## Ports in use so far
 
