@@ -1,0 +1,382 @@
+"""Ingest adapters, on golden lines (BUILD-SPEC §10, I4, §23 level 1).
+
+Adapters register **by type**, so a client's WAF later is a new adapter, not a rewrite. A line that
+does not match its format is **rejected and counted**, never guessed at.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from security_agent.capabilities.soc import adapters
+
+pytestmark = pytest.mark.unit
+
+INGEST_TIME = "2026-11-24T12:02:35Z"
+
+# --- golden lines ------------------------------------------------------------------------------
+
+#: Our staging nginx format (see staging/nginx/). JSON, so parsing is unambiguous.
+NGINX_JSON = json.dumps(
+    {
+        "time": "2026-11-24T12:02:31+00:00",
+        "request_id": "7f3a9c0e1b2d4e5f",
+        "remote_addr": "172.18.0.5",
+        "host": "staging-juice-shop",
+        "method": "POST",
+        "uri": "/rest/user/login",
+        "query": "",
+        "status": 401,
+        "bytes_sent": 123,
+        "referer": "",
+        "user_agent": "Mozilla/5.0 (Macintosh)",
+        "request_time": "0.012",
+    }
+)
+
+#: The classic combined format, for a client whose nginx we do not configure.
+NGINX_COMBINED = (
+    '172.18.0.5 - - [24/Nov/2026:12:02:31 +0000] "POST /rest/user/login HTTP/1.1" 401 123 '
+    '"-" "Mozilla/5.0 (Macintosh)"'
+)
+
+#: Coraza's JSON audit entry. The field locations still need confirming on a real entry (§26).
+CORAZA_AUDIT = json.dumps(
+    {
+        "transaction": {
+            "timestamp": "2026-11-24T12:02:31.123Z",
+            "id": "7f3a9c0e1b2d4e5f",
+            "client_ip": "172.18.0.5",
+            "client_port": 54321,
+            "host_port": 8080,
+            "request": {
+                "method": "POST",
+                "uri": "/rest/user/login",
+                "http_version": "1.1",
+                "headers": {"host": "staging-juice-shop", "user-agent": "sqlmap/1.8"},
+                "body": '{"email":"\' OR 1=1--","password":"hunter2"}',
+            },
+            "response": {"http_code": 200},
+            "messages": [
+                {
+                    "message": "SQL Injection Attack Detected via libinjection",
+                    "details": {"ruleId": "942100", "severity": "CRITICAL", "data": "' OR 1=1--"},
+                },
+                {
+                    "message": "Detects basic SQL authentication bypass attempts",
+                    "details": {"ruleId": "942110", "severity": "CRITICAL"},
+                },
+            ],
+        }
+    }
+)
+
+
+def parse(type_name: str, line: str, *, offset: int = 100, source: str | None = None):
+    adapter = adapters.get(type_name)
+    return adapter.parse(
+        line, source=source or f"staging-{type_name}", offset=offset, ingest_time=INGEST_TIME
+    )
+
+
+# --- the registry ------------------------------------------------------------------------------
+
+
+def test_the_v1_adapters_are_registered_by_type() -> None:
+    assert set(adapters.registered_types()) >= {"nginx_access", "coraza_audit"}
+
+
+def test_an_unknown_type_is_refused_and_lists_what_exists() -> None:
+    with pytest.raises(KeyError, match="nginx_access"):
+        adapters.get("splunk_cim")
+
+
+def test_each_adapter_reports_its_own_type() -> None:
+    assert adapters.get("nginx_access").type == "nginx_access"
+    assert adapters.get("coraza_audit").type == "coraza_audit"
+
+
+def test_a_new_adapter_can_be_registered_without_touching_existing_code() -> None:
+    class ClientWaf(adapters.Adapter):
+        type = "client_waf_demo"
+        dataset = "client_waf.demo"
+
+        def parse_fields(self, line: str) -> dict[str, object]:
+            return {"source.ip": "10.0.0.1", "@timestamp": "2026-01-01T00:00:00Z",
+                    "event.original_time": line}
+
+    adapters.register(ClientWaf)
+    try:
+        assert "client_waf_demo" in adapters.registered_types()
+        result = parse("client_waf_demo", "whatever")
+        assert result.event is not None and result.event.source_ip == "10.0.0.1"
+    finally:
+        adapters.unregister("client_waf_demo")
+    assert "client_waf_demo" not in adapters.registered_types()
+
+
+# --- nginx access, JSON format -----------------------------------------------------------------
+
+
+def test_nginx_json_line_parses_every_field() -> None:
+    result = parse("nginx_access", NGINX_JSON)
+    assert result.error is None
+    event = result.event
+    assert event is not None
+    assert event.dataset == "nginx.access"
+    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.original_time == "2026-11-24T12:02:31+00:00"
+    assert event.request_id == "7f3a9c0e1b2d4e5f"
+    assert event.source_ip == "172.18.0.5"
+    assert event.destination_domain == "staging-juice-shop"
+    assert event.method == "POST"
+    assert event.url_path == "/rest/user/login"
+    assert event.status_code == 401
+    assert event.user_agent == "Mozilla/5.0 (Macintosh)"
+    assert event.ingest_offset == 100
+    assert event.ingest_time == INGEST_TIME
+
+
+def test_a_non_utc_access_time_is_converted_and_the_original_kept() -> None:
+    line = json.loads(NGINX_JSON)
+    line["time"] = "2026-11-24T14:02:31+02:00"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None
+    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.original_time == "2026-11-24T14:02:31+02:00"
+
+
+def test_an_empty_query_and_referer_become_none_not_empty_strings() -> None:
+    event = parse("nginx_access", NGINX_JSON).event
+    assert event is not None
+    assert event.url_query is None
+
+
+def test_a_dash_is_read_as_absent() -> None:
+    line = json.loads(NGINX_JSON)
+    line.update({"referer": "-", "user_agent": "-", "query": "-"})
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None
+    assert event.user_agent is None and event.url_query is None
+
+
+# --- nginx access, combined format -------------------------------------------------------------
+
+
+def test_nginx_combined_line_parses() -> None:
+    result = parse("nginx_access", NGINX_COMBINED)
+    assert result.error is None
+    event = result.event
+    assert event is not None
+    assert event.source_ip == "172.18.0.5"
+    assert event.method == "POST"
+    assert event.url_path == "/rest/user/login"
+    assert event.status_code == 401
+    assert event.user_agent == "Mozilla/5.0 (Macintosh)"
+    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.original_time == "24/Nov/2026:12:02:31 +0000"
+
+
+def test_a_combined_line_has_no_request_id_so_the_field_stays_none() -> None:
+    """The join then needs the §26 fallback, and must not invent an id."""
+    event = parse("nginx_access", NGINX_COMBINED).event
+    assert event is not None and event.request_id is None
+
+
+def test_a_combined_line_splits_the_query_from_the_path() -> None:
+    line = NGINX_COMBINED.replace(
+        "/rest/user/login HTTP/1.1", "/search?q=%3Cscript%3E&page=2 HTTP/1.1"
+    )
+    event = parse("nginx_access", line).event
+    assert event is not None
+    assert event.url_path == "/search"
+    assert event.url_query == "q=%3Cscript%3E&page=2"
+
+
+def test_a_combined_line_with_a_non_utc_offset_is_converted() -> None:
+    line = NGINX_COMBINED.replace("+0000", "+0200")
+    event = parse("nginx_access", line).event
+    assert event is not None and event.timestamp == "2026-11-24T10:02:31Z"
+
+
+# --- the prepare step: decode before rules run (§10, §11) -------------------------------------
+
+
+def test_the_url_encoded_query_is_decoded_into_its_own_field() -> None:
+    line = json.loads(NGINX_JSON)
+    line["query"] = "q=%3Cscript%3Ealert(1)%3C%2Fscript%3E"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None
+    assert event.url_query == "q=%3Cscript%3Ealert(1)%3C%2Fscript%3E"  # raw kept
+    assert event.decoded is not None
+    assert "<script>alert(1)</script>" in event.decoded  # decoded too
+
+
+def test_a_double_encoded_payload_is_decoded_repeatedly() -> None:
+    line = json.loads(NGINX_JSON)
+    line["query"] = "q=%253Cscript%253E"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None and event.decoded is not None
+    assert "<script>" in event.decoded
+
+
+def test_decoding_a_plus_sign_in_a_query_gives_a_space() -> None:
+    line = json.loads(NGINX_JSON)
+    line["query"] = "q=1+OR+1%3D1"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None and event.decoded is not None
+    assert "1 OR 1=1" in event.decoded
+
+
+def test_an_undecodable_sequence_does_not_lose_the_event() -> None:
+    line = json.loads(NGINX_JSON)
+    line["query"] = "q=%ZZ%"
+    result = parse("nginx_access", json.dumps(line))
+    assert result.error is None and result.event is not None
+
+
+# --- masking is applied at ingest (B9) ---------------------------------------------------------
+
+
+def test_the_stored_line_is_masked_and_the_hash_is_of_the_original() -> None:
+    import hashlib
+
+    result = parse("coraza_audit", CORAZA_AUDIT)
+    event = result.event
+    assert event is not None
+    assert event.raw_sha256 == hashlib.sha256(CORAZA_AUDIT.encode()).hexdigest()
+    assert "hunter2" not in event.raw_line
+    assert event.raw_masked is True
+
+
+def test_a_line_with_no_secret_is_not_marked_masked() -> None:
+    event = parse("nginx_access", NGINX_JSON).event
+    assert event is not None and event.raw_masked is False
+
+
+def test_the_masked_body_is_stored_and_the_payload_survives() -> None:
+    event = parse("coraza_audit", CORAZA_AUDIT).event
+    assert event is not None and event.request_body is not None
+    assert "' OR 1=1--" in event.request_body  # evidence
+    assert "hunter2" not in event.request_body  # secret
+
+
+def test_no_field_of_the_event_carries_the_secret() -> None:
+    event = parse("coraza_audit", CORAZA_AUDIT).event
+    assert event is not None
+    dumped = json.dumps(event.model_dump(by_alias=True))
+    assert "hunter2" not in dumped
+
+
+# --- coraza audit -------------------------------------------------------------------------------
+
+
+def test_coraza_audit_entry_parses_every_field() -> None:
+    result = parse("coraza_audit", CORAZA_AUDIT)
+    assert result.error is None
+    event = result.event
+    assert event is not None
+    assert event.dataset == "coraza.audit"
+    assert event.timestamp == "2026-11-24T12:02:31.123000Z"
+    assert event.request_id == "7f3a9c0e1b2d4e5f"
+    assert event.source_ip == "172.18.0.5"
+    assert event.destination_domain == "staging-juice-shop"
+    assert event.method == "POST"
+    assert event.url_path == "/rest/user/login"
+    assert event.status_code == 200
+    assert event.user_agent == "sqlmap/1.8"
+
+
+def test_the_matched_crs_rule_ids_are_extracted(  # §11: a second L1 alert source
+) -> None:
+    event = parse("coraza_audit", CORAZA_AUDIT).event
+    assert event is not None
+    assert event.crs_matched_rules == ["942100", "942110"]
+
+
+def test_an_entry_with_no_messages_has_no_matched_rules() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["messages"] = []
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None and event.crs_matched_rules == []
+
+
+def test_the_json_request_body_is_parsed_and_decoded(  # I4
+) -> None:
+    event = parse("coraza_audit", CORAZA_AUDIT).event
+    assert event is not None and event.decoded is not None
+    assert "' OR 1=1--" in event.decoded
+
+
+def test_a_url_encoded_form_body_is_decoded() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["request"]["body"] = "email=%27+OR+1%3D1--&password=x"
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None and event.decoded is not None
+    assert "' OR 1=1--" in event.decoded
+
+
+def test_an_audit_entry_without_a_body_still_parses() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["request"].pop("body")
+    result = parse("coraza_audit", json.dumps(entry))
+    assert result.error is None
+    assert result.event is not None and result.event.request_body is None
+
+
+def test_the_host_comes_from_the_request_headers_case_insensitively() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["request"]["headers"] = {"Host": "other-host", "User-Agent": "curl/8"}
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None
+    assert event.destination_domain == "other-host"
+    assert event.user_agent == "curl/8"
+
+
+# --- malformed input is rejected and counted, never guessed (§10) -----------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["", "   ", "not json at all", "{broken json", "[]", "null", '{"transaction": "not-an-object"}'],
+)
+def test_a_malformed_coraza_line_is_rejected_with_a_reason(line: str) -> None:
+    result = parse("coraza_audit", line)
+    assert result.event is None
+    assert result.error and len(result.error) > 5
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["", "   ", "garbage", "{broken json", '172.18.0.5 - - [bad time] "GET / HTTP/1.1" 200 1'],
+)
+def test_a_malformed_nginx_line_is_rejected_with_a_reason(line: str) -> None:
+    result = parse("nginx_access", line)
+    assert result.event is None
+    assert result.error and len(result.error) > 5
+
+
+def test_a_rejected_line_never_yields_a_half_filled_event() -> None:
+    result = parse("nginx_access", "garbage")
+    assert result.event is None
+
+
+def test_an_out_of_range_status_is_rejected_rather_than_clamped() -> None:
+    line = json.loads(NGINX_JSON)
+    line["status"] = 999
+    result = parse("nginx_access", json.dumps(line))
+    assert result.event is None and result.error is not None
+
+
+def test_an_invalid_ip_is_rejected_rather_than_dropped() -> None:
+    line = json.loads(NGINX_JSON)
+    line["remote_addr"] = "not-an-ip"
+    result = parse("nginx_access", json.dumps(line))
+    assert result.event is None and "ip" in result.error.lower()
+
+
+def test_a_trailing_newline_is_not_an_error() -> None:
+    assert parse("nginx_access", NGINX_JSON + "\n").error is None
+    assert parse("coraza_audit", CORAZA_AUDIT + "\n").error is None

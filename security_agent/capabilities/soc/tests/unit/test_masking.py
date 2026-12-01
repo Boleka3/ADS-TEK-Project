@@ -141,6 +141,35 @@ def test_a_long_digit_run_that_fails_luhn_is_not_a_card_number() -> None:
     assert "1234567890123456" in result.masked
 
 
+def test_a_json_body_nested_inside_a_json_line_is_masked() -> None:
+    r"""Regression: Coraza's audit entry carries the request body as an escaped JSON string, so
+    the delimiter is ``\"`` and the ordinary field pattern never saw it. A password leaked into
+    the stored line."""
+    line = (
+        '{"transaction": {"request": {"body": '
+        '"{\\"email\\":\\"\' OR 1=1--\\",\\"password\\":\\"hunter2\\"}"}}}'
+    )
+    result = masking.mask_line(line)
+    assert "hunter2" not in result.masked
+    assert result.masked_any is True
+    assert "' OR 1=1--" in result.masked  # the payload is still evidence
+    import json as _json
+
+    _json.loads(result.masked)  # the masked line is still valid JSON
+
+
+def test_nested_escaped_fields_of_every_sensitive_name_are_masked() -> None:
+    for field in ["password", "token", "api_key", "authorization", "cvv"]:
+        line = '{"body": "{\\"%s\\":\\"SHOULD-GO\\"}"}' % field
+        assert "SHOULD-GO" not in masking.mask_line(line).masked, field
+
+
+def test_a_nested_non_sensitive_field_survives() -> None:
+    line = '{"body": "{\\"email\\":\\"a@b.c\\",\\"quantity\\":\\"3\\"}"}'
+    masked = masking.mask_line(line).masked
+    assert "a@b.c" in masked and "3" in masked
+
+
 def test_jwt_anywhere_in_the_line_is_masked() -> None:
     jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1g"
     line = f"GET /rest/basket?token={jwt} HTTP/1.1"

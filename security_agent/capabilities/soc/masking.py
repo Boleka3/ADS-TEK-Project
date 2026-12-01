@@ -48,6 +48,13 @@ _QUOTED_FIELD_RE = re.compile(
     r"""(?P<q>["'])(?P<key>[A-Za-z0-9_\-. ]{1,64})(?P=q)\s*:\s*"""
     r"""(?P<val>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\}\]\s]+)""",
 )
+#: A JSON document carried **inside** a JSON string, as Coraza's audit entry carries the request
+#: body: there the delimiter is ``\"``, not ``"``, so the pattern above does not see the field at
+#: all. Without this a password in a POST body would be stored unmasked.
+_ESCAPED_FIELD_RE = re.compile(
+    r"""\\"(?P<key>[A-Za-z0-9_\-. ]{1,64})\\"\s*:\s*"""
+    r"""(?P<val>\\"(?:\\\\.|(?!\\").)*\\"|[^,\}\]\s\\]+)""",
+)
 _SET_COOKIE_RE = re.compile(r"(?i)\bSet-Cookie\s*:\s*(?P<body>[^\r\n\"]*)")
 _COOKIE_RE = re.compile(r"(?i)(?<!Set-)\bCookie\s*:\s*(?P<body>[^\r\n\"]*)")
 _AUTH_HEADER_RE = re.compile(
@@ -116,6 +123,20 @@ class Masker:
 
         return _QUOTED_FIELD_RE.sub(repl, line)
 
+    def _mask_escaped_fields(self, line: str) -> str:
+        r"""Mask ``\"password\":\"secret\"`` — a JSON body nested inside a JSON log line."""
+
+        def repl(m: re.Match[str]) -> str:
+            if not self.is_sensitive(m.group("key")):
+                return m.group(0)
+            value = m.group("val")
+            replacement = (
+                f'\\"{self._placeholder}\\"' if value.startswith('\\"') else self._placeholder
+            )
+            return m.group(0)[: m.start("val") - m.start(0)] + replacement
+
+        return _ESCAPED_FIELD_RE.sub(repl, line)
+
     def _mask_cookie_header(self, line: str, *, set_cookie: bool) -> str:
         pattern = _SET_COOKIE_RE if set_cookie else _COOKIE_RE
 
@@ -171,6 +192,7 @@ class Masker:
         sha256 = hashlib.sha256(line.encode("utf-8")).hexdigest()
 
         masked = self._mask_quoted_fields(line)
+        masked = self._mask_escaped_fields(masked)
         masked = self._mask_cookie_header(masked, set_cookie=True)
         masked = self._mask_cookie_header(masked, set_cookie=False)
         masked = self._mask_auth_header(masked)
