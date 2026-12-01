@@ -200,7 +200,7 @@ def test_events_can_be_fetched_by_time_window(events: EventStore) -> None:
     for i, ts in enumerate(["2026-11-24T11:00:00Z", "2026-11-24T12:00:00Z", "2026-11-24T13:00:00Z"]):
         events.insert(make_event(**{"@timestamp": ts, "ingest.offset": i, "raw.sha256": f"{i:064x}"}))
     found = events.in_window("2026-11-24T11:30:00Z", "2026-11-24T12:30:00Z")
-    assert [e.timestamp for e in found] == ["2026-11-24T12:00:00Z"]
+    assert [e.timestamp for e in found] == ["2026-11-24T12:00:00.000000Z"]
 
 
 def test_events_can_be_fetched_by_request_id(events: EventStore) -> None:

@@ -234,3 +234,58 @@ def test_the_offset_is_correct_after_a_capped_read(log: Path) -> None:
     read_all(tailer)
     assert tailer.state.offset == len("aaa\nbbb\n")
     assert read_all(tailer) == ["ccc"]
+
+
+# --- reading to end of file, and over-long lines (regression) ---------------------------------
+
+
+def test_more_data_than_one_chunk_is_read_in_a_single_pass(log: Path, monkeypatch) -> None:
+    """Regression: one chunk was read per pass, so a busy log fell permanently behind."""
+    import security_agent.capabilities.soc.tailer as tailer_mod
+
+    monkeypatch.setattr(tailer_mod, "READ_CHUNK_BYTES", 64)
+    log.write_text("".join(f"line{i:04d}\n" for i in range(500)), encoding="utf-8")
+    lines = read_all(FileTailer(log))
+    assert len(lines) == 500
+    assert lines[0] == "line0000" and lines[-1] == "line0499"
+
+
+def test_an_over_long_line_is_skipped_and_counted_not_waited_for(log: Path, monkeypatch) -> None:
+    """Regression: a line longer than the read chunk stalled the source for ever — the offset
+    never advanced. A request body is attacker-controlled, so that was a denial of service."""
+    import security_agent.capabilities.soc.tailer as tailer_mod
+
+    monkeypatch.setattr(tailer_mod, "READ_CHUNK_BYTES", 64)
+    monkeypatch.setattr(tailer_mod, "MAX_LINE_BYTES", 128)
+    log.write_text("X" * 500 + "\n" + "normal\n", encoding="utf-8")
+
+    tailer = FileTailer(log)
+    lines = read_all(tailer)
+    assert lines == ["normal"]
+    assert tailer.oversized_skipped == 1
+    assert tailer.state.offset == log.stat().st_size, "the offset must have moved past both lines"
+    assert read_all(tailer) == []
+
+
+def test_normal_lines_before_and_after_an_over_long_one_survive(log: Path, monkeypatch) -> None:
+    import security_agent.capabilities.soc.tailer as tailer_mod
+
+    monkeypatch.setattr(tailer_mod, "READ_CHUNK_BYTES", 64)
+    monkeypatch.setattr(tailer_mod, "MAX_LINE_BYTES", 128)
+    log.write_text("before\n" + "X" * 500 + "\nafter\n", encoding="utf-8")
+    tailer = FileTailer(log)
+    assert read_all(tailer) == ["before", "after"]
+    assert tailer.oversized_skipped == 1
+
+
+def test_the_oversized_counter_resets_each_pass(log: Path, monkeypatch) -> None:
+    import security_agent.capabilities.soc.tailer as tailer_mod
+
+    monkeypatch.setattr(tailer_mod, "READ_CHUNK_BYTES", 64)
+    monkeypatch.setattr(tailer_mod, "MAX_LINE_BYTES", 128)
+    log.write_text("X" * 500 + "\n", encoding="utf-8")
+    tailer = FileTailer(log)
+    read_all(tailer)
+    assert tailer.oversized_skipped == 1
+    read_all(tailer)
+    assert tailer.oversized_skipped == 0

@@ -22,8 +22,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-#: How much to read per pass. Big enough for a busy log, small enough not to hold the whole file.
+#: How much to read at a time. A pass keeps reading chunks until end of file, so a busy log never
+#: falls behind; this only bounds how much is held in memory at once.
 READ_CHUNK_BYTES = 1 << 20  # 1 MiB
+
+#: A "line" longer than this is not a log line. It is skipped and counted rather than waited for:
+#: holding the offset until a newline arrives would let one over-long line blind a source for
+#: good, and a request body is attacker-controlled, so that would be a denial of service.
+MAX_LINE_BYTES = 1 << 20  # 1 MiB
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,9 @@ class FileTailer:
         self.max_lines_per_read = max_lines_per_read
         self.last_rotation_detected = False
         self.exists = False
+        #: Over-long lines skipped in the last pass. The caller counts them as malformed, so they
+        #: are visible rather than silently lost.
+        self.oversized_skipped = 0
 
     def read_new(self) -> Iterator[tuple[str, int]]:
         """Read complete lines added since the last call. Materialized, so ``state`` is already
@@ -69,6 +78,7 @@ class FileTailer:
 
     def _read_new(self) -> list[tuple[str, int]]:
         self.last_rotation_detected = False
+        self.oversized_skipped = 0
 
         try:
             stat = self.path.stat()
@@ -94,31 +104,53 @@ class FileTailer:
             self.state = TailState(offset=start, inode=stat.st_ino, size=stat.st_size)
             return []
 
+        results: list[tuple[str, int]] = []
+        buffer = b""
+        # Byte offset of the start of `buffer`; also where the next emitted line begins.
+        position = start
+        # True while discarding the tail of a line that exceeded MAX_LINE_BYTES.
+        skipping = False
+
         try:
             with self.path.open("rb") as handle:
                 handle.seek(start)
-                chunk = handle.read(READ_CHUNK_BYTES)
+                while True:
+                    if self._reached_limit(results):
+                        break
+                    chunk = handle.read(READ_CHUNK_BYTES)
+                    if not chunk:
+                        break  # end of file: keep reading chunks until here, never just one
+                    buffer += chunk
+
+                    while True:
+                        newline = buffer.find(b"\n")
+                        if newline == -1:
+                            if len(buffer) > MAX_LINE_BYTES:
+                                # Not a log line. Drop what we hold and keep scanning for the
+                                # newline, so the offset advances and the source is not blinded.
+                                position += len(buffer)
+                                buffer = b""
+                                skipping = True
+                            break
+
+                        raw = buffer[: newline + 1]
+                        buffer = buffer[newline + 1 :]
+
+                        if skipping:
+                            skipping = False
+                            self.oversized_skipped += 1
+                        else:
+                            text = raw.rstrip(b"\n").rstrip(b"\r").decode("utf-8", errors="replace")
+                            results.append((text, position))
+                        position += len(raw)
+
+                        if self._reached_limit(results):
+                            break
         except OSError:
-            return []
+            return results
 
-        # Only complete lines: stop at the last newline in what we read.
-        last_newline = chunk.rfind(b"\n")
-        if last_newline == -1:
-            self.state = TailState(offset=start, inode=stat.st_ino, size=stat.st_size)
-            return []
-
-        usable = chunk[: last_newline + 1]
-        results: list[tuple[str, int]] = []
-        position = start
-        consumed = 0
-
-        for raw in usable.splitlines(keepends=True):
-            if self.max_lines_per_read is not None and len(results) >= self.max_lines_per_read:
-                break
-            text = raw.rstrip(b"\n").rstrip(b"\r").decode("utf-8", errors="replace")
-            results.append((text, position))
-            position += len(raw)
-            consumed += len(raw)
-
-        self.state = TailState(offset=start + consumed, inode=stat.st_ino, size=stat.st_size)
+        self.state = TailState(offset=position, inode=stat.st_ino, size=stat.st_size)
         return results
+
+    def _reached_limit(self, results: list[tuple[str, int]]) -> bool:
+        return self.max_lines_per_read is not None and len(results) >= self.max_lines_per_read

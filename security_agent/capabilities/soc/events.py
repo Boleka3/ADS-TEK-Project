@@ -31,7 +31,15 @@ SYNTHETIC_DATASETS: frozenset[str] = frozenset({"soc.canary"})
 
 
 def _iso_utc(value: str) -> str:
-    """Normalize an ISO-8601 string to UTC text ending in ``Z``. A naive value is an error."""
+    """Normalize an ISO-8601 string to UTC text ending in ``Z``. A naive value is an error.
+
+    The precision is **always** six fractional digits, even for a whole second. That is not
+    cosmetic: these timestamps are compared and ordered **as text** (``ORDER BY timestamp``,
+    ``timestamp >= ? AND timestamp < ?``), and mixing the two forms breaks that, because ``.``
+    sorts before ``Z``. So ``…:31.123000Z`` would sort *before* ``…:31Z`` although it is later.
+    nginx logs whole seconds and Coraza logs fractions, so this is the normal case, not an edge
+    one.
+    """
     text = value.strip()
     candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
@@ -43,10 +51,7 @@ def _iso_utc(value: str) -> str:
             f"timestamp {value!r} has no timezone offset; the adapter must convert to UTC "
             "(guessing a zone would shift every event)"
         )
-    parsed = parsed.astimezone(timezone.utc)
-    if parsed.microsecond:
-        return parsed.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
-    return parsed.strftime("%Y-%m-%dT%H:%M:%S") + "Z"
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
 
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]

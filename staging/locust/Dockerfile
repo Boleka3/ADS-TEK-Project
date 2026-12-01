@@ -1,6 +1,8 @@
 # Benign traffic generator (BUILD-SPEC §8, blocker B7).
 # Locust runs ONLY here, never in the Security Agent's .venv (§7).
-# Pinned by digest, so a rebuild cannot silently change the generator.
+# Pinned to a TAG, not a digest: the digest is unknown until it is pulled. Replace this with
+# `locustio/locust@sha256:…` after the first pull, so a rebuild cannot silently change the
+# generator that produces the benign baseline. The tag itself is also unverified.
 FROM locustio/locust:2.32.4
 
 WORKDIR /mnt/locust

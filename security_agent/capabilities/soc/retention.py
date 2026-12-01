@@ -43,8 +43,14 @@ SCHEMA: tuple[str, ...] = (
 )
 
 
+#: The event schema stores timestamps with six fractional digits, and the cutoff below is compared
+#: against ``ingest_time`` **as text**. It must therefore use the same precision: ``…00Z`` would
+#: sort *after* ``…00.000000Z`` (``.`` < ``Z``) and silently purge an event exactly on the cutoff.
+_TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
+
+
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + "Z"
+    return datetime.now(timezone.utc).strftime(_TS_FORMAT) + "Z"
 
 
 def _parse_iso(text: str) -> datetime:
@@ -136,7 +142,7 @@ class Retention:
     def purge(self) -> PurgeResult:
         """Delete events ingested before the cutoff, keeping cited and exempt ones."""
         now = self.clock()
-        cutoff = (_parse_iso(now) - timedelta(days=self.days)).strftime("%Y-%m-%dT%H:%M:%S") + "Z"
+        cutoff = (_parse_iso(now) - timedelta(days=self.days)).strftime(_TS_FORMAT) + "Z"
 
         keep = self._keep_clauses()
         keep_sql = (" AND NOT (" + " OR ".join(keep) + ")") if keep else ""

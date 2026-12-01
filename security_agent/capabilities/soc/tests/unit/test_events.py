@@ -49,7 +49,10 @@ def test_the_section_9_example_validates_and_round_trips() -> None:
     assert event.url_path == "/rest/user/login"
     dumped = event.model_dump(by_alias=True, exclude_none=True)
     for key, value in data.items():
+        if key in {"@timestamp", "ingest.time"}:
+            continue  # normalized to a fixed precision; covered by its own tests
         assert dumped[key] == value, key
+    assert dumped["@timestamp"] == "2026-11-24T12:02:31.000000Z"
 
 
 def test_dotted_aliases_are_the_wire_format() -> None:
@@ -63,16 +66,16 @@ def test_dotted_aliases_are_the_wire_format() -> None:
 
 def test_timestamp_is_stored_as_iso_8601_utc_text() -> None:
     event = _event()
-    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.timestamp == "2026-11-24T12:02:31.000000Z"
     assert isinstance(event.timestamp, str)  # pySigma's SQLite julianday() needs text
 
 
 @pytest.mark.parametrize(
     ("given", "expected"),
     [
-        ("2026-11-24T12:02:31Z", "2026-11-24T12:02:31Z"),
-        ("2026-11-24T12:02:31+00:00", "2026-11-24T12:02:31Z"),
-        ("2026-11-24T14:02:31+02:00", "2026-11-24T12:02:31Z"),  # converted to UTC
+        ("2026-11-24T12:02:31Z", "2026-11-24T12:02:31.000000Z"),
+        ("2026-11-24T12:02:31+00:00", "2026-11-24T12:02:31.000000Z"),
+        ("2026-11-24T14:02:31+02:00", "2026-11-24T12:02:31.000000Z"),  # converted to UTC
         ("2026-11-24T12:02:31.500Z", "2026-11-24T12:02:31.500000Z"),
     ],
 )
@@ -199,3 +202,40 @@ def test_an_event_is_frozen_once_validated() -> None:
     event = _event()
     with pytest.raises(ValidationError):
         event.source_ip = "10.0.0.1"  # type: ignore[misc]
+
+
+# --- uniform timestamp precision (regression) -------------------------------------------------
+
+
+def test_timestamps_always_carry_six_fractional_digits() -> None:
+    """Regression: whole seconds were stored as ``...31Z`` and fractions as ``...31.123000Z``.
+    These are compared and ordered AS TEXT, and ``.`` sorts before ``Z``, so a later event sorted
+    first. nginx logs whole seconds and Coraza logs fractions, so the mix is the normal case."""
+    whole = _event(**{"@timestamp": "2026-11-24T12:02:31Z"}).timestamp
+    fraction = _event(**{"@timestamp": "2026-11-24T12:02:31.123Z"}).timestamp
+    assert whole == "2026-11-24T12:02:31.000000Z"
+    assert fraction == "2026-11-24T12:02:31.123000Z"
+    assert len(whole) == len(fraction)
+    assert sorted([fraction, whole]) == [whole, fraction], "text order must be chronological"
+
+
+def test_a_mixed_precision_sequence_sorts_chronologically_as_text() -> None:
+    given = [
+        "2026-11-24T12:02:31.900Z",
+        "2026-11-24T12:02:31Z",
+        "2026-11-24T12:02:32Z",
+        "2026-11-24T12:02:31.100Z",
+    ]
+    stored = [_event(**{"@timestamp": t}).timestamp for t in given]
+    assert sorted(stored) == [
+        "2026-11-24T12:02:31.000000Z",
+        "2026-11-24T12:02:31.100000Z",
+        "2026-11-24T12:02:31.900000Z",
+        "2026-11-24T12:02:32.000000Z",
+    ]
+
+
+def test_ingest_time_gets_the_same_treatment() -> None:
+    assert _event(**{"ingest.time": "2026-11-24T12:02:35Z"}).ingest_time == (
+        "2026-11-24T12:02:35.000000Z"
+    )

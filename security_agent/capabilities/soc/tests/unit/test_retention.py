@@ -77,7 +77,7 @@ def test_an_event_inside_the_window_is_kept(rig) -> None:
 
 def test_the_cutoff_is_reported(rig) -> None:
     retention, _, _ = rig
-    assert retention.purge().cutoff == "2026-11-01T12:00:00Z"
+    assert retention.purge().cutoff == "2026-11-01T12:00:00.000000Z"
 
 
 def test_an_event_exactly_on_the_cutoff_is_kept(rig) -> None:
@@ -246,7 +246,7 @@ def test_a_purge_that_deleted_rows_is_recorded_with_the_counts(rig) -> None:
     assert entry.result_kind == "rows"
     assert entry.details["deleted"] == 3
     assert entry.details["kept_cited"] == 1
-    assert entry.details["cutoff"] == "2026-11-01T12:00:00Z"
+    assert entry.details["cutoff"] == "2026-11-01T12:00:00.000000Z"
 
 
 def test_a_citation_is_recorded_in_the_ledger(rig) -> None:

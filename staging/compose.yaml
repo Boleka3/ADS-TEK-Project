@@ -30,10 +30,16 @@ services:
     restart: unless-stopped
     # No ports: reachable only through the WAF, on the internal network.
     networks: [lab]
-    environment:
-      NODE_ENV: unsafe
+    # Verified by exporting the local image: it is DISTROLESS. The only executable in it is
+    # /nodejs/bin/node — there is no shell, no wget and no curl, so a wget healthcheck would never
+    # pass, the WAF (which waits for service_healthy) would never start, and reset.sh would always
+    # fail. Hence node itself.
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:3000/rest/admin/application-version"]
+      test:
+        - CMD
+        - /nodejs/bin/node
+        - -e
+        - "require('http').get('http://127.0.0.1:3000/rest/admin/application-version', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
       interval: 10s
       timeout: 5s
       retries: 12

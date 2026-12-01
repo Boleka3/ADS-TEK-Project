@@ -90,7 +90,17 @@ the image pulled, and an unverified assumption is not a result.
 | 3 | Whether the audit entry carries nginx's `X-Request-ID` | the join; if not, §26's fallback on (time, client IP, method, URI) with a recorded join confidence |
 | 4 | Where matched rule ids live in a real JSON audit entry (assumed `transaction.messages[].details.ruleId`) | §11's second L1 alert source |
 | 5 | That an audit entry really contains the POST JSON body (part C) | §25 scenario 1 is unreachable without it |
-| 6 | That `add_header`/`proxy_set_header` in a `conf.d` snippet apply in the image's server block | items 2 and 3 |
+| 6 | That `add_header`/`proxy_set_header` in a `conf.d` snippet apply at all. nginx inherits these, and a **more specific** directive wins regardless of file order: an `access_log` in the image's own `server` block, or an `add_header` in any `location`, replaces ours. Read `nginx -T` first | items 2 and 3 |
+| 7 | The Locust base image tag `locustio/locust:2.32.4`, and its digest once pulled | the benign baseline |
+
+```bash
+docker compose -f staging/compose.yaml exec waf nginx -T
+```
+
+Juice Shop's own image needed no verification pass: exporting the local copy shows it is
+**distroless** — the only executable is `/nodejs/bin/node`, with no shell, `wget` or `curl` — so
+the healthcheck uses node. A `wget` healthcheck would never have passed, the WAF waits for
+`service_healthy`, and `reset.sh` would have failed every time.
 
 Report which join was used, as §26 requires. If item 2 fails, the log format has to move into the
 image's own template instead of a `conf.d` snippet.

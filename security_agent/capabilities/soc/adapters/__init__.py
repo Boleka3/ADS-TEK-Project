@@ -30,6 +30,19 @@ from security_agent.capabilities.soc.masking import Masker
 #: How many times to unwrap percent-encoding when decoding (double encoding is common).
 MAX_DECODE_PASSES = 3
 
+#: Every event field that holds text from the request, and therefore might hold a secret. All of
+#: them are masked in :meth:`Adapter.parse`, not in the subclasses: masking only ``raw.line``
+#: leaves the parsed copies (``url.query``, ``event.decoded``) in the clear, and ``search_text``
+#: then copies them into the database. Masking happens **after** decoding, because
+#: ``p%61ssword=secret`` only looks like a password field once decoded.
+MASKED_FIELDS: tuple[str, ...] = (
+    "url.path",
+    "url.query",
+    "event.decoded",
+    "http.request.body",
+    "user_agent.original",
+)
+
 
 class LineFormatError(ValueError):
     """The line does not match this adapter's format."""
@@ -98,13 +111,26 @@ class Adapter:
 
         # Hash the ORIGINAL line first, then mask (B9). Never reorder.
         masked = self._masker.mask_line(stripped)
+        masked_any = masked.masked_any
+
+        # Mask every parsed text field too. The subclasses extract these from the UNMASKED line,
+        # so without this a password in a query string reaches url.query, event.decoded and
+        # search_text, and the P0 gate ("a planted password never appears unmasked in soc.db")
+        # would fail even though raw.line looked clean.
+        for alias in MASKED_FIELDS:
+            value = fields.get(alias)
+            if isinstance(value, str) and value:
+                field_result = self._masker.mask_line(value)
+                if field_result.masked_any:
+                    fields[alias] = field_result.masked
+                    masked_any = True
 
         fields.setdefault("event.dataset", self.dataset)
         fields.update(
             {
                 "raw.line": masked.masked,
                 "raw.sha256": masked.sha256,
-                "raw.masked": masked.masked_any,
+                "raw.masked": masked_any,
                 "ingest.source": source,
                 "ingest.offset": offset,
                 "ingest.time": ingest_time,

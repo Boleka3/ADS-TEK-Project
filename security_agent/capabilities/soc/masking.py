@@ -19,6 +19,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from typing import Iterable, Pattern
+from urllib.parse import unquote_plus
 
 PLACEHOLDER = "***"
 
@@ -169,9 +170,13 @@ class Masker:
 
     def _mask_query_params(self, line: str) -> str:
         def repl(m: re.Match[str]) -> str:
-            if not self.is_sensitive(m.group("key")):
+            key = m.group("key")
+            # Decode the key before judging it: `p%61ssword=secret` is a password field, and the
+            # raw line keeps its encoding, so only the decoded name reveals that. The value is
+            # replaced where it sits, so the line stays the original text minus the secret.
+            if not (self.is_sensitive(key) or self.is_sensitive(unquote_plus(key))):
                 return m.group(0)
-            return f"{m.group('key')}={self._placeholder}"
+            return f"{key}={self._placeholder}"
 
         return _QUERY_PARAM_RE.sub(repl, line)
 

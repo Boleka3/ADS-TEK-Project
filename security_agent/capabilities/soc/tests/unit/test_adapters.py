@@ -126,7 +126,7 @@ def test_nginx_json_line_parses_every_field() -> None:
     event = result.event
     assert event is not None
     assert event.dataset == "nginx.access"
-    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.timestamp == "2026-11-24T12:02:31.000000Z"
     assert event.original_time == "2026-11-24T12:02:31+00:00"
     assert event.request_id == "7f3a9c0e1b2d4e5f"
     assert event.source_ip == "172.18.0.5"
@@ -136,7 +136,7 @@ def test_nginx_json_line_parses_every_field() -> None:
     assert event.status_code == 401
     assert event.user_agent == "Mozilla/5.0 (Macintosh)"
     assert event.ingest_offset == 100
-    assert event.ingest_time == INGEST_TIME
+    assert event.ingest_time == "2026-11-24T12:02:35.000000Z"
 
 
 def test_a_non_utc_access_time_is_converted_and_the_original_kept() -> None:
@@ -144,7 +144,7 @@ def test_a_non_utc_access_time_is_converted_and_the_original_kept() -> None:
     line["time"] = "2026-11-24T14:02:31+02:00"
     event = parse("nginx_access", json.dumps(line)).event
     assert event is not None
-    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.timestamp == "2026-11-24T12:02:31.000000Z"
     assert event.original_time == "2026-11-24T14:02:31+02:00"
 
 
@@ -175,7 +175,7 @@ def test_nginx_combined_line_parses() -> None:
     assert event.url_path == "/rest/user/login"
     assert event.status_code == 401
     assert event.user_agent == "Mozilla/5.0 (Macintosh)"
-    assert event.timestamp == "2026-11-24T12:02:31Z"
+    assert event.timestamp == "2026-11-24T12:02:31.000000Z"
     assert event.original_time == "24/Nov/2026:12:02:31 +0000"
 
 
@@ -198,7 +198,7 @@ def test_a_combined_line_splits_the_query_from_the_path() -> None:
 def test_a_combined_line_with_a_non_utc_offset_is_converted() -> None:
     line = NGINX_COMBINED.replace("+0000", "+0200")
     event = parse("nginx_access", line).event
-    assert event is not None and event.timestamp == "2026-11-24T10:02:31Z"
+    assert event is not None and event.timestamp == "2026-11-24T10:02:31.000000Z"
 
 
 # --- the prepare step: decode before rules run (§10, §11) -------------------------------------
@@ -424,3 +424,55 @@ def test_an_invalid_ip_is_rejected_rather_than_dropped() -> None:
 def test_a_trailing_newline_is_not_an_error() -> None:
     assert parse("nginx_access", NGINX_JSON + "\n").error is None
     assert parse("coraza_audit", CORAZA_AUDIT + "\n").error is None
+
+
+# --- every stored text field is masked, not just raw.line (regression) ------------------------
+
+
+def test_a_secret_in_the_query_string_is_masked_in_every_field() -> None:
+    """Regression: the adapters parse url.query and event.decoded from the UNMASKED line, so a
+    password in a query string reached url.query, event.decoded and the search column while
+    raw.line looked clean. The P0 gate says a planted password never appears unmasked in soc.db."""
+    line = json.loads(NGINX_JSON)
+    line["query"] = "user=admin&password=hunter2&token=eyJhbGciOiJIUzI1NiJ9.abc.defgh"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None
+
+    dumped = json.dumps(event.model_dump(by_alias=True))
+    assert "hunter2" not in dumped
+    assert "eyJhbGciOiJIUzI1NiJ9" not in dumped
+    assert event.raw_masked is True
+    assert "user=admin" in (event.url_query or "")  # the username is still evidence
+
+
+def test_a_percent_encoded_secret_field_name_is_masked_after_decoding() -> None:
+    """``p%61ssword=`` only looks like a password field once decoded, so masking must run after
+    the decode step."""
+    line = json.loads(NGINX_JSON)
+    line["query"] = "p%61ssword=hunter2"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None
+    assert "hunter2" not in json.dumps(event.model_dump(by_alias=True))
+
+
+def test_a_secret_in_the_user_agent_is_masked() -> None:
+    line = json.loads(NGINX_JSON)
+    line["user_agent"] = "scanner (token=eyJhbGciOiJIUzI1NiJ9.aaaa.bbbb)"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None
+    assert "eyJhbGciOiJIUzI1NiJ9" not in json.dumps(event.model_dump(by_alias=True))
+
+
+def test_masking_a_field_sets_raw_masked_even_when_the_raw_line_was_clean() -> None:
+    line = json.loads(NGINX_JSON)
+    line["query"] = "password=hunter2"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None and event.raw_masked is True
+
+
+def test_an_attack_payload_in_a_query_string_is_not_masked() -> None:
+    line = json.loads(NGINX_JSON)
+    line["query"] = "q=%27+OR+1%3D1--"
+    event = parse("nginx_access", json.dumps(line)).event
+    assert event is not None and event.decoded is not None
+    assert "' OR 1=1--" in event.decoded
