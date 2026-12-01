@@ -25,6 +25,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_FILES=(
     "$here/logs/nginx/access.log"
     "$here/logs/coraza/audit.log"
+    # The `blocking` profile's own files. Separate paths on purpose: the blocking run must never
+    # append to the files the SOC ingests, or one dataset would hold two engines' output.
+    "$here/logs/nginx-blocking/access.log"
+    "$here/logs/coraza-blocking/audit.log"
 )
 
 for log in "${LOG_FILES[@]}"; do

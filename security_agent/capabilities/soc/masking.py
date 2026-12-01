@@ -110,9 +110,41 @@ _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{
 _CARD_RE = re.compile(r"(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])")
 _COOKIE_PAIR_RE = re.compile(r"(?P<key>[^=;,\s]+)=(?P<val>[^;]*)")
 
+#: CRS reports BOTH what it matched and the whole field value it matched inside. Real output from
+#: rule 942100 on a login whose password carried a payload:
+#:
+#:     Matched Data: s&1c found within ARGS:json.password: hunter2' OR 1=1--
+#:
+#: So a password reaches the store through ``messages[].data.data`` and ``error_message``, in a
+#: shape no field, header or query rule looks at. The value runs to the end of the JSON string, so
+#: it stops at a quote or at an escaped quote.
+_MATCH_DATA_RE = re.compile(
+    r"""(?P<head>found\s+within\s+[A-Z_]+:)(?P<name>[^\s:]+)(?P<mid>:\s*)"""
+    r"""(?P<val>(?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^"u])*)""",
+)
+
 
 def _normalize(field: str) -> str:
     return re.sub(r"[-_\s.]", "", field).lower()
+
+
+def _name_variants(field: str) -> tuple[str, ...]:
+    """A field name, plus the forms a WAF reports it in.
+
+    ``ARGS:json.password`` names the ``password`` member of a JSON body, but ``_normalize`` strips
+    the dot and yields ``jsonpassword``, which matches nothing. The last dotted segment and the
+    percent-decoded form are both checked, so ``json.password``, ``user[password]`` and
+    ``p%61ssword`` are all recognised.
+    """
+    candidates = {field, field.rsplit(".", 1)[-1]}
+    for candidate in tuple(candidates):
+        try:
+            candidates.add(unquote_plus(candidate))
+        except Exception:  # pragma: no cover - unquote_plus is forgiving
+            pass
+        if "[" in candidate and candidate.endswith("]"):
+            candidates.add(candidate[candidate.rindex("[") + 1 : -1])
+    return tuple(candidates)
 
 
 def _luhn_ok(digits: str) -> bool:
@@ -166,7 +198,7 @@ class Masker:
         self._placeholder = placeholder
 
     def is_sensitive(self, field: str) -> bool:
-        return _normalize(field) in self._sensitive
+        return any(_normalize(name) in self._sensitive for name in _name_variants(field))
 
     # -- individual rules ---------------------------------------------------------------------
 
@@ -210,13 +242,20 @@ class Masker:
 
         def repl(m: re.Match[str]) -> str:
             key = m.group("key")
-            if _normalize(key) in ("cookie", "setcookie"):
-                return m.group(0)
-            if not (self.is_sensitive(key) or self.is_sensitive(unquote_plus(key))):
+            normalized = _normalize(key)
+            is_cookie = normalized in ("cookie", "setcookie")
+            if not (is_cookie or self.is_sensitive(key)):
                 return m.group(0)
 
             def item(im: re.Match[str]) -> str:
                 quote, value = im.group("q"), im.group("val")
+                if is_cookie:
+                    # A cookie's VALUE is the secret whatever the cookie is called; its name and
+                    # its attributes are evidence. The header rules cannot reach this shape --
+                    # `_COOKIE_RE` needs `Cookie:` and here a quote sits between the name and the
+                    # colon -- so the pair logic is applied to each list element directly. Leaving
+                    # it to them meant `PHPSESSID=…` and `connect.sid=…` were stored in full.
+                    return f"{quote}{self._mask_cookie_pairs(value, set_cookie=normalized == 'setcookie')}{quote}"
                 scheme = _SCHEME_PREFIX_RE.match(value)
                 kept = scheme.group("scheme") if scheme else ""
                 return f"{quote}{kept}{self._placeholder}{quote}"
@@ -226,26 +265,50 @@ class Masker:
 
         return _LIST_FIELD_RE.sub(repl, line)
 
+    def _mask_cookie_pairs(self, body: str, *, set_cookie: bool) -> str:
+        """Replace each cookie value in a `name=value; name=value` string, keeping the names."""
+        seen_first = False
+
+        def pair(pm: re.Match[str]) -> str:
+            nonlocal seen_first
+            key = pm.group("key")
+            if set_cookie:
+                # Only the first pair is the cookie; the rest are attributes.
+                if seen_first or _normalize(key) in _COOKIE_ATTRS:
+                    return pm.group(0)
+                seen_first = True
+            return f"{key}={self._placeholder}"
+
+        return _COOKIE_PAIR_RE.sub(pair, body)
+
     def _mask_cookie_header(self, line: str, *, set_cookie: bool) -> str:
         pattern = _SET_COOKIE_RE if set_cookie else _COOKIE_RE
 
         def repl(m: re.Match[str]) -> str:
             body = m.group("body")
-            seen_first = False
-
-            def pair(pm: re.Match[str]) -> str:
-                nonlocal seen_first
-                key = pm.group("key")
-                if set_cookie:
-                    # Only the first pair is the cookie; the rest are attributes.
-                    if seen_first or _normalize(key) in _COOKIE_ATTRS:
-                        return pm.group(0)
-                    seen_first = True
-                return f"{key}={self._placeholder}"
-
-            return m.group(0).replace(body, _COOKIE_PAIR_RE.sub(pair, body), 1)
+            return m.group(0).replace(
+                body, self._mask_cookie_pairs(body, set_cookie=set_cookie), 1
+            )
 
         return pattern.sub(repl, line)
+
+    def _mask_match_data(self, line: str) -> str:
+        """Mask the field value a CRS message echoes, when that field is itself a secret.
+
+        ``Matched Data: X found within ARGS:json.password: <the whole password>``.
+
+        Only the trailing VALUE goes, and only when the field name is sensitive: for every other
+        field the payload is the evidence the whole pipeline exists to keep. The rule id stays
+        either way, so an injection into a password field is still detected by its CRS hit -- which
+        is the blind spot already recorded in STATUS, now made explicit rather than accidental.
+        """
+
+        def repl(m: re.Match[str]) -> str:
+            if not self.is_sensitive(m.group("name")):
+                return m.group(0)
+            return m.group("head") + m.group("name") + m.group("mid") + self._placeholder
+
+        return _MATCH_DATA_RE.sub(repl, line)
 
     def _mask_auth_header(self, line: str) -> str:
         def repl(m: re.Match[str]) -> str:
@@ -296,6 +359,9 @@ class Masker:
         masked = self._mask_cookie_header(masked, set_cookie=True)
         masked = self._mask_cookie_header(masked, set_cookie=False)
         masked = self._mask_auth_header(masked)
+        # Before the query-parameter rule: that rule would otherwise mask only up to the first
+        # space of the echoed value and leave the rest of it in place.
+        masked = self._mask_match_data(masked)
         masked = self._mask_query_params(masked)
         masked = _JWT_RE.sub(self._placeholder, masked)
         masked = self._mask_cards(masked)

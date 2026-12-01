@@ -148,8 +148,11 @@ class CorazaAuditAdapter(Adapter):
                 "missing integer 'unix_timestamp' (nanoseconds); "
                 "'timestamp' alone is naive local text and cannot be used"
             )
-        moment = datetime.fromtimestamp(nanos / 1_000_000_000, tz=timezone.utc)
-        return moment.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+        # divmod, not `nanos / 1e9`: a float loses roughly 0.2 us at today's magnitudes, and the
+        # whole point of using this field is that it can order two requests in the same second.
+        seconds, remainder = divmod(nanos, 1_000_000_000)
+        moment = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        return f"{moment.strftime('%Y-%m-%dT%H:%M:%S')}.{remainder // 1000:06d}Z"
 
     @staticmethod
     def _host(value: Any) -> str | None:

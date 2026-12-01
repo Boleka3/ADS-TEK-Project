@@ -67,11 +67,16 @@ def access_rows() -> list[dict]:
 
 
 def test_every_real_audit_entry_parses() -> None:
-    assert len(audit_rows()) == len(_lines("coraza_audit_real.jsonl")) == 16
+    """Every line, not a sample: `_rows` asserts `error is None` on each one."""
+    rows = audit_rows()
+    assert len(rows) == len(_lines("coraza_audit_real.jsonl"))
+    assert len(rows) >= 16, "the probe set should not shrink"
 
 
 def test_every_real_access_line_parses() -> None:
-    assert len(access_rows()) == len(_lines("nginx_access_real.jsonl")) == 16
+    rows = access_rows()
+    assert len(rows) == len(_lines("nginx_access_real.jsonl"))
+    assert len(rows) >= 16, "the probe set should not shrink"
 
 
 # --- §26: the join -----------------------------------------------------------------------------
@@ -100,10 +105,12 @@ def test_the_request_id_is_present_and_unique_on_every_real_entry() -> None:
 
 def test_every_audit_entry_joins_to_an_access_line() -> None:
     """§26's pass bar: the two logs must describe the same requests."""
-    audit_ids = {row["http.request.id"] for row in audit_rows()}
+    audit = audit_rows()
+    audit_ids = {row["http.request.id"] for row in audit}
     access_ids = {row["http.request.id"] for row in access_rows()}
     assert audit_ids == access_ids
-    assert len(audit_ids) == 16
+    # One id per request, none missing: the join is total, not partial.
+    assert len(audit_ids) == len(audit)
 
 
 def test_a_missing_response_header_yields_no_request_id_rather_than_a_guess() -> None:

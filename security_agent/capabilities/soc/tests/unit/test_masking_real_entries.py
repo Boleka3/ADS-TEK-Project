@@ -38,6 +38,9 @@ PLANTED = {
     "c29jLXRlc3Qtc2lnbmF0dXJl": "the signature segment of a fake JWT",
     "4242424242424242": "a Luhn-valid test card number, in a JSON body",
     "sid-hunter2-abc": "a session id, in a Cookie header",
+    # A cookie whose NAME is not a sensitive word, and a payload inside a password field. Both
+    # were leaking until the probe set was extended to include them.
+    "abc123xyz-not-a-real-session": "a session id under the ordinary cookie name PHPSESSID",
 }
 
 
@@ -158,3 +161,80 @@ def test_masked_audit_lines_are_still_parseable_json() -> None:
             json.loads(masked)
         except json.JSONDecodeError as exc:
             pytest.fail(f"masking broke the JSON of audit line {n}: {exc}")
+
+
+# --- two leaks the first probe set missed ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line,secret",
+    [
+        # A cookie whose NAME is not in the sensitive list. The first probe used `token` and
+        # `sessionid`, which the query-parameter rule happens to catch, so the real gap was hidden:
+        # `_COOKIE_RE` cannot match `"cookie":[` because a quote sits between the name and the
+        # colon, and `_mask_list_fields` skips cookies to leave them to the cookie rules.
+        ('{"headers":{"cookie":["PHPSESSID=abc123xyz; lang=en"]}}', "abc123xyz"),
+        (
+            '{"headers":{"set-cookie":["connect.sid=abc123xyz; Path=/; HttpOnly"]}}',
+            "abc123xyz",
+        ),
+        ('{"headers":{"cookie":["JSESSIONID=abc123xyz"]}}', "abc123xyz"),
+    ],
+    ids=["cookie-list", "set-cookie-list", "cookie-single"],
+)
+def test_a_cookie_value_is_masked_whatever_the_cookie_is_called(line: str, secret: str) -> None:
+    masked = Masker().mask_line(line).masked
+    assert secret not in masked, "a session cookie is a secret whatever its name"
+
+
+def test_a_cookie_list_still_keeps_the_names_and_the_attributes() -> None:
+    masked = Masker().mask_line(
+        '{"headers":{"set-cookie":["connect.sid=abc123xyz; Path=/; HttpOnly"]}}'
+    ).masked
+    assert "connect.sid=" in masked, "the cookie NAME is evidence"
+    assert "Path=/" in masked and "HttpOnly" in masked, "attributes are not the secret"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ARGS:password", "ARGS:json.password", "ARGS_POST:current-password", "ARGS:p%61ssword"],
+)
+def test_crs_match_data_does_not_echo_a_secret_field_value(name: str) -> None:
+    r"""CRS reports what it matched AND the whole field value it matched inside.
+
+    Real output from rule 942100 on a login whose password carried a payload:
+
+        Matched Data: s&1c found within ARGS:json.password: hunter2' OR 1=1--
+
+    So a password reaches the store through `messages[].data.data` and through
+    `error_message`, in a shape no field, header or query rule looks at. Note `json.password`
+    normalises to `jsonpassword`, so the dotted path has to be considered too.
+    """
+    line = (
+        '{"messages":[{"data":{"id":942100,"data":'
+        f'"Matched Data: s&1c found within {name}: hunter2\' OR 1=1--"'
+        "}}]}"
+    )
+    masked = Masker().mask_line(line).masked
+    assert "hunter2" not in masked, f"the value of {name} survived"
+    # The rule id is the detection signal and must stay.
+    assert "942100" in masked
+
+
+def test_crs_match_data_for_a_NON_secret_field_keeps_the_payload_as_evidence() -> None:
+    """The payload is the evidence for every field that is not itself a secret."""
+    line = (
+        '{"messages":[{"data":{"id":942100,"data":'
+        "\"Matched Data: s&1c found within ARGS:search: ' OR 1=1--\"}}]}"
+    )
+    masked = Masker().mask_line(line).masked
+    assert "OR 1=1" in masked, "masking must not destroy the attack payload"
+
+
+def test_the_escaped_ampersand_form_of_match_data_is_also_handled() -> None:
+    r"""Coraza writes the `&` of `s&1c` as `&`, and `error_message` escapes its quotes."""
+    line = (
+        r'{"messages":[{"error_message":"[data \"Matched Data: s&1c found within '
+        r'ARGS:json.password: hunter2\"]"}]}'
+    )
+    assert "hunter2" not in Masker().mask_line(line).masked

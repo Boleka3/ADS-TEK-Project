@@ -72,6 +72,11 @@ services:
       CORAZA_AUDIT_LOG_RELEVANT_STATUS: ""
       # Part C needs this. It is On by default, but the default is not ours to rely on.
       CORAZA_REQ_BODY_ACCESS: "On"
+      # NOTE: ACCESSLOG is read only by the image's OWN nginx template. We mount a complete
+      # nginx.conf, which the entrypoint copies WITHOUT envsubst, so the access log path that
+      # actually takes effect is the literal one inside that file. This value matches it and is
+      # kept only so the two cannot drift apart unnoticed. ERRORLOG is substituted normally,
+      # because the error_log directive is outside the http block the template owns.
       ACCESSLOG: /logs/nginx/access.log
       ERRORLOG: /dev/stderr
     volumes:

@@ -15,6 +15,8 @@ WAF="${WAF:-http://127.0.0.1:8088}"
 JWT='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzb2MtdGVzdCJ9.c29jLXRlc3Qtc2lnbmF0dXJl'
 # 4242424242424242 is Stripe's published test number: Luhn-valid, not a real card.
 CARD='4242424242424242'
+# A session id whose cookie NAME is not itself a sensitive word.
+SESSION='abc123xyz-not-a-real-session'
 
 probe() {  # probe <label> <curl args...>
     local label="$1"; shift
@@ -65,5 +67,18 @@ probe "card number in body"    -X POST "$WAF/api/Cards" \
 probe "elicit set-cookie"      -X POST "$WAF/rest/user/login" \
     -H 'Content-Type: application/json' \
     -d '{"email":"admin@juice-sh.op","password":"admin123"}'
+
+# Cookies whose NAMES are NOT in the sensitive-field list. The first version of this script used
+# `token` and `sessionid`, which the query-parameter rule happens to catch, so a real leak stayed
+# hidden: a cookie's VALUE is a secret whatever the cookie is called.
+probe "ordinary cookie names"  -H "Cookie: PHPSESSID=$SESSION; lang=en" "$WAF/rest/user/whoami"
+
+# A payload INSIDE a secret-named field. CRS echoes both what it matched and the whole field value
+# it matched inside -- `Matched Data: ... found within ARGS:json.password: <the password>` -- which
+# is a shape no field, header or query rule looks at. Note the WAF reports it as `json.password`,
+# whose normalised form is `jsonpassword`, so the dotted path has to be handled too.
+probe "payload in password"    -X POST "$WAF/rest/user/login" \
+    -H 'Content-Type: application/json' \
+    -d '{"email":"admin@juice-sh.op","password":"hunter2'"'"' OR 1=1--"}'
 
 echo "done. access=$(wc -l < logs/nginx/access.log) audit=$(wc -l < logs/coraza/audit.log)"

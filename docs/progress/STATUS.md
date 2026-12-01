@@ -2,7 +2,7 @@
 
 **Updated:** 2026-12-02 · **Phase:** S0 done · **P0 near-complete, NOT passed** — the lab runs and
 9 of 11 gate clauses are proven against real WAF traffic; **2 clauses are unmet and both need
-Boleka** · **`pytest -m unit`: 404 passed**
+Boleka** · **`pytest -m unit`: 416 passed**
 
 ## Where we are
 
@@ -22,11 +22,20 @@ are Boleka's:
    step ends with *Boleka re-runs one pentest scan*, and restarting Ollama affects whatever else is
    running. Nothing in P0 is blocked on it: no SOC code calls the model until the P2 gateway.
 
-**What the real traffic cost in corrections.** Running it found three more secret leaks (all B9
-gate violations), a masking bug that produced invalid JSON and destroyed the nanosecond timestamp,
-five wrong field paths in the Coraza adapter, and — the serious one — that **the join I reported as
-solved last session was impossible**. Details in the phase report §3 and §5. No pentest file was
-touched.
+**What the real traffic cost in corrections.** Running it found **four secret leaks** (all B9 gate
+violations), **two masking bugs that corrupted the stored JSON** — one of them also destroyed the
+nanosecond timestamp — **five wrong field paths** in the Coraza adapter, a **`blocking` profile
+that wrote into the log the SOC ingests**, and, the serious one, that **the join I reported as
+solved last session was impossible**.
+
+Two of those I found only because I was pushed to check further after already marking B9 met:
+cookie values leaked unless the cookie's *name* was a sensitive word, and CRS echoes the whole
+field value it matched inside, so a password reached the store through `messages[].data.data`.
+**I had marked gate clause 7 met before it was** — the first check looked only at the `events`
+table. It now covers every table, the raw database bytes, the WAL and the head file, via
+`scripts/check_b9.py`, which is demonstrated to fail when it should.
+
+Details in the phase report §3 and §5. No pentest file was touched.
 
 Local commits on `main`, nothing pushed (most recent first): `0b8267d`, `9c4a9f1`, `6e68c54`, `685e481`, `1b86fbc`, `83b6656`, `7b4b418`, `af5943d`, `cb06487`, `db8373c`, `0b70921`, `7b97ca9`.
 
@@ -105,7 +114,11 @@ Only one item is left in this category:
   image is also pinned by **tag**, not digest, unlike the other two.
 
 Everything else formerly here has now been run: `staging/compose.yaml`, the nginx config,
-`staging/reset.sh`, `scripts/start.sh`, `staging/probe.sh` and both adapters.
+`staging/reset.sh`, `scripts/start.sh`, `staging/probe.sh`, both adapters, and the **`blocking`
+profile** — which turned out to be broken: it wrote its access log into `/logs/nginx/access.log`,
+the file the SOC ingests, because the entrypoint does not envsubst a user-supplied `nginx.conf` so
+compose's `ACCESSLOG` was ignored. Fixed, and verified by running it: 403 on an XSS where detection
+gives 200, with its lines in `logs/nginx-blocking/` and none added to `logs/nginx/`.
 
 Two things `reset.sh` hid until it was actually run: it demanded a `CORAZA_IMAGE` variable and a
 `staging/.env` that the digest-pinned compose file no longer uses, so **it would have refused to
@@ -122,7 +135,8 @@ run at all**; and truncating the logs without restarting the WAF leaves a NUL-pa
 - The §26 fallback join on (time, client IP, method, URI) with a recorded join confidence:
   **not needed and deliberately not built** — the response-header join is 16/16.
 
-Done since the last update: `scripts/start.sh` (I3) and logs `0600` (B9), both verified.
+Done since the last update: `scripts/start.sh` (I3), logs `0600` (B9), the `blocking` profile
+(§24), `staging/probe.sh` and `scripts/check_b9.py` — all verified by running them.
 
 ## What I need from Boleka, in order
 
@@ -149,8 +163,11 @@ Done since the last update: `scripts/start.sh` (I3) and logs `0600` (B9), both v
 ## Blockers
 
 **Two gate clauses, both Boleka's** (items 2 and 3 under "What I need"): the CSIC dataset (clause
-1) and Ollama at 32768 (clause 11). Nothing else in P0 is outstanding, and neither blocks starting
-P1 — detection reads from `soc.db`, which is populated and proven.
+1) and Ollama at 32768 (clause 11).
+
+**P1 does not start until P0's gate passes and Boleka signs off** — CLAUDE.md: a phase is done only
+when its gate is proven and Boleka signs off, then stop and wait. An earlier draft of this line
+said the unmet clauses "don't block starting P1". That was mine to get wrong, not to decide.
 
 ## Honest limits found while building (for the report footers)
 
@@ -158,7 +175,10 @@ P1 — detection reads from `soc.db`, which is populated and proven.
   as `email`, and the value of a `password` field is always redacted. So an injection in that one
   field is invisible to Sigma rules reading our stored text, and only the **CRS hit** from the
   audit log can detect it. This is the right trade — we never store a real password — but it is a
-  detection blind spot that §22's recall numbers will have to account for.
+  detection blind spot that §22's recall numbers will have to account for. **Now measured, not
+  assumed:** a login with `password = hunter2' OR 1=1--` fires CRS 942100/949110, and the matched
+  value is redacted in `messages[].data.data` while the rule ids are kept. So the attack is
+  detectable by rule id and by nothing else we store.
 - An over-long line is skipped and counted, so its content is never available as evidence.
 - A plain nginx combined line carries no request id, so for a client without a custom log format
   the join needs the §26 fallback and its confidence, not an exact match.

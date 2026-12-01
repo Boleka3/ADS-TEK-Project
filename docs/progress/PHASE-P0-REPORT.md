@@ -1,6 +1,6 @@
 # Phase P0 — Foundations — report
 
-**Date:** 2026-12-01/02 · **Spec:** BUILD-SPEC §24 (P0), §8–§10, §26 · **Tests:** 404 unit, green
+**Date:** 2026-12-01/02 · **Spec:** BUILD-SPEC §24 (P0), §8–§10, §26 · **Tests:** 416 unit, green
 
 > **Verdict: P0 is NOT complete.** Everything that does not need a dataset or an Ollama restart is
 > built, run and proven below with real output. **Two gate clauses are unmet** and both need you:
@@ -21,7 +21,7 @@ BUILD-SPEC §24's P0 gate, verbatim, each clause marked against real output.
 | 4 | Access line + audit entry join on one request ID | ✅ **16/16**, §3 |
 | 5 | Port 3000 unreachable from the Mac | ✅ proven, §4 |
 | 6 | 8088 listens on 127.0.0.1 only | ✅ proven, §4 |
-| 7 | A planted password never appears unmasked in `soc.db` | ✅ **23 columns × 6 secrets, no leaks**, §5 |
+| 7 | A planted password never appears unmasked in `soc.db` | ✅ **now met** — 7 tables, 55 columns, 7 secrets, plus the raw bytes of the DB, its WAL and the head file. **I marked this met once before it was**: see §5 |
 | 8 | Editing a ledger row is refused | ✅ proven, §5 |
 | 9 | Tampering breaks `verify_ledger` | ✅ proven, §5 |
 | 10 | A stopped source raises "source silent" | ✅ proven, §5 |
@@ -34,43 +34,34 @@ unmet, not partially met.
 ## 2. The lab runs, and both logs see the same attack
 
 Reproducible from a clean lab. `staging/probe.sh` sends one request per shape the pipeline must
-survive; everything below is its real output.
+survive. Real output, with the 18 per-request lines of `probe.sh` elided for length — run it to see
+them:
 
 ```text
-$ ./staging/reset.sh --logs && ./staging/probe.sh
+$ ./staging/reset.sh --logs && cd staging && ./probe.sh
 probing http://127.0.0.1:8088
   benign root                        http=200
   xss in query                       http=200
-  sqli in query                      http=200
-  lfi in query                       http=200
-  rce in query                       http=200
-  scanner user-agent                 http=200
-  password in JSON body              http=401
-  password in form body              http=401
-  password in query                  http=200
-  percent-encoded key                http=200
-  authorization basic                http=200
-  authorization bearer               http=200
-  cookie with token                  http=200
-  card number in body                http=401
-  elicit set-cookie                  http=200
-done. access=16 audit=16
+  ... 14 more, one per shape ...
+  ordinary cookie names              http=200
+  payload in password                http=401
+done. access=      18 audit=      18
 
 $ security-agent ingest
-coraza_audit: 16 new, 0 already stored, 0 malformed
-nginx_access: 16 new, 0 already stored, 0 malformed
-stored: 32 events, 16 distinct requests (synthetic canaries excluded)
+coraza_audit: 18 new, 0 already stored, 0 malformed
+nginx_access: 18 new, 0 already stored, 0 malformed
+stored: 36 events, 18 distinct requests (synthetic canaries excluded)
 
 $ security-agent ingest   # again — idempotency
 coraza_audit: 0 new, 0 already stored, 0 malformed
 nginx_access: 0 new, 0 already stored, 0 malformed
-stored: 32 events, 16 distinct requests (synthetic canaries excluded)
+stored: 36 events, 18 distinct requests (synthetic canaries excluded)
 
 $ security-agent verify-ledger
 ledger OK: 6 entries, chain intact
 ```
 
-16 requests → 16 access lines → 16 audit entries → **32 events, 16 distinct requests**. The second
+18 requests → 18 access lines → 18 audit entries → **36 events, 18 distinct requests**. The second
 run inserts nothing: 0 duplicates.
 
 **Clause 3, the POST JSON body (audit part C).** The login payload is captured in full:
@@ -143,6 +134,8 @@ these paths are pinned by tests against real bytes rather than by documentation.
 
 ## 4. Ports (clauses 5 and 6)
 
+Abridged — the commands are real, the output is trimmed to the deciding line of each:
+
 ```text
 $ curl -m 4 http://127.0.0.1:3000/
 curl exit=7 (connection refused)            <- Juice Shop is not published
@@ -159,17 +152,37 @@ http=000 (refused)                          <- not reachable off loopback
 
 ## 5. Secrets, the ledger, and silence
 
-**Clause 7 — B9, masking.** `staging/probe.sh` plants six fake secrets in the shapes that actually
-occur. After ingest, every column of `events` is searched for every one:
+**Clause 7 — B9, masking.** `staging/probe.sh` plants seven fake secrets in the shapes that
+actually occur. `scripts/check_b9.py` is the check, and it covers what the clause says — `soc.db`,
+not one table:
 
 ```text
-23 columns x 6 secrets -> no leaks
+$ .venv/bin/python scripts/check_b9.py
+SQL:   7 tables, 55 columns x 7 secrets
+bytes: soc.db, soc.db-wal, ledger.head
+
+B9 OK: none of 7 planted secrets appears anywhere in soc.db
+evidence intact: sqlmap, script, UNION, etc/passwd, 941100, 949110, 913100 all still present
 ```
 
-...while the evidence survives: `sqlmap` 2 events, `script` 3, `UNION` 2, `etc/passwd` 4.
+It checks the raw bytes as well as the columns, because a row can sit in the write-ahead log and a
+deleted row's bytes can linger in a freelist page. And it demonstrably **fails** when it should —
+planting one unmasked password in a copy:
 
-Getting there required fixing **three more leaks**, none of which a hand-made sample could have
-shown:
+```text
+B9 VIOLATED:
+  - events.search_text: 1 row(s) contain a password, ...
+  - soc.db: raw bytes contain a password, ...
+[exit 1]
+```
+
+> **I marked this clause met once before it was.** My first check looked only at the `events`
+> table, and the probe set happened to use cookie names (`token`, `sessionid`) that another rule
+> caught. Widening both found two more leaks, below. The lesson is the same one as §3: a check that
+> only looks where I expected the problem is not a check.
+
+Getting here required fixing **four secret leaks and two masking bugs that corrupted the stored
+JSON**, none of which a hand-made sample could have shown:
 
 1. **Coraza JSON-escapes `&` as `&`** (Go escapes `&`, `<`, `>` by default). One parameter's
    value therefore ran to the end of the query string and the `password=` after it was never seen
@@ -182,11 +195,29 @@ shown:
    which does not parse. Luhn alone has a 1-in-10 false-positive rate; the rule now also requires a
    real issuer prefix and a length that issuer uses.
 
-A fourth, smaller one: masking a `password=hunter2\"]` inside Coraza's doubly-escaped
-`error_message` removed the backslash and closed the JSON string early. A parameter value now stops
-at a backslash.
+4. **A masked line stopped being valid JSON** a second way: masking `password=hunter2\"]` inside
+   Coraza's doubly-escaped `error_message` removed the backslash and closed the string early. A
+   parameter value now ends at a backslash.
+5. **A cookie value leaked unless the cookie's NAME was a sensitive word.** `PHPSESSID=abc123xyz`
+   and `connect.sid=abc123xyz` were stored in full. The cookie rules need `Cookie:` header syntax
+   and cannot match `"cookie":[`, where a quote sits between the name and the colon, and the list
+   rule skipped cookies to leave them to those rules. A cookie's value is a secret whatever it is
+   called; the name and the attributes stay, as evidence.
+6. **CRS echoes the whole field value it matched inside.** Real output from rule 942100 on a login
+   whose password carried a payload:
 
-**Clauses 8 and 9 — the ledger.**
+   ```text
+   Matched Data: s&1c found within ARGS:json.password: hunter2' OR 1=1--
+   ```
+
+   So a password reached the store through `messages[].data.data` and `error_message`, in a shape
+   no field, header or query rule looks at. Worse, the WAF names the field `json.password`, which
+   normalises to `jsonpassword` and matched nothing — dotted paths, `user[password]` and
+   `p%61ssword` are all now recognised. Only the value is masked, and only when the field is
+   sensitive: for every other field the payload **is** the evidence.
+
+**Clauses 8 and 9 — the ledger.** The first two lines are the SQL attempted and the error raised;
+the rest is real CLI output.
 
 ```text
 $ UPDATE ledger SET result='benign' WHERE seq=1
@@ -248,8 +279,8 @@ the source is settled; the ingest path it feeds is finished and proven above.
 The spec's own step is `launchctl setenv OLLAMA_CONTEXT_LENGTH 32768`, `OLLAMA_NUM_PARALLEL 1`,
 restart Ollama — **and then you re-run one pentest scan** to confirm it still works at 32k. I have
 not run it: restarting Ollama affects whatever else you have going, and the confirming scan is
-yours by the spec. §24 also asks that it survive a restart *and* a re-login, which only you can
-prove.
+yours by the spec. §26 also asks that the setting survive a restart *and* a re-login, which only
+you can prove.
 
 Nothing in P0 is blocked on this. No SOC code calls the model yet — the gateway is P2.
 
@@ -262,6 +293,20 @@ Nothing in P0 is blocked on this. No SOC code calls the model yet — the gatewa
   digest-pinned compose file no longer uses, so **it would have refused to run at all**.
 - `staging/probe.sh`: the §26 traffic set, one request per shape, reproducible.
 - Both images pinned **by digest**, not by tag.
+- **The `blocking` profile, run for the first time** — and it was broken. `nginx/blocking/
+  nginx.conf` was byte-identical to the detection one, and the entrypoint copies a user-supplied
+  `nginx.conf` **without** envsubst, so compose's `ACCESSLOG: /logs/nginx-blocking/…` was ignored
+  and the blocking WAF appended to `/logs/nginx/access.log` — **the file the SOC ingests**, mixing
+  two engines into one dataset. The path is now literal and separate, `ensure-logs.sh` covers both
+  directories, and the trap is written down in `compose.yaml`. Verified by running it:
+
+  ```text
+  detection 8088 xss   : 200     <- DetectionOnly: logs, never blocks
+  blocking  8089 xss   : 403     <- the comparison run of decision 1
+  blocking  8089 benign: 200
+  ```
+
+  and the separation holds: 2 lines in `logs/nginx-blocking/`, none added to `logs/nginx/`.
 - `staging/nginx/detection/nginx.conf`: a complete config, because the image includes no
   `conf.d`. It deliberately omits the image's `real_ip` settings, which would let a visitor choose
   their own `$remote_addr` — half of §12's correlation key.
@@ -290,7 +335,8 @@ traffic **for the wrong reason** and look far more accurate than it is. P1 must 
 - Dataset loaders (CSIC, BOTS) — §6.
 - The Locust answer file end to end: the generator and its compose profile exist and the
   `X-Request-ID` is read from the **response** so the benign label never enters an ingested log,
-  but no run has been made. The Locust image is pinned by tag, not digest.
+  but no run has been made. The Locust image is pinned by tag, not digest. **This is now the only
+  P0 item written but never run.**
 - Ollama 32k and the confirming pentest scan — §6.
 - §26's fallback join on (time, client IP, method, URI) with a recorded confidence: **not needed**,
   since the response-header join is 16/16. Left unbuilt rather than built unused.
@@ -300,11 +346,22 @@ traffic **for the wrong reason** and look far more accurate than it is. P1 must 
 ## 11. How to reproduce all of it
 
 ```bash
-./scripts/start.sh                  # lab up, B9 perms, health checks
-./staging/reset.sh --logs           # clean app state + empty logs (restarts the WAF: see §8)
-cd staging && ./probe.sh && cd ..   # the §26 traffic set
-security-agent ingest               # 32 events, 16 distinct requests
-security-agent ingest               # 0 new — idempotent
-security-agent verify-ledger        # chain intact
-.venv/bin/python -m pytest -m unit -q   # 404 passed
+./scripts/start.sh                        # lab up, B9 perms, health checks
+./staging/reset.sh --logs                 # clean app state + empty logs (restarts the WAF: §8)
+(cd staging && ./probe.sh)                # the §26 traffic set, 18 requests
+security-agent ingest                     # 36 events, 18 distinct requests
+security-agent ingest                     # 0 new — idempotent
+security-agent verify-ledger              # chain intact
+.venv/bin/python scripts/check_b9.py      # B9 across every table and the raw bytes
+.venv/bin/python -m pytest -m unit -q     # 416 passed
+```
+
+The blocking comparison run (decision 1), which must not be left running:
+
+```bash
+(cd staging && docker compose --profile blocking up -d waf-blocking)
+```
+
+```bash
+(cd staging && docker compose --profile blocking rm --stop --force waf-blocking)
 ```
