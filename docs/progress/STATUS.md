@@ -1,146 +1,137 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-01 · **Phase:** S0 complete, **waiting for Boleka's sign-off** · **Next:** P0 (not started)
+**Updated:** 2026-12-01 · **Phase:** S0 done · **P0 in progress** — local pipeline built and
+tested; the staging lab needs Boleka at the Mac · **`pytest -m unit`: 332 passed**
 
 ## Where we are
 
-S0 Setup is built and its gate passes with real output: see
-[PHASE-S0-REPORT.md](PHASE-S0-REPORT.md). Nothing from P0 onward has been started. No pentest file
-was modified.
+S0 is complete and its gate passed ([PHASE-S0-REPORT.md](PHASE-S0-REPORT.md)). Boleka said to
+start P0 on 2026-12-01.
 
-The build order is S0 → **P0** → P1 → P2 → P3 → P4 → SAST/DAST (plan first) → Combine C0–C5.
+**P0 split in two.** Everything that runs locally is built, tested and verified by hand. Everything
+that needs a Docker pull, the Ollama context change, or a real Coraza audit entry is written but
+**unverified**, and waits for Boleka at the Mac. No pentest file was touched.
 
-## Done (S0)
+Local commits on `main`, nothing pushed: `ce5baea`, `af03957`, `663dde4`, `5322b48`, `7b97ca9`,
+`0b70921`, `db8373c`, `cb06487`, `af5943d`.
 
-- §6.1 layout: `security_agent/{core,capabilities,ui}`, `staging/`, `rules/{sigma,tests}`, `config/`,
-  `scripts/`, `tests/{integration,system}`, `docs/progress/`.
-  `capabilities/pentest/` and `capabilities/sast_dast/` hold only `.gitkeep`.
-- `pyproject.toml`: packages only `security_agent*`; console script `security-agent`; version and
-  dependencies single-sourced. `.python-version` = 3.12.13.
-- `.venv/` with Python 3.12.13 and `security_agent/requirements.txt` pinned (§7). Shared libraries
-  match the pentest `venv/` exactly; `pip check` is clean.
-- `.gitignore`: 7 lines appended, none removed.
-- `config/default.yaml` (§20 verbatim) + layered loader `security_agent/core/config.py`
-  (unknown `local.yaml` keys rejected; paths resolve against the repo root; secrets only from env).
-- CLI with one real command, `security-agent config`.
-- pytest: five markers registered, `--strict-markers`, `testpaths` limited to our trees.
-  **`pytest -m unit`: 24 passed.**
-- `security_agent/README.md` (§6.1): what the package is, plus the real install, run and test commands.
-- `docs/progress/` with this file and the S0 report.
+## P0 — done and verified (§24)
 
-**Committed locally** as `ce5baea` on `main` (plus a follow-up commit for the report fixes).
-Nothing was pushed, so your next push carries them.
-
-## Next (P0 — Foundations, BUILD-SPEC §24)
-
-P0 starts with commands **Boleka must run on the Mac himself**, and the kickoff says to list them
-and wait for his confirmation. State of each, checked read-only on 2026-12-01:
-
-| §24 P0 prerequisite | State |
+| Task | Where |
 | --- | --- |
-| Docker Desktop running | ✅ **already satisfied** — Docker 29.9.2, Docker Compose v5.6.1, aarch64 |
-| `ollama pull qwen3:8b` | ✅ **already done** — `qwen3:8b` and `qwen3:latest` both show ID `500a1f067a9f` |
-| `launchctl setenv OLLAMA_NUM_PARALLEL 1` | ✅ effectively satisfied — the running server reports `OLLAMA_NUM_PARALLEL:1`. Setting it explicitly would make it durable |
-| `launchctl setenv OLLAMA_CONTEXT_LENGTH 32768` + restart | ❌ **still to do.** The running server reports `OLLAMA_CONTEXT_LENGTH:0` (unset, so the built-in default applies — consistent with the 4096 measured in planning). **§7's method needs correcting first:** see the conflict below |
-| `PENTEST_AGENT_MODEL=qwen3:8b` | ✅ satisfied by default — `agent.py:51` already defaults to `qwen3:8b`, and that tag now exists. Setting it explicitly is belt and braces |
-| **Boleka re-runs one pentest scan afterwards** (non-sabotage rule) | ❌ still to do, after the context change |
+| Event schema (pydantic, ECS-style), UTC + original time, `http.request.id` | `soc/events.py` |
+| Masking: hash the original first, then mask, then store (B9) | `soc/masking.py` |
+| SQLite store: WAL + busy timeout, `REGEXP` registered (I5) | `core/store.py` |
+| Idempotent ingest: unique `(source, offset, sha256)` (I5) | `soc/event_store.py` |
+| Metrics: access line + audit entry = one request (I14) | `event_store.count_requests()` |
+| Adapters registered by type: `nginx_access`, `coraza_audit` with JSON bodies (I4) | `soc/adapters/` |
+| Rotation-aware tailing | `soc/tailer.py` |
+| Heartbeat + synthetic canary; "source silent" | `soc/ingest.py` |
+| Retention: purge by ingest time, keep cited, exempt datasets (I13) | `soc/retention.py` |
+| Ledger: one serialized writer, hash chain, UPDATE/DELETE triggers, `data/ledger.head`, `verify_ledger` (I5, I14) | `core/ledger/`, `security-agent verify-ledger` |
 
-### Conflict: §7 says "restart the Ollama app", but there is no Ollama app
+Proven by running it, not by tests passing alone:
 
-Ollama is installed via **Homebrew** and runs as a user LaunchAgent
-(`~/Library/LaunchAgents/sh.brew.ollama.plist`, `brew services`, PID 1135,
-`/opt/homebrew/opt/ollama/bin/ollama serve`). `/Applications/Ollama.app` does not exist, so the
-spec's "restart the Ollama app" has nothing to restart.
+- re-reading both logs from the start inserts **0** and reports **2 duplicates**; 2 events join to
+  **1 request**; a malformed line is rejected with its offset and reason
+- a planted password (`hunter2`) appears in **no** field of the event and **nowhere** in `soc.db`,
+  while the SQLi payload survives as evidence and the masked line is still valid JSON
+- editing or deleting a ledger row is **refused** by the database; dropping the trigger and editing
+  anyway **breaks** `verify_ledger` with `seq 2: contents do not match the stored hash`
+- recording an empty result as `"benign"` is **refused** with a message naming the rule
+- silence is reported at 3.3h as a **coverage gap**, recorded as `empty`, never "0 incidents"
 
-That LaunchAgent plist is **byte-identical to the one in the keg** (`/opt/homebrew/opt/ollama/`),
-so the Homebrew formula generated it, not Boleka. Hand-editing it is therefore liable to be undone
-on a `brew upgrade` or `brew services restart`.
+### Three real bugs found by running it
 
-**Needs Boleka's decision before P0.** Whichever route is chosen, the proof is `ollama ps` showing
-context 32768 after a service restart **and** again after a re-login, because the durability of
-`launchctl setenv` across logout and reboot is untested here. The §7 `start.sh` Ollama check is what
-would catch a silent revert later.
+1. **A password leaked into the stored line.** Coraza carries the request body as an *escaped*
+   JSON string, so its delimiter is `\"` and the masker's field pattern never saw it. Fixed with a
+   nested-escaped-JSON pass and four regression tests.
+2. **A source that never sent an event was never reported silent.** Silence was measured from the
+   latest run, which each quiet pass reset. Added `first_run_at`, never updated.
+3. **Two ingest runs inside the same clock second produced one canary.** The payload hashed
+   identically and idempotent ingest dropped the second. Added an `ingest_runs` table whose id goes
+   into the payload; it also lets a report state a coverage gap from when runs actually happened.
 
-### New finding: the Homebrew formula sets two model-call settings
+Also hardened: reads now hide the agent's own synthetic events by default. A canary counted as a
+request would inflate every metric and make a silent source look busy.
 
-The running server reports `OLLAMA_FLASH_ATTENTION:true` and `OLLAMA_KV_CACHE_TYPE:q8_0` (a
-quantized KV cache), both from the brew-generated plist. Consequences:
+## P0 — written but NOT verified (needs Boleka at the Mac)
 
-- §26's "~9 GB expected at 32k" estimate **predates** knowing about `q8_0`. The real figure gets
-  measured in P0; no estimate is claimed here.
-- These are **today's pentest behaviour**, so rule 13 (non-sabotage) says leave them alone. No change
-  is proposed.
-- **Proposed §15 addition, for Boleka to decide:** record flash attention and the KV cache type
-  alongside model name, digest, temperature, seed and `num_ctx` in the ledger for every model call,
-  since they are part of the environment that produced the output.
+`staging/compose.yaml`, `staging/nginx/soc-logging.conf`, `staging/locust/`, `staging/reset.sh`,
+`staging/README.md`. The compose file resolves correctly (Juice Shop publishes nothing, the WAF is
+bound to `host_ip 127.0.0.1` only, DetectionOnly, parts ABCFHKZ), `reset.sh` and the locustfile
+parse. **Nothing has been run**, because it needs an image pull.
 
-### Then (code, no approval needed beyond sign-off)
+`staging/README.md` holds the six-item §26 checklist. None of it is confirmed.
 
-Staging compose (Juice Shop internal only, coraza-crs nginx DetectionOnly, audit parts ABCFHKZ, WAF
-on 127.0.0.1:8088), shared request ID across both logs, Locust generator + answer file, `reset.sh`,
-`start.sh` health checks, event schema, the two adapters, SQLite store (WAL, unique
-`(source, offset, sha256)`), rotation-aware tailing, masking (hash before mask), retention, dataset
-loaders, heartbeat + canary, the hash-chained ledger with `verify_ledger`, and request-join metrics.
+## P0 — not started
 
-### Downloads P0 needs, each requiring Boleka's explicit OK
+- Locust answer file proven end to end (needs the stack running)
+- `scripts/start.sh` with health checks (I3)
+- Dataset loaders: CSIC template split + hand-labeled subset procedure; BOTS web sourcetypes
+  (B4–B6). Needs a mirror and Boleka's go-ahead on its terms
 
-| What | Source | Note |
-| --- | --- | --- |
-| `ghcr.io/coreruleset/coraza-crs` (nginx variant, pinned tag) | ghcr.io | **Not pulled.** Tag to be chosen |
-| Juice Shop at a **pinned** tag | Docker Hub | The local image is `:latest` = **v20.1.1**, digest `sha256:e68144772ebaaca0ec117b38d44903af92416793230288ef7c5437fc4f26850a`, linux/arm64, MIT. Recommend pinning to that digest, which needs no new download |
-| Locust base image + package | Docker Hub / PyPI | Inside the staging container only, never in `.venv` |
-| CSIC 2010 | a mirror, to be found | §21 says the original site is unreliable. I will quote the mirror's own stated terms and ask before downloading |
+## What I need from Boleka, in order
 
-Then: staging compose (Juice Shop internal only, coraza-crs nginx DetectionOnly, audit parts
-ABCFHKZ, WAF on 127.0.0.1:8088), shared request ID across both logs, Locust generator + answer file,
-`reset.sh`, `start.sh` health checks, event schema, the two adapters, SQLite store (WAL, unique
-`(source, offset, sha256)`), rotation-aware tailing, masking (hash before mask), retention, dataset
-loaders, heartbeat + canary, the hash-chained ledger with `verify_ledger`, and request-join metrics.
+1. **Pin the WAF image** and let me pull it: `ghcr.io/coreruleset/coraza-crs`, **nginx** variant.
+   Nothing in the lab can be verified until it is on the Mac. Put the tag in `staging/.env`
+   (gitignored); `staging/README.md` has the command.
+2. **The Ollama context change**, when convenient. Not blocking: nothing built so far touches the
+   model. The §7 conflict stands — Ollama is a Homebrew LaunchAgent, not `/Applications/Ollama.app`:
+
+   ```bash
+   launchctl setenv OLLAMA_CONTEXT_LENGTH 32768
+   ```
+
+   ```bash
+   brew services restart ollama
+   ```
+
+   Then one pentest scan (non-sabotage rule). Proof needed: `ollama ps` at 32768 after the restart
+   **and** again after a re-login, since `launchctl setenv` durability here is untested.
+3. **A CSIC 2010 mirror.** I will quote its own stated terms and ask before downloading anything.
+4. Still open from S0: the gate-deviation form, the token counter (suggest P2), the commit policy.
 
 ## Blockers
 
-None. S0 needs only sign-off.
+Item 1 above blocks the P0 gate. Everything else in P0 that does not need Docker is done.
 
 ## `# TEMPORARY:` items
 
-None. No shortcut was taken in S0, and no `# TEMPORARY:` marker exists in the code.
+None. No shortcut was taken, and no `# TEMPORARY:` marker exists in the code.
 
-## Decisions awaiting Boleka (details in the S0 report)
+## Notes worth keeping
 
-1. **S0 gate deviation:** `python agent.py --help` was run with `PENTEST_AGENT_MEMORY_DIR` and
-   `PENTEST_AGENT_OUTPUT_DIR` redirected to a scratch folder, because `memory.py` opens
-   `agent_memory/` at import time and CLAUDE.md forbids that. No code changed.
-   Recommendation: make this the standing form before Combine.
-2. **Token counter "matched to qwen3"** (§7): no package named; needs a Hugging Face tokenizer
-   download. Recommendation: decide in P2.
-3. **Commits:** made locally per the kickoff line, explicit paths, never pushed. Your own untracked
-   files (`CLAUDE.md`, `docs/plans/`, `.claude/settings.json`) were left for you.
-4. Spec-silent choices: core tests in `security_agent/core/tests/unit/`; `config/local.yaml` added
-   to `.gitignore`; unknown `local.yaml` keys rejected.
+- `staging/.env.example` could not be created: the repo's own
+  `Read(./.env.*)` deny rule in `.claude/settings.json` blocks it. That rule is doing its job, so
+  the guidance lives in `staging/README.md` instead and Boleka creates `staging/.env` himself.
+- Spec-silent choices made: `core/store.py` as a module beside `core/config.py` (§6.1 lists core
+  folders plus `config.py`); core tests in `security_agent/core/tests/unit/`; dataset events marked
+  by an `ingest.source` of `dataset:<name>`, which is how retention's `datasets` exemption finds
+  them.
 
 ## §26 verification items
 
 | Item | State |
 | --- | --- |
-| coraza-crs env var names and listen port for the pinned tag | Not started (P0) |
-| One shared request ID across the nginx access line and the Coraza audit entry | Not started (P0) |
-| Where matched rule IDs live in Coraza's JSON audit entry | Not started (P0) |
+| coraza-crs env var names and listen port for the pinned tag | **Blocked**: needs the image (item 1) |
+| That `/etc/nginx/conf.d/*.conf` is read, so the SOC log format applies | **Blocked**: needs the image |
+| One shared request ID across the access line and the audit entry | **Code ready, unverified.** nginx's `$request_id` is logged, returned as `X-Request-ID` and sent upstream; the adapter prefers that header over Coraza's `transaction.id`, which nginx cannot log. If neither appears, §26's (time, client IP, method, URI) fallback with a recorded join confidence is still to build |
+| Where matched rule IDs live in Coraza's JSON audit entry | **Assumed** `transaction.messages[].details.ruleId`, as a class attribute so correcting it is one line. Unconfirmed |
+| That an audit entry contains the POST JSON body (part C) | **Blocked.** §25 scenario 1 is unreachable without it |
 | SigmaHQ web-rule field names for the processing pipeline | Not started (P1) |
-| A working CSIC 2010 mirror and its file layout | Not started (P0) |
-| `ollama pull qwen3:8b` reuses the existing `qwen3:latest` files; `ollama ps` shows one model | **Half verified** (2026-12-01): `ollama list` shows both tags at ID `500a1f067a9f`, so the files are shared. "One loaded model" is **not** verified: `ollama ps` is currently empty, nothing loaded |
-| Memory at 32k stays 100% GPU with the staging stack + Chroma running | Not started (P0). Note the estimate predates `OLLAMA_KV_CACHE_TYPE=q8_0`, found 2026-12-01 |
-| **New, found 2026-12-01:** that the context setting survives a `brew services restart` **and** a re-login (Ollama is a Homebrew LaunchAgent, not the app; `launchctl setenv` durability untested) | Open, P0, needs Boleka |
+| A working CSIC 2010 mirror and its file layout | Not started; needs item 3 |
+| `ollama pull qwen3:8b` reuses the existing files; `ollama ps` shows one model | **Half verified** (2026-12-01): `ollama list` shows both tags at ID `500a1f067a9f`. "One loaded model" not verified: `ollama ps` is empty, nothing loaded |
+| Memory at 32k stays 100% GPU with the staging stack + Chroma running | Not started. The estimate predates `OLLAMA_KV_CACHE_TYPE=q8_0`, found 2026-12-01 |
+| That the context setting survives `brew services restart` **and** a re-login | Open, needs item 2 |
 | Exact sqlmap flags for non-destructive verification | Not started (Combine) |
 | Whether the pentest results JSON can score purple team by step | Not started (P3) |
-| **New, found in S0:** whether the Chroma **server** (`chroma run`, P2) phones home. In chromadb 1.5.9 the Python client's posthog `capture()` is a no-op (`pass`); the `chroma run` server is unchecked | Open, P2 |
-
-## Ports in use so far
-
-S0 started no service. Checked 2026-12-01: the only listener among the §7 ports is **Ollama on
-127.0.0.1:11434**. 8000, 8001, 8002, 8010, 8080, 8088 and 3000 are all free, so there is no port
-conflict ahead. The §7 map stands.
+| Whether the Chroma **server** (`chroma run`, P2) phones home | Open, P2. In chromadb 1.5.9 the Python client's posthog `capture()` is a no-op (`pass`); the `chroma run` server is unchecked |
 
 ## Machine facts (checked 2026-12-01)
 
-Apple M4 Pro, 24 GB unified memory, 182 GB free disk. One stopped container, `funny_mclaren` from a
-`bkimminich/juice-shop` run two weeks ago, exists and is untouched.
+Apple M4 Pro, 24 GB, 182 GB free. Docker 29.9.2 running. `qwen3:8b` pulled. Ollama's running config
+reports `OLLAMA_CONTEXT_LENGTH:0`, `OLLAMA_NUM_PARALLEL:1`, `OLLAMA_FLASH_ATTENTION:true`,
+`OLLAMA_KV_CACHE_TYPE:q8_0` (the last two set by the Homebrew formula, so rule 13 says leave them
+alone; proposed §15 addition: record them per model call). Of the §7 ports only **11434** is
+listening, so there is no conflict ahead.
