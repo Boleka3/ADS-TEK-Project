@@ -28,3 +28,10 @@ agent_memory/
 memory_observed.csv
 memory_verified.csv
 memory_findings.html
+
+# ADS-TEK Security Agent (BUILD-SPEC §6.1, S0)
+.claude/settings.local.json
+.env
+data/
+staging/logs/
+config/local.yaml

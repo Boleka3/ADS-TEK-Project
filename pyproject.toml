@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ads-tek-security-agent"
+description = "ADS-TEK Security Agent: one agent with capability modules (SOC, pentest, SAST/DAST)."
+requires-python = "==3.12.*"
+dynamic = ["version", "dependencies"]
+
+[project.scripts]
+security-agent = "security_agent.cli:main"
+
+[tool.setuptools]
+# Explicit package discovery: ONLY security_agent*. The pentest code lives as flat .py files
+# at the repo root until Combine and must never be packaged or put on sys.path by this install.
+py-modules = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["security_agent*"]
+namespaces = false
+
+[tool.setuptools.dynamic]
+version = { attr = "security_agent.__version__" }
+dependencies = { file = ["security_agent/requirements.txt"] }
+
+[tool.pytest.ini_options]
+# Only our trees: never collect inside XSStrike/, Commix/, venv/, output/ or agent_memory/.
+testpaths = ["security_agent", "tests"]
+addopts = "--strict-markers --import-mode=importlib"
+markers = [
+    "unit: no model, no Docker, no pentest (FakeModel); runs on every commit and in GitHub CI",
+    "component: one capability alone with the real model; fakes for other capabilities",
+    "staging: one capability against the local staging lab (Docker)",
+    "integration: capabilities together through the orchestrator and tasks (Combine on)",
+    "system: the whole agent through one dashboard (end of Combine on)",
+]

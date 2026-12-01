@@ -1,0 +1,68 @@
+# ADS-TEK Security Agent: default configuration (BUILD-SPEC §20). Committed.
+# Override per machine in config/local.yaml (gitignored). Mappings merge key by key;
+# a list or scalar in local.yaml replaces the default value whole.
+# Secrets are NEVER written here: only the NAME of the env var that holds them (e.g. topic_env).
+# Relative paths are relative to the repository root, not the current directory.
+
+model:
+  provider: ollama
+  name: qwen3:8b                 # PENTEST_AGENT_MODEL=qwen3:8b too, so one loaded copy
+  host: http://127.0.0.1:11434
+  num_ctx: 32768                 # server also has OLLAMA_CONTEXT_LENGTH=32768
+  temperature: 0
+  think: false
+gateway:
+  url: http://127.0.0.1:8002
+  priority: [honeytoken, critical, human_question, routine, pentest_background]
+memory:
+  facts:  {backend: sqlite}                                  # exact key, one writer
+  recall: {backend: chroma, host: http://127.0.0.1:8001}     # hints only, never evidence
+  tier1_ttl_days: 30
+store:
+  path: ./data/soc.db
+  journal_mode: wal
+  busy_timeout_ms: 5000
+ledger:
+  head_hash_file: ./data/ledger.head
+ingest:
+  timezone: UTC
+  masking: {hash_before_mask: true}
+  sources:
+    - {type: nginx_access, path: ./staging/logs/nginx/access.log}
+    - {type: coraza_audit, path: ./staging/logs/coraza/audit.log, parse_json_bodies: true}
+detection:
+  rules_dir: ./rules/sigma
+  interval_seconds: 60
+  baseline_window_days: 7
+  baseline_source: benign_labeled
+triage:
+  max_tool_calls: {critical: 8, high: 8, medium: 6, low: 4}
+case_merging:
+  window_minutes: 30
+  max_alerts_per_case: 500
+ui:
+  bind: 127.0.0.1:8010           # 127.0.0.1:8000 after Combine
+review_queue:
+  approver: boleka
+  backup_approver: null
+  reminder_hours: 24
+notifications:
+  channel: ntfy
+  server: https://ntfy.sh
+  topic_env: NTFY_TOPIC          # unset = off
+  instant: [honeytoken, critical, likely_breach, reproduced_high]
+  daily_brief: {time: "09:00", timezone: Africa/Cairo, content: counts_only}
+handoff:
+  allowed_targets: [staging-juice-shop]
+  verify_via: [waf, direct]
+  waf_url: http://waf:8080       # inside Docker; host side is 127.0.0.1:8088
+  direct_url: http://juice-shop:3000
+  reset_after_task: true
+  responder: fake                # "pentest" from Combine on
+retention:
+  events_days: 30
+  purge_by: ingest_time
+  keep_cited: true
+  exempt: [datasets]
+staging:
+  waf_host_url: http://127.0.0.1:8088

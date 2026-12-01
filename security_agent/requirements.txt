@@ -1,0 +1,21 @@
+# Pinned dependencies for the ADS-TEK Security Agent (BUILD-SPEC §7).
+# Installed into the Security Agent's own .venv/ (never the pentest venv/).
+# pyproject.toml reads this file, so it is the single source of the pins.
+
+# Shared with the pentest code: SAME versions as the root requirements.txt / venv/.
+ollama==0.6.3
+chromadb==1.5.9
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+requests==2.34.2
+# Not pinned in the root requirements.txt; pinned here to what the pentest venv/ resolved.
+pydantic==2.14.3
+PyYAML==6.0.3
+
+# New for the Security Agent (versions as resolved on 2026-12-01).
+pySigma==2.1.2
+pySigma-backend-sqlite==2.3.0
+pytest==9.2.0
+
+# Still to choose (BUILD-SPEC §7, "a token counter matched to qwen3"): decided in P2.
+# Locust runs only inside its staging container, never in .venv.
