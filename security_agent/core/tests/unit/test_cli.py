@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from security_agent import cli
+from security_agent.core import store
+from security_agent.core.ledger import Ledger, ResultKind
 
 pytestmark = pytest.mark.unit
 
@@ -52,3 +54,79 @@ def test_config_error_is_reported_without_a_traceback(
     err = capsys.readouterr().err
     assert "default.yaml" in err
     assert "Traceback" not in err
+
+
+# --- verify-ledger (BUILD-SPEC §9) ------------------------------------------------------------
+
+
+def _project(tmp_path: Path) -> Path:
+    """A project root with a config dir whose relative paths resolve inside tmp_path."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "default.yaml").write_text(
+        "store:\n  path: ./data/soc.db\n  journal_mode: memory\n  busy_timeout_ms: 5000\n"
+        "ledger:\n  head_hash_file: ./data/ledger.head\n",
+        encoding="utf-8",
+    )
+    return config_dir
+
+
+def _seed_ledger(config_dir: Path, entries: int = 3) -> Ledger:
+    root = config_dir.parent
+    conn = store.connect(root / "data" / "soc.db", journal_mode="memory")
+    led = Ledger(conn, head_path=root / "data" / "ledger.head")
+    led.ensure_schema()
+    for i in range(entries):
+        led.append(
+            actor="soc/ingest", action="query", input=f"q{i}", result="0 rows",
+            result_kind=ResultKind.EMPTY,
+        )
+    return led
+
+
+def test_verify_ledger_passes_on_a_clean_chain(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _project(tmp_path)
+    _seed_ledger(config_dir)
+    assert cli.main(["verify-ledger", "--config-dir", str(config_dir)]) == 0
+    assert "OK" in capsys.readouterr().out
+
+
+def test_verify_ledger_fails_on_a_tampered_chain(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _project(tmp_path)
+    led = _seed_ledger(config_dir)
+    led.conn.execute("DROP TRIGGER ledger_no_update")
+    led.conn.execute("UPDATE ledger SET result = 'benign' WHERE seq = 2")
+    led.conn.close()
+
+    assert cli.main(["verify-ledger", "--config-dir", str(config_dir)]) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out and "seq 2" in out
+
+
+def test_verify_ledger_reports_a_missing_database_without_creating_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _project(tmp_path)
+    assert cli.main(["verify-ledger", "--config-dir", str(config_dir)]) == 1
+    err = capsys.readouterr().err
+    assert "soc.db" in err and "Traceback" not in err
+    assert not (tmp_path / "data" / "soc.db").exists(), "verifying must not create the database"
+
+
+def test_verify_ledger_reports_a_database_with_no_ledger_table(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _project(tmp_path)
+    store.connect(tmp_path / "data" / "soc.db", journal_mode="memory").close()
+    assert cli.main(["verify-ledger", "--config-dir", str(config_dir)]) == 1
+    assert "ledger" in capsys.readouterr().err.lower()
+
+
+def test_verify_ledger_is_listed_in_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert "verify-ledger" in capsys.readouterr().out
