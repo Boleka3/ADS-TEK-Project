@@ -130,3 +130,123 @@ def test_verify_ledger_is_listed_in_help(capsys: pytest.CaptureFixture[str]) -> 
     with pytest.raises(SystemExit):
         cli.main(["--help"])
     assert "verify-ledger" in capsys.readouterr().out
+
+
+# --- ingest (BUILD-SPEC §10, §20) --------------------------------------------------------------
+
+NGINX_LINE = json.dumps(
+    {
+        "time": "2026-11-24T12:02:31+00:00",
+        "request_id": "rid-1",
+        "remote_addr": "172.18.0.5",
+        "host": "staging-juice-shop",
+        "method": "POST",
+        "uri": "/rest/user/login",
+        "query": "password=hunter2",
+        "status": 401,
+        "bytes_sent": 123,
+        "referer": "",
+        "user_agent": "sqlmap/1.8",
+    }
+)
+
+
+def _soc_project(tmp_path: Path) -> Path:
+    """A config dir wired like config/default.yaml, with paths inside tmp_path."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    access = tmp_path / "staging" / "logs" / "nginx" / "access.log"
+    access.parent.mkdir(parents=True)
+    access.write_text(NGINX_LINE + "\n", encoding="utf-8")
+    (config_dir / "default.yaml").write_text(
+        "store:\n  path: ./data/soc.db\n  journal_mode: memory\n  busy_timeout_ms: 5000\n"
+        "ledger:\n  head_hash_file: ./data/ledger.head\n"
+        "ingest:\n  sources:\n"
+        "    - {type: nginx_access, path: ./staging/logs/nginx/access.log, name: staging-nginx}\n"
+        "retention:\n  events_days: 30\n  purge_by: ingest_time\n  keep_cited: true\n"
+        "  exempt: [datasets]\n",
+        encoding="utf-8",
+    )
+    return config_dir
+
+
+def test_ingest_reads_the_configured_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _soc_project(tmp_path)
+    assert cli.main(["ingest", "--config-dir", str(config_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "staging-nginx: 1 new" in out
+    assert "1 events, 1 distinct requests" in out
+    assert (tmp_path / "data" / "soc.db").is_file()
+
+
+def test_ingest_is_idempotent_across_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _soc_project(tmp_path)
+    cli.main(["ingest", "--config-dir", str(config_dir)])
+    capsys.readouterr()
+    assert cli.main(["ingest", "--config-dir", str(config_dir)]) == 0
+    assert "staging-nginx: 0 new" in capsys.readouterr().out
+
+
+def test_ingest_writes_a_verifiable_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _soc_project(tmp_path)
+    cli.main(["ingest", "--config-dir", str(config_dir)])
+    capsys.readouterr()
+    assert cli.main(["verify-ledger", "--config-dir", str(config_dir)]) == 0
+    assert "OK" in capsys.readouterr().out
+
+
+def test_ingest_never_stores_a_secret(tmp_path: Path) -> None:
+    """End to end through the CLI: the planted password must be in no column of soc.db."""
+    config_dir = _soc_project(tmp_path)
+    assert cli.main(["ingest", "--config-dir", str(config_dir)]) == 0
+
+    conn = store.connect(tmp_path / "data" / "soc.db", journal_mode="memory")
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(events)")]
+    leaking = [
+        column
+        for column in columns
+        if conn.execute(
+            f"SELECT count(*) FROM events WHERE instr(CAST({column} AS TEXT), 'hunter2') > 0"
+        ).fetchone()[0]
+    ]
+    assert leaking == []
+    # ...while the attacker's tooling is still visible as evidence.
+    assert conn.execute(
+        "SELECT count(*) FROM events WHERE instr(search_text, 'sqlmap') > 0"
+    ).fetchone()[0] == 1
+
+
+def test_ingest_reports_a_missing_log_file_as_a_coverage_gap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _soc_project(tmp_path)
+    (tmp_path / "staging" / "logs" / "nginx" / "access.log").unlink()
+    assert cli.main(["ingest", "--config-dir", str(config_dir)]) == 0
+    assert "coverage gap" in capsys.readouterr().out
+
+
+def test_ingest_can_purge(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config_dir = _soc_project(tmp_path)
+    assert cli.main(["ingest", "--purge", "--config-dir", str(config_dir)]) == 0
+    assert "retention: 0 purged before" in capsys.readouterr().out
+
+
+def test_an_unimplemented_purge_by_is_refused_rather_than_ignored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_dir = _soc_project(tmp_path)
+    (config_dir / "local.yaml").write_text("retention:\n  purge_by: event_time\n", encoding="utf-8")
+    assert cli.main(["ingest", "--config-dir", str(config_dir)]) == 1
+    assert "ingest_time" in capsys.readouterr().err
+
+
+def test_ingest_is_listed_in_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert "ingest" in capsys.readouterr().out

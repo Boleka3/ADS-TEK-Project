@@ -73,6 +73,111 @@ def _cmd_verify_ledger(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _open_soc(config: Config, *, create: bool = True):
+    """Build the SOC's store, ledger, ingestor and retention from the config (§20)."""
+    from security_agent.capabilities.soc.event_store import EventStore
+    from security_agent.capabilities.soc.ingest import Ingestor
+    from security_agent.capabilities.soc.retention import Retention
+
+    db_path = config.path("store.path")
+    if not create and not db_path.is_file():
+        raise FileNotFoundError(db_path)
+
+    conn = store.connect(
+        db_path,
+        journal_mode=config.get("store.journal_mode", default="wal"),
+        busy_timeout_ms=config.get("store.busy_timeout_ms", default=5000),
+    )
+    events = EventStore(conn)
+    ledger = Ledger(conn, head_path=config.path("ledger.head_hash_file"))
+
+    root = config.root
+    sources = []
+    for source in config.get("ingest.sources"):
+        path = Path(source["path"])
+        sources.append(
+            {
+                "type": source["type"],
+                "path": str(path if path.is_absolute() else root / path),
+                "name": source.get("name") or source["type"],
+            }
+        )
+
+    ingestor = Ingestor(conn, events=events, ledger=ledger, sources=sources)
+    retention = Retention(
+        conn,
+        events=events,
+        ledger=ledger,
+        days=config.get("retention.events_days", default=30),
+        keep_cited=config.get("retention.keep_cited", default=True),
+        exempt=tuple(config.get("retention.exempt", default=())),
+    )
+    return conn, events, ledger, ingestor, retention
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    """One ingest pass over every configured source (§10)."""
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    purge_by = config.get("retention.purge_by", default="ingest_time")
+    if purge_by != "ingest_time":
+        print(
+            f"retention.purge_by is {purge_by!r}; only 'ingest_time' is implemented "
+            "(BUILD-SPEC §9 requires it)",
+            file=sys.stderr,
+        )
+        return 1
+
+    conn, events, ledger, ingestor, retention = _open_soc(config)
+    try:
+        events.ensure_schema()
+        ledger.ensure_schema()
+        ingestor.ensure_schema()
+        retention.ensure_schema()
+
+        results = ingestor.run_once()
+        for name in sorted(results):
+            result = results[name]
+            state = "" if result.exists else "  [log file missing: coverage gap]"
+            print(
+                f"{name}: {result.inserted} new, {result.duplicates} already stored, "
+                f"{result.malformed} malformed{state}"
+            )
+            for offset, reason in result.errors:
+                print(f"    rejected at byte {offset}: {reason}")
+
+        silent = ingestor.report_silence(
+            threshold_seconds=int(args.silent_after_minutes) * 60
+        )
+        for item in silent:
+            print(
+                f"source silent: {item.source}, {item.seconds_silent / 3600:.1f}h "
+                "— coverage gap, not an absence of incidents"
+            )
+
+        if args.purge:
+            purged = retention.purge()
+            print(
+                f"retention: {purged.deleted} purged before {purged.cutoff}, "
+                f"{purged.kept_cited} kept as cited, {purged.kept_exempt} kept as exempt"
+            )
+
+        print(
+            f"stored: {events.count()} events, {events.count_requests()} distinct requests "
+            "(synthetic canaries excluded)"
+        )
+        return 0
+    except sqlite3.Error as exc:
+        print(f"database error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="security-agent",
@@ -97,6 +202,24 @@ def build_parser() -> argparse.ArgumentParser:
         "print the merged configuration (default.yaml + local.yaml) as JSON; secrets are never "
         "included, only the names of their environment variables",
     ).set_defaults(func=_cmd_config)
+
+    ingest = add(
+        "ingest",
+        "run one ingest pass over every source in ingest.sources: parse, mask, store, record "
+        "the heartbeat and canary, and report silent sources",
+    )
+    ingest.add_argument(
+        "--purge",
+        action="store_true",
+        help="also apply the retention window afterwards (purge by ingest time, keep cited)",
+    )
+    ingest.add_argument(
+        "--silent-after-minutes",
+        type=int,
+        default=60,
+        help="report a source silent when its last event is older than this (default: 60)",
+    )
+    ingest.set_defaults(func=_cmd_ingest)
 
     add(
         "verify-ledger",
