@@ -19,7 +19,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
-from security_agent.capabilities.soc.events import Event
+from security_agent.capabilities.soc.events import SYNTHETIC_DATASETS, Event
 from security_agent.core import store as core_store
 
 SCHEMA_NAME = "soc_events"
@@ -110,6 +110,15 @@ def _search_text(event: Event) -> str:
     return "\n".join(p for p in parts if p)
 
 
+def _synthetic_clause(include_synthetic: bool) -> tuple[str, tuple[str, ...]]:
+    """SQL fragment hiding the agent's own synthetic events (the canary) unless asked for."""
+    if include_synthetic or not SYNTHETIC_DATASETS:
+        return "", ()
+    datasets = tuple(sorted(SYNTHETIC_DATASETS))
+    placeholders = ", ".join("?" for _ in datasets)
+    return f" AND dataset NOT IN ({placeholders})", datasets
+
+
 class EventStore:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
@@ -175,45 +184,69 @@ class EventStore:
         row = self.conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
         return self._row_to_event(row) if row else None
 
-    def count(self) -> int:
-        """Stored events (two rows for one request that appears in both logs)."""
-        return int(self.conn.execute("SELECT count(*) FROM events").fetchone()[0])
+    def count(self, *, include_synthetic: bool = False) -> int:
+        """Stored events (two rows for one request that appears in both logs).
 
-    def count_requests(self) -> int:
+        Excludes the agent's own canary events by default: they are not traffic.
+        """
+        clause, params = _synthetic_clause(include_synthetic)
+        row = self.conn.execute(f"SELECT count(*) FROM events WHERE 1=1{clause}", params)
+        return int(row.fetchone()[0])
+
+    def count_requests(self, *, include_synthetic: bool = False) -> int:
         """Distinct requests (I14): rows sharing a request id count once; rows without one count
-        individually, because they cannot be proven to be the same request."""
+        individually, because they cannot be proven to be the same request.
+
+        Synthetic events are excluded, or a quiet source would appear to be serving traffic.
+        """
+        clause, params = _synthetic_clause(include_synthetic)
         row = self.conn.execute(
-            "SELECT (SELECT count(DISTINCT request_id) FROM events WHERE request_id IS NOT NULL)"
-            " + (SELECT count(*) FROM events WHERE request_id IS NULL)"
+            "SELECT (SELECT count(DISTINCT request_id) FROM events"
+            f"         WHERE request_id IS NOT NULL{clause})"
+            "     + (SELECT count(*) FROM events"
+            f"         WHERE request_id IS NULL{clause})",
+            params + params,
         ).fetchone()
         return int(row[0])
 
-    def by_source_ip(self, ip: str, *, limit: int = 1000) -> list[Event]:
+    def by_source_ip(
+        self, ip: str, *, limit: int = 1000, include_synthetic: bool = False
+    ) -> list[Event]:
         """Exact match only: ``10.0.5.21`` never matches ``10.0.5.20`` (§11)."""
+        clause, params = _synthetic_clause(include_synthetic)
         rows = self.conn.execute(
-            "SELECT * FROM events WHERE source_ip = ? ORDER BY timestamp, id LIMIT ?", (ip, limit)
+            f"SELECT * FROM events WHERE source_ip = ?{clause} ORDER BY timestamp, id LIMIT ?",
+            (ip, *params, limit),
         ).fetchall()
         return self._rows_to_events(rows)
 
-    def by_request_id(self, request_id: str, *, limit: int = 1000) -> list[Event]:
+    def by_request_id(
+        self, request_id: str, *, limit: int = 1000, include_synthetic: bool = False
+    ) -> list[Event]:
+        clause, params = _synthetic_clause(include_synthetic)
         rows = self.conn.execute(
-            "SELECT * FROM events WHERE request_id = ? ORDER BY timestamp, id LIMIT ?",
-            (request_id, limit),
+            f"SELECT * FROM events WHERE request_id = ?{clause} ORDER BY timestamp, id LIMIT ?",
+            (request_id, *params, limit),
         ).fetchall()
         return self._rows_to_events(rows)
 
-    def in_window(self, start: str, end: str, *, limit: int = 1000) -> list[Event]:
+    def in_window(
+        self, start: str, end: str, *, limit: int = 1000, include_synthetic: bool = False
+    ) -> list[Event]:
         """Half-open window ``[start, end)`` on ISO-8601 UTC text, which sorts chronologically."""
+        clause, params = _synthetic_clause(include_synthetic)
         rows = self.conn.execute(
-            "SELECT * FROM events WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp, id "
-            "LIMIT ?",
-            (start, end, limit),
+            f"SELECT * FROM events WHERE timestamp >= ? AND timestamp < ?{clause} "
+            "ORDER BY timestamp, id LIMIT ?",
+            (start, end, *params, limit),
         ).fetchall()
         return self._rows_to_events(rows)
 
-    def search_count(self, needle: str) -> int:
+    def search_count(self, needle: str, *, include_synthetic: bool = False) -> int:
         """How many events contain ``needle`` in their raw or decoded text."""
+        clause, params = _synthetic_clause(include_synthetic)
         row = self.conn.execute(
-            "SELECT count(*) FROM events WHERE instr(search_text, ?) > 0", (needle,)
+            f"SELECT count(*) FROM events WHERE instr(search_text, ?) > 0{clause}",
+            (needle, *params),
         ).fetchone()
         return int(row[0])

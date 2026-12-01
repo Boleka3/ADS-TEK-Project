@@ -24,6 +24,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
+#: Datasets the agent writes itself. These are **not traffic**: the per-run canary (§10) proves the
+#: pipeline is alive, so counting it as a request would inflate every metric and make a silent
+#: source look busy. Reads exclude them unless asked not to.
+SYNTHETIC_DATASETS: frozenset[str] = frozenset({"soc.canary"})
+
 
 def _iso_utc(value: str) -> str:
     """Normalize an ISO-8601 string to UTC text ending in ``Z``. A naive value is an error."""
