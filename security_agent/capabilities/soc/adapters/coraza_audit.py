@@ -7,17 +7,28 @@ this log can give us:
   see it, so this is the only route to the Juice Shop login attack in §25 scenario 1.
 - **part K, the matched rules**, which §11 uses as a **second L1 alert source** alongside Sigma.
 
-.. warning::
-   **§26, unverified.** The field paths below follow the documented Coraza/ModSecurity v3 JSON
-   audit shape (``transaction.messages[].details.ruleId`` for rule ids). They have **not** been
-   confirmed against a real entry from the pinned image, because that needs the image pulled.
-   The paths are class attributes so confirming or correcting them is a one-line change, and a
-   shape that does not match is **rejected and counted**, never guessed at.
+**§26, verified** against real entries from the pinned image
+``ghcr.io/coreruleset/coraza-crs@sha256:5f67cad0…`` (see
+``capabilities/soc/tests/fixtures/coraza_audit_real.jsonl``, produced by ``staging/probe.sh``).
+The documented ModSecurity v3 shape this adapter was first written against was wrong in five
+places; every path below is now what the image actually emits:
+
+- ``messages`` is **top level**, not ``transaction.messages``.
+- a rule id is ``messages[].data.id``, an **int**; there is no ``details`` key.
+- the status is ``response.status``, not ``response.http_code``.
+- ``transaction.timestamp`` is naive local text (``2026/12/01 23:29:12``); the usable clock is
+  ``transaction.unix_timestamp``, in **nanoseconds**.
+- every HTTP header value is a **list of strings**, not a string.
+
+The join (§26) is the response header ``x-request-id``, which carries nginx's ``$request_id``.
+Coraza's own ``transaction.id`` is **not usable**: 16 real entries carried only 9 distinct values,
+so joining on it would merge unrelated requests into one case. There is deliberately no fallback.
 """
 
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from security_agent.capabilities.soc.adapters import (
@@ -30,12 +41,21 @@ from security_agent.capabilities.soc.adapters import (
 
 
 def _get_ci(mapping: Mapping[str, Any] | None, key: str) -> Any:
-    """HTTP header names are case-insensitive, and Coraza preserves the client's casing."""
+    """One header value, case-insensitively, with Coraza's list wrapper removed.
+
+    Coraza writes every header value as a LIST: ``"user-agent":["curl/8.7.1"]``. Returning the
+    list unchanged put the text ``['curl/8.7.1']`` into the event, which the schema rejected for
+    ``user_agent.original`` and which would never have matched the access log's request id. Only
+    the first value is taken: a repeated header is an anomaly, and the full list stays in the
+    masked raw line for anyone who needs it.
+    """
     if not isinstance(mapping, Mapping):
         return None
     lowered = key.lower()
     for name, value in mapping.items():
         if str(name).lower() == lowered:
+            if isinstance(value, (list, tuple)):
+                return value[0] if value else None
             return value
     return None
 
@@ -45,17 +65,18 @@ class CorazaAuditAdapter(Adapter):
     type = "coraza_audit"
     dataset = "coraza.audit"
 
-    #: §26: confirm these against a real audit entry from the pinned image.
+    #: §26, measured on real entries. ``messages`` sits beside ``transaction``, not inside it.
     TRANSACTION_KEY = "transaction"
     MESSAGES_KEY = "messages"
-    RULE_ID_KEYS = ("ruleId", "rule_id", "id")
+    #: ``data`` is where the rule's own fields are. ``details`` does not exist in this image; it is
+    #: kept as a second candidate only so another Coraza build does not silently yield no rules.
+    MESSAGE_DETAIL_KEYS = ("data", "details")
+    RULE_ID_KEYS = ("id", "ruleId", "rule_id")
 
-    #: §26, the join key. nginx owns ``$request_id``; ``staging/nginx/soc-logging.conf`` both logs
-    #: it and returns it as this header, so the audit entry should carry the SAME value in its
-    #: response headers (audit part F). Preferred over Coraza's own ``transaction.id``, which
-    #: nginx cannot log. Which of the two actually appears must be confirmed on a real entry; if
-    #: neither does, §26's fallback join on (time, client IP, method, URI) applies, with a
-    #: recorded join confidence.
+    #: §26, the join key, measured. nginx owns ``$request_id``; ``staging/nginx/detection/
+    #: nginx.conf`` logs it and returns it as this header, and it arrives in the audit entry's
+    #: RESPONSE headers (audit part F). On 16 real entries it was present and distinct 16/16, and
+    #: joined 16/16 to the access log.
     REQUEST_ID_HEADER = "X-Request-ID"
 
     def parse_fields(self, line: str) -> Mapping[str, Any]:
@@ -76,9 +97,8 @@ class CorazaAuditAdapter(Adapter):
                 "(see BUILD-SPEC §26: the audit shape is unconfirmed)"
             )
 
-        timestamp = clean(transaction.get("timestamp"))
-        if timestamp is None:
-            raise LineFormatError("missing 'timestamp'")
+        original_time = clean(transaction.get("timestamp"))
+        timestamp = self._timestamp(transaction)
 
         request = transaction.get("request") or {}
         response = transaction.get("response") or {}
@@ -90,14 +110,16 @@ class CorazaAuditAdapter(Adapter):
         path, _, query = str(uri).partition("?")
 
         body = clean(request.get("body"))
-        status = clean(response.get("http_code") if isinstance(response, Mapping) else None)
+        # `response.status`, not `response.http_code`: the documented name is absent in this image,
+        # so every status silently parsed as None.
+        status = clean(response.get("status") if isinstance(response, Mapping) else None)
 
         return {
-            "@timestamp": str(timestamp),
-            "event.original_time": str(timestamp),
-            "http.request.id": self._request_id(transaction, request, response),
+            "@timestamp": timestamp,
+            "event.original_time": str(original_time) if original_time else timestamp,
+            "http.request.id": self._request_id(response),
             "source.ip": clean(transaction.get("client_ip")),
-            "destination.domain": clean(_get_ci(headers, "host")),
+            "destination.domain": self._host(_get_ci(headers, "host")),
             "http.request.method": clean(request.get("method")),
             "url.path": clean(path),
             "url.query": clean(query),
@@ -105,40 +127,72 @@ class CorazaAuditAdapter(Adapter):
             "user_agent.original": clean(_get_ci(headers, "user-agent")),
             # Masked separately, because it is stored as its own field (B9).
             "http.request.body": self.mask(body),
-            "crs.matched_rules": self._rule_ids(transaction),
+            "crs.matched_rules": self._rule_ids(data),
             "event.decoded": self._decoded(path, query, body),
         }
 
+    # -- the clock (§26) -------------------------------------------------------------------------
+
+    @staticmethod
+    def _timestamp(transaction: Mapping[str, Any]) -> str:
+        """UTC, microsecond-precise, from ``unix_timestamp`` (nanoseconds).
+
+        ``transaction.timestamp`` is ``2026/12/01 23:29:12``: not ISO 8601, no zone, no fraction.
+        Using it meant the schema rejected every real entry, and even repaired it could not order
+        two requests in the same second. The store compares timestamps as TEXT, so the output
+        always carries exactly six fractional digits (see ``events._iso_utc``).
+        """
+        nanos = transaction.get("unix_timestamp")
+        if isinstance(nanos, bool) or not isinstance(nanos, int):
+            raise LineFormatError(
+                "missing integer 'unix_timestamp' (nanoseconds); "
+                "'timestamp' alone is naive local text and cannot be used"
+            )
+        moment = datetime.fromtimestamp(nanos / 1_000_000_000, tz=timezone.utc)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+    @staticmethod
+    def _host(value: Any) -> str | None:
+        """Drop the port. Coraza reports the Host header verbatim (``127.0.0.1:8088``) while
+        nginx's ``$host`` logs ``127.0.0.1``; §12 correlates on this, so they must agree."""
+        host = clean(value)
+        if host is None:
+            return None
+        text = str(host)
+        if text.startswith("["):  # a bracketed IPv6 literal, with or without a port
+            closing = text.find("]")
+            return text[: closing + 1] if closing != -1 else text
+        return text.rsplit(":", 1)[0] if text.count(":") == 1 else text
+
     # -- the join key (§26) ----------------------------------------------------------------------
 
-    def _request_id(
-        self,
-        transaction: Mapping[str, Any],
-        request: Mapping[str, Any],
-        response: Any,
-    ) -> str | None:
-        """nginx's ``$request_id`` if it reached the audit entry, else Coraza's transaction id.
+    def _request_id(self, response: Any) -> str | None:
+        """nginx's ``$request_id``, taken ONLY from the response headers.
 
-        Order matters: only the first is a value nginx also writes to the access log, so only it
-        joins the two logs. Returning Coraza's own id instead would look like a successful join
-        while producing none.
+        There is no fallback, by measurement rather than by taste:
+
+        - the **request** headers carry this name only if the client sent it, so it is
+          attacker-chosen — the same mistake as trusting ``X-Real-IP`` for ``$remote_addr``;
+        - ``transaction.id`` is **not unique** (16 real entries, 9 distinct values), so it would
+          merge unrelated requests into one case.
+
+        Absent means no join. ``None`` says so; a wrong id would not.
         """
-        for container in (
-            response if isinstance(response, Mapping) else None,
-            request,
-        ):
-            if container is None:
-                continue
-            value = _get_ci(container.get("headers"), self.REQUEST_ID_HEADER)
-            if value not in (None, "", "-"):
-                return str(value)
-        return clean(transaction.get("id"))
+        if not isinstance(response, Mapping):
+            return None
+        value = _get_ci(response.get("headers"), self.REQUEST_ID_HEADER)
+        return None if value in (None, "", "-") else str(value)
 
     # -- part K: the matched CRS rules ----------------------------------------------------------
 
-    def _rule_ids(self, transaction: Mapping[str, Any]) -> list[str]:
-        """Rule ids in document order, de-duplicated. Absent is an empty list, never a guess."""
-        messages = transaction.get(self.MESSAGES_KEY) or []
+    def _rule_ids(self, entry: Mapping[str, Any]) -> list[str]:
+        """Rule ids in document order, de-duplicated. Absent is an empty list, never a guess.
+
+        Takes the WHOLE entry, not the transaction: ``messages`` is a sibling of ``transaction``,
+        and reading it from inside the transaction returned nothing for every real entry — an XSS
+        probe that matched five CRS rules recorded none of them.
+        """
+        messages = entry.get(self.MESSAGES_KEY) or []
         if not isinstance(messages, (list, tuple)):
             return []
 
@@ -146,11 +200,16 @@ class CorazaAuditAdapter(Adapter):
         for message in messages:
             if not isinstance(message, Mapping):
                 continue
-            details = message.get("details")
-            source = details if isinstance(details, Mapping) else message
+            source: Mapping[str, Any] = message
+            for detail_key in self.MESSAGE_DETAIL_KEYS:
+                candidate = message.get(detail_key)
+                if isinstance(candidate, Mapping):
+                    source = candidate
+                    break
             for key in self.RULE_ID_KEYS:
                 value = source.get(key)
-                if value not in (None, ""):
+                # Coraza writes the id as an int; everything downstream compares strings.
+                if value not in (None, "") and not isinstance(value, bool):
                     rule_id = str(value)
                     if rule_id not in ids:
                         ids.append(rule_id)

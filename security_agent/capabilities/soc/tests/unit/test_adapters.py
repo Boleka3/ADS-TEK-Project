@@ -43,10 +43,22 @@ NGINX_COMBINED = (
 )
 
 #: Coraza's JSON audit entry. The field locations still need confirming on a real entry (§26).
+#: The shape below is the REAL one, measured against
+#: ``ghcr.io/coreruleset/coraza-crs@sha256:5f67cad0…``; see
+#: ``tests/unit/test_coraza_adapter_real_entries.py`` and the fixtures it reads. The earlier
+#: version of this sample followed the documented ModSecurity v3 shape and was wrong in five
+#: places (``messages`` nested, ``details.ruleId``, ``response.http_code``, an ISO timestamp, and
+#: scalar header values), so these tests passed while the adapter could not read a real entry.
+CORAZA_UNIX_NANOS = 1795521751123456000  # 2026-11-24T12:02:31.123456Z
+CORAZA_TIMESTAMP = "2026-11-24T12:02:31.123456Z"
+
 CORAZA_AUDIT = json.dumps(
     {
         "transaction": {
-            "timestamp": "2026-11-24T12:02:31.123Z",
+            # Naive local text, exactly as Coraza writes it. Not usable as a clock.
+            "timestamp": "2026/11/24 12:02:31",
+            "unix_timestamp": CORAZA_UNIX_NANOS,
+            # Coraza's own id. NOT unique in practice, so never the join key.
             "id": "7f3a9c0e1b2d4e5f",
             "client_ip": "172.18.0.5",
             "client_port": 54321,
@@ -55,21 +67,26 @@ CORAZA_AUDIT = json.dumps(
                 "method": "POST",
                 "uri": "/rest/user/login",
                 "http_version": "1.1",
-                "headers": {"host": "staging-juice-shop", "user-agent": "sqlmap/1.8"},
+                # Every header value is a LIST.
+                "headers": {"host": ["staging-juice-shop"], "user-agent": ["sqlmap/1.8"]},
                 "body": '{"email":"\' OR 1=1--","password":"hunter2"}',
             },
-            "response": {"http_code": 200},
-            "messages": [
-                {
-                    "message": "SQL Injection Attack Detected via libinjection",
-                    "details": {"ruleId": "942100", "severity": "CRITICAL", "data": "' OR 1=1--"},
-                },
-                {
-                    "message": "Detects basic SQL authentication bypass attempts",
-                    "details": {"ruleId": "942110", "severity": "CRITICAL"},
-                },
-            ],
-        }
+            "response": {
+                "status": 200,
+                "headers": {"x-request-id": ["nginx-rid-default"]},
+            },
+        },
+        # `messages` is a SIBLING of `transaction`, and the rule id is `data.id`, an int.
+        "messages": [
+            {
+                "message": "SQL Injection Attack Detected via libinjection",
+                "data": {"id": 942100, "severity": 2, "data": "' OR 1=1--"},
+            },
+            {
+                "message": "Detects basic SQL authentication bypass attempts",
+                "data": {"id": 942110, "severity": 2},
+            },
+        ],
     }
 )
 
@@ -279,8 +296,9 @@ def test_coraza_audit_entry_parses_every_field() -> None:
     event = result.event
     assert event is not None
     assert event.dataset == "coraza.audit"
-    assert event.timestamp == "2026-11-24T12:02:31.123000Z"
-    assert event.request_id == "7f3a9c0e1b2d4e5f"
+    assert event.timestamp == CORAZA_TIMESTAMP
+    # The response header, never Coraza's own transaction.id (which collides).
+    assert event.request_id == "nginx-rid-default"
     assert event.source_ip == "172.18.0.5"
     assert event.destination_domain == "staging-juice-shop"
     assert event.method == "POST"
@@ -306,24 +324,48 @@ def test_nginx_request_id_from_the_response_headers_wins_over_corazas_own_id() -
     assert event is not None and event.request_id == "nginx-rid-42"
 
 
-def test_the_request_id_header_is_also_read_from_the_request_headers() -> None:
+def test_a_request_header_request_id_is_NOT_trusted() -> None:
+    """It is in part B only if the CLIENT sent it, so it is attacker-chosen — the same mistake as
+    trusting X-Real-IP for $remote_addr. This test replaces one that asserted the opposite."""
     entry = json.loads(CORAZA_AUDIT)
-    entry["transaction"]["id"] = "coraza-internal-id"
-    entry["transaction"]["request"]["headers"]["x-request-id"] = "nginx-rid-7"
+    del entry["transaction"]["response"]["headers"]["x-request-id"]
+    entry["transaction"]["request"]["headers"]["x-request-id"] = ["attacker-chosen"]
     event = parse("coraza_audit", json.dumps(entry)).event
-    assert event is not None and event.request_id == "nginx-rid-7"
+    assert event is not None and event.request_id is None
 
 
-def test_corazas_transaction_id_is_the_fallback() -> None:
+def test_corazas_transaction_id_is_NOT_a_fallback() -> None:
+    """Measured: 16 real entries carried only 9 distinct `transaction.id` values, so using it
+    would merge unrelated requests into one case. No join is better than a wrong one."""
+    entry = json.loads(CORAZA_AUDIT)
+    del entry["transaction"]["response"]["headers"]["x-request-id"]
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None
+    assert event.request_id is None
+    assert event.request_id != "7f3a9c0e1b2d4e5f"
+
+
+def test_an_empty_request_id_header_yields_no_id_rather_than_a_dash() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["response"]["headers"] = {"X-Request-ID": ["-"]}
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None and event.request_id is None
+
+
+def test_the_timestamp_is_derived_from_the_nanosecond_clock() -> None:
     event = parse("coraza_audit", CORAZA_AUDIT).event
-    assert event is not None and event.request_id == "7f3a9c0e1b2d4e5f"
+    assert event is not None
+    assert event.timestamp == CORAZA_TIMESTAMP
+    # The raw Coraza form is kept as evidence, unparsed.
+    assert event.original_time == "2026/11/24 12:02:31"
 
 
-def test_an_empty_request_id_header_falls_back_rather_than_storing_a_dash() -> None:
+def test_an_entry_without_the_nanosecond_clock_is_rejected_not_guessed() -> None:
     entry = json.loads(CORAZA_AUDIT)
-    entry["transaction"]["response"]["headers"] = {"X-Request-ID": "-"}
-    event = parse("coraza_audit", json.dumps(entry)).event
-    assert event is not None and event.request_id == "7f3a9c0e1b2d4e5f"
+    del entry["transaction"]["unix_timestamp"]
+    result = parse("coraza_audit", json.dumps(entry))
+    assert result.event is None
+    assert "unix_timestamp" in (result.error or "")
 
 
 def test_an_access_line_and_an_audit_entry_sharing_the_nginx_id_join() -> None:
@@ -342,7 +384,8 @@ def test_an_access_line_and_an_audit_entry_sharing_the_nginx_id_join() -> None:
 
 def test_an_entry_with_no_messages_has_no_matched_rules() -> None:
     entry = json.loads(CORAZA_AUDIT)
-    entry["transaction"]["messages"] = []
+    # Top level: `messages` is a sibling of `transaction`, not a child of it.
+    entry["messages"] = []
     event = parse("coraza_audit", json.dumps(entry)).event
     assert event is not None and event.crs_matched_rules == []
 
