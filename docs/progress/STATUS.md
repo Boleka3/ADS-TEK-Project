@@ -1,7 +1,7 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-01 · **Phase:** S0 done · **P0 in progress** — local pipeline built and
-tested; the staging lab needs Boleka at the Mac · **`pytest -m unit`: 332 passed**
+**Updated:** 2026-12-01 · **Phase:** S0 done · **P0 in progress** — the local pipeline runs; the
+staging lab needs Boleka at the Mac · **`pytest -m unit`: 352 passed**
 
 ## Where we are
 
@@ -24,31 +24,54 @@ Local commits on `main`, nothing pushed: `ce5baea`, `af03957`, `663dde4`, `5322b
 | SQLite store: WAL + busy timeout, `REGEXP` registered (I5) | `core/store.py` |
 | Idempotent ingest: unique `(source, offset, sha256)` (I5) | `soc/event_store.py` |
 | Metrics: access line + audit entry = one request (I14) | `event_store.count_requests()` |
-| Adapters registered by type: `nginx_access`, `coraza_audit` with JSON bodies (I4) | `soc/adapters/` |
+| Adapters registered by type (I4) | `soc/adapters/` — but see **"written but not verified"**: the golden lines are ones I wrote, not real log output |
 | Rotation-aware tailing | `soc/tailer.py` |
 | Heartbeat + synthetic canary; "source silent" | `soc/ingest.py` |
 | Retention: purge by ingest time, keep cited, exempt datasets (I13) | `soc/retention.py` |
 | Ledger: one serialized writer, hash chain, UPDATE/DELETE triggers, `data/ledger.head`, `verify_ledger` (I5, I14) | `core/ledger/`, `security-agent verify-ledger` |
+| A runnable, config-driven ingest command | `security-agent ingest [--purge]` |
 
 Proven by running it, not by tests passing alone:
 
 - re-reading both logs from the start inserts **0** and reports **2 duplicates**; 2 events join to
   **1 request**; a malformed line is rejected with its offset and reason
-- a planted password (`hunter2`) appears in **no** field of the event and **nowhere** in `soc.db`,
-  while the SQLi payload survives as evidence and the masked line is still valid JSON
+- `security-agent ingest` against the real `config/default.yaml`, one line in each log: 2 stored,
+  **1 distinct request** (the two logs joined on one id, I14), the bad line rejected at its byte
+  offset, a second run reported 0 new, `verify-ledger` said 7 entries and chain intact
+- all **23 columns** of the resulting `soc.db` checked for a planted password, a JWT, a card number
+  and a Basic credential: **none present**, while `' OR 1=1--`, `user=admin`, CRS rules
+  942100/942110 and the sqlmap user agent all survive as evidence
 - editing or deleting a ledger row is **refused** by the database; dropping the trigger and editing
   anyway **breaks** `verify_ledger` with `seq 2: contents do not match the stored hash`
 - recording an empty result as `"benign"` is **refused** with a message naming the rule
 - silence is reported at 3.3h as a **coverage gap**, recorded as `empty`, never "0 incidents"
 
-### Three real bugs found by running it
+### Seven real bugs found and fixed
 
-1. **A password leaked into the stored line.** Coraza carries the request body as an *escaped*
-   JSON string, so its delimiter is `\"` and the masker's field pattern never saw it. Fixed with a
-   nested-escaped-JSON pass and four regression tests.
-2. **A source that never sent an event was never reported silent.** Silence was measured from the
+Each has a regression test. Four were secret leaks, i.e. P0-gate violations.
+
+1. **A password leaked into the stored line.** Coraza carries the request body as an *escaped* JSON
+   string, so its delimiter is `\"` and the masker's field pattern never saw it.
+2. **Secrets reached three more columns.** Only `raw.line` and the Coraza body were masked. The
+   adapters parse `url.query` and `event.decoded` from the **unmasked** line, and `search_text`
+   copies both, so `?password=hunter2` was stored in three columns while `raw.line` looked clean.
+   **My earlier claim in this file that the password appeared "nowhere in `soc.db`" was wrong**: I
+   had only checked `raw_line` and `search_text`, and only for the Coraza case. Masking now runs
+   over every stored text field in `Adapter.parse`, where no subclass can skip it, after decoding.
+3. **A percent-encoded field name defeated masking.** `p%61ssword=hunter2` is not a sensitive key
+   until decoded. The query rule now decodes the key before judging it.
+4. **One long line blinded a source for good.** The tailer read a single 1 MiB chunk per pass, and
+   if it held no newline the offset never moved — proven stalled at offset 0 over three passes. A
+   request body is attacker-controlled, so that was a denial of service. It now reads to end of
+   file, and an over-long line is skipped **and counted**.
+5. **Timestamps did not sort chronologically.** Whole seconds were stored as `…31Z` and fractions
+   as `…31.123000Z`; compared as text, `.` sorts before `Z`, so the later event sorted first.
+   nginx logs whole seconds and Coraza logs fractions, so this was the normal case, and both
+   `in_window` and `ORDER BY timestamp` were wrong. Now always six fractional digits. Retention's
+   cutoff had the same bug and would have purged an event exactly on the boundary.
+6. **A source that never sent an event was never reported silent.** Silence was measured from the
    latest run, which each quiet pass reset. Added `first_run_at`, never updated.
-3. **Two ingest runs inside the same clock second produced one canary.** The payload hashed
+7. **Two ingest runs inside the same clock second produced one canary.** The payload hashed
    identically and idempotent ingest dropped the second. Added an `ingest_runs` table whose id goes
    into the payload; it also lets a report state a coverage gap from when runs actually happened.
 
@@ -62,20 +85,38 @@ request would inflate every metric and make a silent source look busy.
 bound to `host_ip 127.0.0.1` only, DetectionOnly, parts ABCFHKZ), `reset.sh` and the locustfile
 parse. **Nothing has been run**, because it needs an image pull.
 
-`staging/README.md` holds the six-item §26 checklist. None of it is confirmed.
+`staging/README.md` holds the §26 checklist, now **seven** items. None of it is confirmed.
+
+**The adapters are in this category too, not in "verified".** Their golden lines are ones I wrote
+from the documented Coraza v3 JSON shape. A real audit entry may differ in field names, in where
+rule ids live, and in whether it carries the `X-Request-ID` header the join depends on. The join
+shown working above proves the *code*, not the *format*.
+
+One thing was checked without a download: Juice Shop's image is **distroless** — exporting the
+local copy shows `/nodejs/bin/node` is the only executable, with no shell, `wget` or `curl`. My
+first healthcheck used `wget`, so it would never have passed, the WAF waits for `service_healthy`,
+and `reset.sh` would have failed every time. It now uses node.
 
 ## P0 — not started
 
+- **Logs `0600`** (B9). The agent does not set or check the permissions; the compose stack has to
+  create them that way. When I created the sample logs by hand they happened to be `0600`, which
+  proves nothing about how the WAF container will create them.
 - Locust answer file proven end to end (needs the stack running)
 - `scripts/start.sh` with health checks (I3)
 - Dataset loaders: CSIC template split + hand-labeled subset procedure; BOTS web sourcetypes
   (B4–B6). Needs a mirror and Boleka's go-ahead on its terms
+- The §26 fallback join on (time, client IP, method, URI) with a recorded join confidence, needed
+  only if the real audit entry carries no shared id
 
 ## What I need from Boleka, in order
 
-1. **Pin the WAF image** and let me pull it: `ghcr.io/coreruleset/coraza-crs`, **nginx** variant.
-   Nothing in the lab can be verified until it is on the Mac. Put the tag in `staging/.env`
-   (gitignored); `staging/README.md` has the command.
+1. **May I list the `coraza-crs` tags and pull the nginx variant?** One yes/no — you do not need
+   to choose a tag from your phone. I would query `ghcr.io` for the available tags, confirm an
+   **nginx** variant exists at all (the `conf.d` mount, `ACCESSLOG` and the adapter all assume
+   one), propose a specific immutable tag, and pull it. If no nginx variant exists, that is a spec
+   conflict with §8 and I will stop and ask rather than improvise. Nothing in the lab can be
+   verified until the image is on the Mac.
 2. **The Ollama context change**, when convenient. Not blocking: nothing built so far touches the
    model. The §7 conflict stands — Ollama is a Homebrew LaunchAgent, not `/Applications/Ollama.app`:
 
@@ -95,6 +136,17 @@ parse. **Nothing has been run**, because it needs an image pull.
 ## Blockers
 
 Item 1 above blocks the P0 gate. Everything else in P0 that does not need Docker is done.
+
+## Honest limits found while building (for the report footers)
+
+- **Masking hides a payload injected into a secret-named field.** sqlmap tests `password` as well
+  as `email`, and the value of a `password` field is always redacted. So an injection in that one
+  field is invisible to Sigma rules reading our stored text, and only the **CRS hit** from the
+  audit log can detect it. This is the right trade — we never store a real password — but it is a
+  detection blind spot that §22's recall numbers will have to account for.
+- An over-long line is skipped and counted, so its content is never available as evidence.
+- A plain nginx combined line carries no request id, so for a client without a custom log format
+  the join needs the §26 fallback and its confidence, not an exact match.
 
 ## `# TEMPORARY:` items
 
