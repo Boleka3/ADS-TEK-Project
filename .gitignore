@@ -35,3 +35,7 @@ memory_findings.html
 data/
 staging/logs/
 config/local.yaml
+
+# Staging lab runtime (logs are gitignored above; these are generated too)
+staging/answers/
+staging/.env

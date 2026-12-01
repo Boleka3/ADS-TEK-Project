@@ -50,6 +50,14 @@ class CorazaAuditAdapter(Adapter):
     MESSAGES_KEY = "messages"
     RULE_ID_KEYS = ("ruleId", "rule_id", "id")
 
+    #: §26, the join key. nginx owns ``$request_id``; ``staging/nginx/soc-logging.conf`` both logs
+    #: it and returns it as this header, so the audit entry should carry the SAME value in its
+    #: response headers (audit part F). Preferred over Coraza's own ``transaction.id``, which
+    #: nginx cannot log. Which of the two actually appears must be confirmed on a real entry; if
+    #: neither does, §26's fallback join on (time, client IP, method, URI) applies, with a
+    #: recorded join confidence.
+    REQUEST_ID_HEADER = "X-Request-ID"
+
     def parse_fields(self, line: str) -> Mapping[str, Any]:
         text = line.strip()
         if not text:
@@ -87,7 +95,7 @@ class CorazaAuditAdapter(Adapter):
         return {
             "@timestamp": str(timestamp),
             "event.original_time": str(timestamp),
-            "http.request.id": clean(transaction.get("id")),
+            "http.request.id": self._request_id(transaction, request, response),
             "source.ip": clean(transaction.get("client_ip")),
             "destination.domain": clean(_get_ci(headers, "host")),
             "http.request.method": clean(request.get("method")),
@@ -100,6 +108,31 @@ class CorazaAuditAdapter(Adapter):
             "crs.matched_rules": self._rule_ids(transaction),
             "event.decoded": self._decoded(path, query, body),
         }
+
+    # -- the join key (§26) ----------------------------------------------------------------------
+
+    def _request_id(
+        self,
+        transaction: Mapping[str, Any],
+        request: Mapping[str, Any],
+        response: Any,
+    ) -> str | None:
+        """nginx's ``$request_id`` if it reached the audit entry, else Coraza's transaction id.
+
+        Order matters: only the first is a value nginx also writes to the access log, so only it
+        joins the two logs. Returning Coraza's own id instead would look like a successful join
+        while producing none.
+        """
+        for container in (
+            response if isinstance(response, Mapping) else None,
+            request,
+        ):
+            if container is None:
+                continue
+            value = _get_ci(container.get("headers"), self.REQUEST_ID_HEADER)
+            if value not in (None, "", "-"):
+                return str(value)
+        return clean(transaction.get("id"))
 
     # -- part K: the matched CRS rules ----------------------------------------------------------
 

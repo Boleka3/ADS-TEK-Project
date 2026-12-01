@@ -1,0 +1,113 @@
+# ADS-TEK Security Agent — staging lab (BUILD-SPEC §8, P0, blockers B1, B7, B10).
+#
+# Scope: this is the ONLY authorized target. Nothing here may point at confira.adstek.co or any
+# other external host.
+#
+# Layout:
+#   pentest code (host) ─┐
+#   Locust generator ────┼─► waf (coraza-crs/nginx) ──lab (internal)──► juice-shop:3000
+#   Boleka's browser ────┘      DetectionOnly, audits every request + body
+#
+#   - juice-shop is on an INTERNAL network: port 3000 is NOT published and it has no internet.
+#   - the WAF is published ONLY on 127.0.0.1:8088 (host 8088 -> container 8080), never 0.0.0.0.
+#     8088 because the pentest code's PENTEST_ZAP_API already owns 8080.
+#
+# Images are pinned. CORAZA_IMAGE has no default on purpose: an unpinned ":latest" pull would make
+# runs unreproducible, so compose fails with a message instead. See staging/README.md.
+#
+# Profiles:
+#   (default)  CORAZA_RULE_ENGINE=DetectionOnly — log and score, never block
+#   blocking   one separate run with the engine On (decision 1); start with
+#              `docker compose --profile blocking up -d`
+
+name: adstek-staging
+
+services:
+  juice-shop:
+    # OWASP Juice Shop v20.1.1, MIT. Pinned by digest: the tag can move, a digest cannot.
+    image: bkimminich/juice-shop@sha256:e68144772ebaaca0ec117b38d44903af92416793230288ef7c5437fc4f26850a
+    container_name: staging-juice-shop
+    restart: unless-stopped
+    # No ports: reachable only through the WAF, on the internal network.
+    networks: [lab]
+    environment:
+      NODE_ENV: unsafe
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:3000/rest/admin/application-version"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  waf:
+    image: ${CORAZA_IMAGE:?set CORAZA_IMAGE in staging/.env to a pinned coraza-crs nginx tag (see staging/README.md)}
+    container_name: staging-waf
+    restart: unless-stopped
+    depends_on:
+      juice-shop:
+        condition: service_healthy
+    environment:
+      BACKEND: http://juice-shop:3000
+      # §8: the image's defaults are wrong for us (blocking, RelevantOnly, no bodies, stdout).
+      CORAZA_RULE_ENGINE: DetectionOnly
+      CORAZA_AUDIT_ENGINE: "On"
+      # C = request body (the POST login payload), K = matched rules (§11's second L1 source)
+      CORAZA_AUDIT_LOG_PARTS: ABCFHKZ
+      CORAZA_AUDIT_LOG: /logs/coraza/audit.log
+      CORAZA_AUDIT_LOG_FORMAT: json
+      ACCESSLOG: /logs/nginx/access.log
+    volumes:
+      - ./logs:/logs
+      # Adds the host and the shared request id to the access line (B1, §26).
+      - ./nginx/soc-logging.conf:/etc/nginx/conf.d/zz-soc-logging.conf:ro
+    ports:
+      - "127.0.0.1:8088:8080"
+    networks: [lab, edge]
+
+  # The same WAF with blocking turned on, for the ONE comparison run (decision 1).
+  waf-blocking:
+    profiles: [blocking]
+    image: ${CORAZA_IMAGE:?set CORAZA_IMAGE in staging/.env to a pinned coraza-crs nginx tag}
+    container_name: staging-waf-blocking
+    depends_on:
+      juice-shop:
+        condition: service_healthy
+    environment:
+      BACKEND: http://juice-shop:3000
+      CORAZA_RULE_ENGINE: "On"
+      CORAZA_AUDIT_ENGINE: "On"
+      CORAZA_AUDIT_LOG_PARTS: ABCFHKZ
+      CORAZA_AUDIT_LOG: /logs/coraza-blocking/audit.log
+      CORAZA_AUDIT_LOG_FORMAT: json
+      ACCESSLOG: /logs/nginx-blocking/access.log
+    volumes:
+      - ./logs:/logs
+      - ./nginx/soc-logging.conf:/etc/nginx/conf.d/zz-soc-logging.conf:ro
+    ports:
+      - "127.0.0.1:8089:8080"
+    networks: [lab, edge]
+
+  # Benign traffic (B7). Its own container on `edge`, so its source IP differs from the pentest
+  # code's (which runs on the host and arrives via the Docker gateway) and the two never merge
+  # into one case (§12, B8).
+  traffic:
+    profiles: [traffic]
+    build: ./locust
+    container_name: staging-traffic
+    depends_on: [waf]
+    environment:
+      TARGET: http://waf:8080
+      # The answer file the SOC must NEVER read (§8).
+      ANSWER_FILE: /answers/benign.jsonl
+      LOCUST_USERS: "4"
+      LOCUST_SPAWN_RATE: "1"
+      LOCUST_RUN_TIME: ${LOCUST_RUN_TIME:-10m}
+    volumes:
+      - ./answers:/answers
+    networks: [edge]
+
+networks:
+  # No internet, no published ports: Juice Shop can only be reached through the WAF.
+  lab:
+    internal: true
+  edge: {}

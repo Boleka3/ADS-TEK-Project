@@ -296,6 +296,50 @@ def test_the_matched_crs_rule_ids_are_extracted(  # §11: a second L1 alert sour
     assert event.crs_matched_rules == ["942100", "942110"]
 
 
+def test_nginx_request_id_from_the_response_headers_wins_over_corazas_own_id() -> None:
+    """§26: only nginx's $request_id is written to BOTH logs, so only it joins them. Returning
+    Coraza's transaction id instead would look like a join and produce none."""
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["id"] = "coraza-internal-id"
+    entry["transaction"]["response"]["headers"] = {"X-Request-ID": "nginx-rid-42"}
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None and event.request_id == "nginx-rid-42"
+
+
+def test_the_request_id_header_is_also_read_from_the_request_headers() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["id"] = "coraza-internal-id"
+    entry["transaction"]["request"]["headers"]["x-request-id"] = "nginx-rid-7"
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None and event.request_id == "nginx-rid-7"
+
+
+def test_corazas_transaction_id_is_the_fallback() -> None:
+    event = parse("coraza_audit", CORAZA_AUDIT).event
+    assert event is not None and event.request_id == "7f3a9c0e1b2d4e5f"
+
+
+def test_an_empty_request_id_header_falls_back_rather_than_storing_a_dash() -> None:
+    entry = json.loads(CORAZA_AUDIT)
+    entry["transaction"]["response"]["headers"] = {"X-Request-ID": "-"}
+    event = parse("coraza_audit", json.dumps(entry)).event
+    assert event is not None and event.request_id == "7f3a9c0e1b2d4e5f"
+
+
+def test_an_access_line_and_an_audit_entry_sharing_the_nginx_id_join() -> None:
+    """The P0 gate: the two logs must join on one request id."""
+    access = json.loads(NGINX_JSON)
+    access["request_id"] = "shared-rid-99"
+    audit = json.loads(CORAZA_AUDIT)
+    audit["transaction"]["id"] = "coraza-internal"
+    audit["transaction"]["response"]["headers"] = {"X-Request-ID": "shared-rid-99"}
+
+    one = parse("nginx_access", json.dumps(access)).event
+    two = parse("coraza_audit", json.dumps(audit)).event
+    assert one is not None and two is not None
+    assert one.request_id == two.request_id == "shared-rid-99"
+
+
 def test_an_entry_with_no_messages_has_no_matched_rules() -> None:
     entry = json.loads(CORAZA_AUDIT)
     entry["transaction"]["messages"] = []
