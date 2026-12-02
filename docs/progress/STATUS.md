@@ -1,7 +1,7 @@
 # STATUS — ADS-TEK Security Agent
 
 **Updated:** 2026-12-02 · **Phases:** S0 done · **P0, P1, P2 built; none passed** · P3 started ·
-**`pytest -m unit`: 608 passed**
+**`pytest -m unit`: 622 passed** · `./scripts/ci.sh --model-free`: green
 
 ## Where we are
 
@@ -18,8 +18,10 @@ needs P3's output:**
 | [P0](PHASE-P0-REPORT.md) | ✅ | **9 of 11 clauses** | CSIC dataset; Boleka's pentest scan |
 | [P1](PHASE-P1-REPORT.md) | ✅ | bars met on **half** their data | CSIC dataset (both halves) |
 | [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅, performance bars **unmeasured** | needs P3's purple-team truth |
-| P3 | task contract only | — | — |
-| P4 | not started | — | — |
+| P3 | task contract, playbooks, hunts, ATT&CK map | — | purple-team run needs your go-ahead (§8 below) |
+| [P4](PHASE-P4-REPORT.md) | ✅ | **its own 3 clauses met** | the PDPL answer; nothing else |
+| SAST/DAST | **plan only, no code** | — | your approval of [the plan](../plans/SAST-DAST-PLAN.md) |
+| Combine | not started | — | you start it |
 
 ### What Boleka has to decide
 
@@ -312,3 +314,50 @@ templates (B10).
   playbooks, timelines and the three report tiers, the ATT&CK coverage map.
 - All of P4.
 - SAST/DAST — **plan first**, and no plan has been written yet. No code exists for it.
+
+
+## P4 and the SAST/DAST plan (2026-12-02)
+
+**P4's own three clauses are met** — see [PHASE-P4-REPORT.md](PHASE-P4-REPORT.md).
+`scripts/ci.sh` is green on all eight model-free stages (the I7 split: GitHub Actions never runs
+the model tests), `scripts/backup.sh --verify` restores a snapshot and the restored ledger verifies
+against its own head file, and the SOC-standalone summary is in that report.
+
+**A GPL finding worth your attention** ([docs/LICENCES.md](../LICENCES.md)). The repository does
+not distribute XSStrike or Commix — both are gitignored — but `Dockerfile` lines 78–80 `git clone`
+them **into the image**. So an image built from it contains GPL-3.0 and GPL software, and handing
+that image to a client is distribution, with the source-offer and notice obligations attaching to
+ADS-TEK. It does not make our code GPL (separate programs over a command line is aggregation), but
+that argument is ours to make and deserves review before it is relied on commercially. Two options
+are set out; shipping the tools outside the image has less to get wrong.
+
+**The PDPL clause is written up, not answered.** §24 asks for a legal check and I cannot give one.
+`docs/LICENCES.md` §5 lists exactly what the system stores and five specific questions for a
+lawyer. Staging holds no real personal data, so nothing built so far is affected.
+
+**SAST/DAST: the plan exists, and no code does.**
+[docs/plans/SAST-DAST-PLAN.md](../plans/SAST-DAST-PLAN.md) is a draft for your approval.
+`capabilities/sast_dast/` still holds only `.gitkeep`, which the boundary test asserts — the plan
+cannot quietly become code. It opens with the five decisions that are yours, each with a
+recommendation, and answers §24's boundary question: **SAST/DAST finds and reasons, the pentest
+capability proves.** "DAST" is the passive half; the moment a check needs a payload it becomes a
+§19 task, because that path already has ZAP, sqlmap, the non-destructive flags and a human
+approval gate, and having two of those is having two that can go wrong.
+
+## 8. The one P3 thing I stopped on
+
+§24 P3 wants the pentest code run **as a plain traffic source** against `127.0.0.1:8088`, and the
+gate is "≥ 80% of attack steps detected, by request ID". I did not run it, and this is the
+judgement call I want checked:
+
+Running `agent.py` imports `memory.py`, which opens the pentest ChromaDB at import time, and
+CLAUDE.md says **"Never open or point anything at `agent_memory/`."** It can be run with the memory
+directory pointed elsewhere — that is what the S0 gate command did — but that is my reading of a
+rule written to be absolute, on an action that is also the single most consequential one left
+(it produces P2's and P3's missing truth). So it is yours.
+
+If you say go, the sequence is: point the pentest memory and output directories at a scratch path,
+run one non-destructive scan against the staging WAF with the generator running concurrently, then
+score by request id. Everything needed for that is built — `staging/attack.sh` shows the labelling
+pattern, `scripts/measure_p1.py` shows the scoring, and §19's contract with the
+FakePentestResponder is tested on all four outcomes.
