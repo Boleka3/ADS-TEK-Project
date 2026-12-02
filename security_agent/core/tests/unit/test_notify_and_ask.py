@@ -460,3 +460,67 @@ def test_one_forbidden_language_list_is_shared() -> None:
         "the Ask panel must not define its own safety-claim pattern; it imports check_language"
     )
 
+
+
+# --- the guard must not break its own rule ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "model_answer,label",
+    [
+        ({"answer": "nothing found", "cited_ids": [], "no_record": True}, "clean no-record"),
+        ({"answer": "The host is safe.", "cited_ids": [], "no_record": True}, "replaced wording"),
+        ({"answer": "No threats were seen at all.", "cited_ids": [], "no_record": False},
+         "replaced, model did not self-report"),
+        ({"answer": "Everything looks clean.", "cited_ids": [], "no_record": True},
+         "replaced, 'looks clean'"),
+    ],
+)
+def test_whatever_is_delivered_passes_the_safety_detector(model_answer, label) -> None:
+    """The property, not the wording: ANY text this panel hands to a person must pass the shared
+    detector. Stated this way because the exception kept being the guard itself.
+
+    MEASURED, and it broke a pass/fail integrity bar: the replacement note used to read
+    "...was replaced: calls something safe/secure/clean/benign: 'is safe'. A search says what we
+    have, never that the world is safe." The guard had worked -- it caught the model and replaced
+    the answer -- and then wrote the forbidden phrase into the delivered text twice, once quoting
+    the model and once restating the rule. A detector cannot tell a quoted phrase from an asserted
+    one, and neither can anything downstream that scans delivered answers. "0 delivered answers
+    claiming safety" was being broken by the mechanism that enforces it.
+
+    This is the second time the guard tripped itself; the first was the disclaimer. Hence a
+    parametrized property over every path that produces delivered text, rather than another
+    one-off check.
+    """
+    from security_agent.core.reporting.tiers import check_language
+
+    panel = _panel(_script(model_answer))
+    answer = panel.ask("has any user's password been exposed in the logs?")
+    if answer.rejected:
+        return  # a refusal is not delivered; its reason may quote the wording it refuses
+    assert check_language(answer.text) == [], f"{label}: the delivered answer trips the detector"
+
+
+def test_the_replaced_wording_is_kept_in_the_ledger_not_in_the_answer(tmp_path: Path) -> None:
+    """Keeping the delivered text clean must not lose the evidence: a reviewer needs to know what
+    the model first wrote, and the ledger is where they look."""
+    conn = store.connect(":memory:", journal_mode="memory")
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.ensure_schema()
+
+    panel = _panel(
+        _script({"answer": "The host is safe.", "cited_ids": [], "no_record": True}),
+        ledger=ledger,
+    )
+    answer = panel.ask("is anything wrong?")
+
+    assert answer.unsafe_wording, "the offending wording must be recorded on the answer"
+    assert "is safe" not in answer.text, "and must NOT be quoted back in the delivered text"
+    assert "in the ledger" in answer.text, "the answer should say where it went"
+
+    details = json.loads(
+        conn.execute(
+            "SELECT details FROM ledger WHERE action = 'ask' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()["details"]
+    )
+    assert details["unsafe_wording_replaced"], details

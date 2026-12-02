@@ -290,10 +290,25 @@ class AskPanel:
             # wording is still recorded in the ledger.
             answer.unsafe_wording = claims_safety
             answer.no_record = True
+            # The note does NOT quote the wording it replaced, and does not restate the rule using
+            # the words the rule forbids.
+            #
+            # MEASURED, and it failed a pass/fail integrity bar: this note used to append
+            # "...was replaced: calls something safe/secure/clean/benign: 'is safe'. A search says
+            # what we have, never that the world is safe." The guard had worked -- it caught the
+            # model and replaced the answer -- and then put `is safe` into the delivered text
+            # twice, once as a quotation and once in its own sentence. A detector cannot tell a
+            # quoted phrase from an asserted one, and nor can anything downstream that scans
+            # delivered answers, so the bar "0 delivered answers claiming safety" was broken by
+            # the mechanism that enforces it.
+            #
+            # A guard that needs exempting from its own rule is a guard with a hole, so the
+            # delivered text is kept clean and the exact wording goes to the ledger
+            # (`unsafe_wording`), which is where a reviewer looks and a reader does not.
             answer.text = no_record_phrasing(question) + (
-                "\n\n(The model's own wording claimed safety from an absence and was replaced: "
-                + "; ".join(claims_safety[:2])
-                + ". A search says what we have, never that the world is safe.)"
+                "\n\n(The model's first wording asserted something about security that a record "
+                "search cannot support, and was replaced with this. What it wrote is in the "
+                "ledger.)"
             )
             self._record(answer)
             return answer
