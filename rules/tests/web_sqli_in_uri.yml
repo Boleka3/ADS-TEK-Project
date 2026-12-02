@@ -1,0 +1,36 @@
+rule: web_sqli_in_uri.yml
+must_match:
+  - name: UNION SELECT in the query string
+    event:
+      url_query: "id=1 UNION SELECT NULL,NULL--"
+  - name: percent-encoded UNION SELECT, seen via the decoded column
+    event:
+      url_query: "id=1%20UNION%20SELECT%20NULL"
+      decoded: "id=1 UNION SELECT NULL"
+  - name: boolean bypass in a POST body
+    event:
+      method: POST
+      url_path: /rest/user/login
+      request_body: '{"email":"a@b.c","comment":"x'' OR 1=1--"}'
+  - name: time-based blind injection
+    event:
+      url_query: "id=1 AND SLEEP(5)"
+  - name: information_schema enumeration
+    event:
+      url_query: "t=information_schema.tables"
+must_not_match:
+  - name: a benign search for the word union
+    event:
+      url_query: "q=union+of+concerned+scientists"
+  - name: a product page
+    event:
+      url_path: /rest/products/42
+  - name: a benign login with no payload
+    event:
+      method: POST
+      url_path: /rest/user/login
+      request_body: '{"email":"admin@juice-sh.op","password":"***"}'
+      status_code: 401
+  - name: the word select on its own is not an injection
+    event:
+      url_query: "sort=select"

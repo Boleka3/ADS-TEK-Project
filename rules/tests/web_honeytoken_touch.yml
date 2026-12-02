@@ -1,0 +1,28 @@
+rule: web_honeytoken_touch.yml
+must_match:
+  - name: login attempt against the honey account
+    event:
+      method: POST
+      url_path: /rest/user/login
+      request_body: '{"email":"db_backup_admin@juice-sh.op","password":"***"}'
+  - name: the second honey account
+    event:
+      url_query: "email=svc_reporting@juice-sh.op"
+  - name: the honey API key
+    event:
+      url_query: "key=ADSTEK-HONEY-AKIA0000000000000000"
+  - name: the honey endpoint
+    event:
+      url_path: /api/v1/internal/db-backup
+must_not_match:
+  - name: a real account
+    event:
+      method: POST
+      url_path: /rest/user/login
+      request_body: '{"email":"admin@juice-sh.op","password":"***"}'
+  - name: a normal endpoint
+    event:
+      url_path: /rest/products/search
+  - name: a similar but different address
+    event:
+      url_query: "email=db_backup@juice-sh.op"

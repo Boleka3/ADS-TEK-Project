@@ -1,0 +1,32 @@
+title: Honeytoken touched
+id: 7a1c6e2b-4d58-4f31-9f0a-1b2c3d4e5f07
+status: experimental
+description: |
+    L0 (BUILD-SPEC §11). Each honeytoken is planted in exactly ONE known place and is recorded in
+    the inventory at `config/honeytokens.yaml`. Nothing legitimate reaches one, so any touch is
+    malicious by design and needs no baseline, no threshold and no model.
+
+    The values here MUST stay in step with that inventory; `test_honeytokens.py` fails if they
+    drift apart, because a honeytoken missing from this rule is a trap that catches nothing.
+
+    Visible only because the staging WAF audits every request WITH ITS BODY (audit part C): a
+    login attempt against a honey account is a POST body, which no URL rule would ever see.
+author: ADS-TEK Security Agent
+date: 2026-12-02
+logsource:
+    category: webserver
+detection:
+    keywords:
+        - 'db_backup_admin@juice-sh.op'
+        - 'svc_reporting@juice-sh.op'
+        - 'ADSTEK-HONEY-AKIA0000000000000000'
+        - '/api/v1/internal/db-backup'
+        - 'adstek_honey_session'
+    condition: keywords
+falsepositives:
+    - None by design. A hit here is either an attacker or one of us testing the trap; the test
+      run is recorded in the honeytoken inventory so it can be told apart.
+level: critical
+tags:
+    - attack.credential-access
+    - attack.t1078

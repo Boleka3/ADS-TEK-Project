@@ -1,0 +1,25 @@
+rule: web_path_traversal.yml
+must_match:
+  - name: classic dot-dot-slash
+    event:
+      url_query: "x=../../../../etc/passwd"
+  - name: single-encoded traversal
+    event:
+      url_query: "x=..%2f..%2fetc%2fpasswd"
+  - name: double-encoded traversal, seen via the decoded column
+    event:
+      url_query: "x=..%252f..%252fetc"
+      decoded: "x=../../etc"
+  - name: absolute sensitive path
+    event:
+      url_query: "file=/etc/shadow"
+must_not_match:
+  - name: a relative redirect that is not traversal
+    event:
+      url_query: "redirect=/account/orders"
+  - name: a version string with dots
+    event:
+      url_query: "v=1.2.3"
+  - name: a benign file parameter
+    event:
+      url_query: "file=invoice-2026.pdf"

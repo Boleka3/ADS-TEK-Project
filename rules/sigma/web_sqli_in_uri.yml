@@ -1,0 +1,33 @@
+title: SQL injection strings in the URI or decoded request
+id: 7a1c6e2b-4d58-4f31-9f0a-1b2c3d4e5f01
+status: experimental
+description: |
+    SQL injection payloads in the query string or the decoded request text. Written for our own
+    schema; the field names follow SigmaHQ's webserver category so the pipeline maps them.
+    Keywords match `search_text`, which holds the raw line AND the decoded text, so a
+    percent-encoded payload is caught by the same rule.
+author: ADS-TEK Security Agent
+date: 2026-12-02
+logsource:
+    category: webserver
+detection:
+    keywords:
+        - 'UNION SELECT'
+        - 'UNION ALL SELECT'
+        - 'information_schema'
+        - ' OR 1=1'
+        - "' OR '1'='1"
+        - 'SLEEP('
+        - 'BENCHMARK('
+        - 'WAITFOR DELAY'
+        - 'pg_sleep'
+        - 'EXTRACTVALUE('
+        - 'UPDATEXML('
+        - 'xp_cmdshell'
+    condition: keywords
+falsepositives:
+    - A documentation page or a search box that legitimately discusses SQL.
+level: high
+tags:
+    - attack.initial-access
+    - attack.t1190

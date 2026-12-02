@@ -1,0 +1,29 @@
+title: Command injection attempt
+id: 7a1c6e2b-4d58-4f31-9f0a-1b2c3d4e5f04
+status: experimental
+description: Shell metacharacters followed by a command, in the query string or decoded text.
+author: ADS-TEK Security Agent
+date: 2026-12-02
+logsource:
+    category: webserver
+detection:
+    keywords:
+        - ';cat /etc/'
+        - '|cat /etc/'
+        - '`cat /etc/'
+        - '$(cat /etc/'
+        - ';id;'
+        - '&&whoami'
+        - ';whoami'
+        - '|whoami'
+        - 'nc -e /bin/sh'
+        - '/bin/bash -i'
+        - 'curl http'
+        - 'wget http'
+    condition: keywords
+falsepositives:
+    - A page about shell scripting.
+level: critical
+tags:
+    - attack.execution
+    - attack.t1059

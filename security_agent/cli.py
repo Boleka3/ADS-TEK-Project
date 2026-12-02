@@ -178,6 +178,100 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _cmd_detect(args: argparse.Namespace) -> int:
+    """One detection pass (§11, §24 P1)."""
+    from datetime import datetime, timezone
+
+    from security_agent.capabilities.soc.detection.engine import DetectionEngine
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    rules_dir = args.rules_dir or (config.root / "rules" / "sigma")
+    if not rules_dir.is_dir():
+        print(f"no rules directory at {rules_dir}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}; run `security-agent ingest` first", file=sys.stderr)
+        return 1
+
+    conn = store.connect(
+        db_path,
+        journal_mode=config.get("store.journal_mode", default="wal"),
+        busy_timeout_ms=config.get("store.busy_timeout_ms", default=5000),
+    )
+    ledger = Ledger(conn, head_path=config.path("ledger.head_hash_file"))
+
+    def clock() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
+    try:
+        ledger.ensure_schema()
+        engine = DetectionEngine(conn, ledger, rules_dir=rules_dir, clock=clock)
+        engine.ensure_schema()
+        result = engine.run_once(full=args.full)
+
+        print(f"rules: {result.rules_loaded} loaded, {len(result.broken)} broken")
+        for broken in result.broken:
+            print(f"    BROKEN {broken.source_path.name}: {broken.reason}", file=sys.stderr)
+
+        if result.events_seen == 0:
+            print(
+                "events: 0 new — nothing to examine. A coverage statement, not an all-clear."
+            )
+        else:
+            print(f"events: {result.events_seen} examined")
+
+        if result.alerts:
+            severities = ", ".join(
+                f"{n} {sev}" for sev, n in sorted(result.by_severity.items())
+            )
+            print(f"alerts: {len(result.alerts)} ({severities}); {result.new_alerts} new")
+        elif result.events_seen:
+            print("alerts: 0 — empty, not benign: these rules cover what they cover")
+
+        if result.correlations:
+            kinds = ", ".join(sorted({c.kind for c in result.correlations}))
+            print(f"L2: {len(result.correlations)} correlation(s) — {kinds}")
+        else:
+            print("L2: 0 correlations")
+
+        if result.baseline_deviations:
+            print(f"L3: {len(result.baseline_deviations)} endpoint(s) above their benign baseline")
+            for dev in result.baseline_deviations[:5]:
+                print(f"    {dev.title}")
+        if result.baseline_gaps:
+            print(
+                f"L3: {len(result.baseline_gaps)} endpoint(s) have no usable baseline — "
+                "a coverage gap, not a clean result"
+            )
+
+        if result.suppressed:
+            print(
+                f"suppressed: {len(result.suppressed)} by the allow-list "
+                "(stored with the entry that caused each one, never dropped)"
+            )
+
+        unreviewed = engine.allow.unreviewed()
+        if unreviewed:
+            print(
+                f"allow-list: {len(unreviewed)} entr{'y' if len(unreviewed) == 1 else 'ies'} "
+                "awaiting review (I10)"
+            )
+
+        return 1 if result.broken else 0
+    except sqlite3.Error as exc:
+        print(f"database error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="security-agent",
@@ -220,6 +314,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="report a source silent when its last event is older than this (default: 60)",
     )
     ingest.set_defaults(func=_cmd_ingest)
+
+    detect = add(
+        "detect",
+        "run one detection pass (L0 honeytokens + L1 Sigma and CRS) over the events that arrived "
+        "since the last pass; alerts and allow-list suppressions are both stored",
+    )
+    detect.add_argument(
+        "--full",
+        action="store_true",
+        help="examine every event, not only those newer than the last pass",
+    )
+    detect.add_argument(
+        "--rules-dir",
+        type=Path,
+        default=None,
+        help="folder of Sigma rules (default: ./rules/sigma)",
+    )
+    detect.set_defaults(func=_cmd_detect)
 
     add(
         "verify-ledger",

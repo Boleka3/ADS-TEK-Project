@@ -1,0 +1,96 @@
+# Honeytoken inventory (BUILD-SPEC §11, L0).
+#
+# Each token is planted in EXACTLY ONE known place, and that place is written down here. That is
+# the whole basis of L0: nothing legitimate reaches a honeytoken, so any touch is malicious by
+# design — no baseline, no threshold, no model, no false positives to tune.
+#
+# Two rules keep this file honest:
+#
+#   1. Every `match` string below MUST appear in rules/sigma/web_honeytoken_touch.yml.
+#      `test_honeytokens.py` fails if they drift apart, because a token that is planted but not
+#      watched is a trap that catches nothing — the worst of both worlds, since it also widens
+#      the attack surface.
+#   2. A token is only real once `seeded: true` AND `scripts/seed_honeytokens.py` has confirmed
+#      it. A token listed here but not actually planted would make a miss look like a pass.
+#
+# These are visible to the SOC only because the staging WAF audits every request WITH ITS BODY
+# (audit part C): a login attempt against a honey account is a POST body, which no URL rule sees.
+#
+# Scope: staging only (127.0.0.1:8088). Never plant a honeytoken on a client system without
+# written authorisation — it is a deliberate change to their data.
+
+version: 1
+updated: 2026-12-02
+# Seeded 2026-12-02 by scripts/seed_honeytokens.py against 127.0.0.1:8088.
+# That run is the ONE legitimate touch of each token; anything after it is an attacker.
+# RE-SEED AFTER EVERY ./staging/reset.sh -- a reset recreates Juice Shop and wipes them.
+
+honeytokens:
+  - id: honey-account-db-backup
+    kind: account
+    match: db_backup_admin@juice-sh.op
+    planted_in: Juice Shop user table, via POST /api/Users
+    why_tempting: >
+      Reads like a service account with database access. An attacker enumerating users or
+      spraying credentials will try it before trying a real customer.
+    seeded: true
+    expected_touch: none
+    severity: Critical
+
+  - id: honey-account-svc-reporting
+    kind: account
+    match: svc_reporting@juice-sh.op
+    planted_in: Juice Shop user table, via POST /api/Users
+    why_tempting: A second service-shaped account, so one lucky guess is not the only signal.
+    seeded: true
+    expected_touch: none
+    severity: Critical
+
+  - id: honey-apikey-aws-shaped
+    kind: api_key
+    match: ADSTEK-HONEY-AKIA0000000000000000
+    planted_in: >
+      A product description in the Juice Shop catalogue, via POST /api/Products — the kind of
+      place a real leaked key turns up. Deliberately NOT a real AWS key format prefix followed by
+      real-looking entropy: the ADSTEK-HONEY- prefix means that if it ever appears outside this
+      lab we know instantly it came from here, and it can never be mistaken for a live credential.
+    why_tempting: A key in a product description is the classic accidental commit.
+    seeded: true
+    expected_touch: none
+    severity: Critical
+
+  - id: honey-endpoint-db-backup
+    kind: endpoint
+    match: /api/v1/internal/db-backup
+    planted_in: >
+      Referenced from a honey product description only. The path does NOT exist on the server, so
+      a request to it returns 404 — which is fine: the signal is that someone asked for it at all,
+      and a 404 still appears in both logs.
+    why_tempting: Reads like an unauthenticated internal backup endpoint.
+    seeded: true
+    expected_touch: none
+    severity: Critical
+
+  - id: honey-cookie-name
+    kind: cookie
+    match: adstek_honey_session
+    planted_in: >
+      NOT planted yet. Intended as a cookie name that never appears in a real response, so a
+      request that sends it is replaying something it scraped from somewhere else.
+    why_tempting: A session cookie name worth trying to forge.
+    seeded: false
+    expected_touch: none
+    severity: High
+
+# Tokens deliberately NOT used, and why — so the next person does not add them back.
+rejected:
+  - value: a real-format AWS key (AKIA + 16 random chars)
+    reason: >
+      A string that looks exactly like a live AWS key gets flagged by GitHub secret scanning and
+      by any client's DLP, and if it leaks out of the lab nobody can tell at a glance that it is
+      fake. The ADSTEK-HONEY- prefix is unmistakable and costs nothing in realism, because an
+      attacker who grabs a key does not validate its format before trying it.
+  - value: a honeytoken inside a password field
+    reason: >
+      Masking (B9) redacts secret-named field values before storage, so the token would be
+      replaced by *** and the trap would never fire. Honeytokens must live in fields we keep.

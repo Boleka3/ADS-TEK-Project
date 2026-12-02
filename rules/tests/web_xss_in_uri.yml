@@ -1,0 +1,30 @@
+rule: web_xss_in_uri.yml
+must_match:
+  - name: script tag in the query string
+    event:
+      url_query: "q=<script>alert(1)</script>"
+  - name: encoded script tag, seen via the decoded column
+    event:
+      url_query: "q=%3Cscript%3Ealert%281%29%3C%2Fscript%3E"
+      decoded: "q=<script>alert(1)</script>"
+  - name: event-handler attribute
+    event:
+      url_query: "name=x onerror=alert(1)"
+  - name: cookie theft
+    event:
+      url_query: "r=document.cookie"
+  - name: svg payload in a body
+    event:
+      method: POST
+      url_path: /api/Feedbacks
+      request_body: '{"comment":"<svg onload=alert(1)>"}'
+must_not_match:
+  - name: a benign search
+    event:
+      url_query: "q=javascript+tutorial"
+  - name: a static asset
+    event:
+      url_path: /main.js
+  - name: the word script in a path is not a payload
+    event:
+      url_path: /assets/scripts/app.js

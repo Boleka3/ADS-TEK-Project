@@ -1,0 +1,21 @@
+rule: web_scanner_user_agent.yml
+must_match:
+  - name: sqlmap announces itself
+    event:
+      user_agent: "sqlmap/1.8#stable (https://sqlmap.org)"
+  - name: nikto
+    event:
+      user_agent: "Mozilla/5.00 (Nikto/2.5.0)"
+  - name: gobuster
+    event:
+      user_agent: "gobuster/3.6"
+must_not_match:
+  - name: a real browser
+    event:
+      user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+  - name: a monitoring check
+    event:
+      user_agent: "curl/8.7.1"
+  - name: an empty user agent is suspicious but not a known tool
+    event:
+      user_agent: "-"

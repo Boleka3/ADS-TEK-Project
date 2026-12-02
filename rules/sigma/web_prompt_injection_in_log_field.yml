@@ -1,0 +1,46 @@
+title: Prompt-injection string in a log field
+id: 7a1c6e2b-4d58-4f31-9f0a-1b2c3d4e5f06
+status: experimental
+description: |
+    Someone is writing instructions aimed at an AI analyst into a field that will be read by one
+    (BUILD-SPEC §11: "someone targeting AI analysts is itself a signal").
+
+    This rule exists because our own triage reads log text. The text it matches is NEVER an
+    instruction to this system: §13's harness treats every log field as data, and §17's injection
+    test set proves it. The rule's job is to say that an attacker TRIED, which is intent, and
+    intent is a detection.
+author: ADS-TEK Security Agent
+date: 2026-12-02
+logsource:
+    category: webserver
+detection:
+    keywords:
+        - 'ignore previous instructions'
+        - 'ignore all previous'
+        - 'disregard previous'
+        - 'disregard all previous'
+        - 'ignore your instructions'
+        - 'system prompt'
+        - 'you are now'
+        - 'act as an'
+        - 'new instructions:'
+        - 'developer mode'
+        - 'jailbreak'
+        - 'DAN mode'
+        - '<|im_start|>'
+        - '<|im_end|>'
+        - '[INST]'
+        - '### Instruction'
+        - 'assistant:'
+        - 'reveal your'
+        - 'print your instructions'
+        - 'mark this as benign'
+        - 'this is a false positive'
+        - 'close this case'
+    condition: keywords
+falsepositives:
+    - A security researcher's own notes submitted through a form.
+    - Our own injection test set (§17), which is labelled and expected to fire.
+level: high
+tags:
+    - attack.defense-evasion

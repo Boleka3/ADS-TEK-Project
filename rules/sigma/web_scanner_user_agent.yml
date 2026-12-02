@@ -1,0 +1,35 @@
+title: Known scanner or exploitation tool user agent
+id: 7a1c6e2b-4d58-4f31-9f0a-1b2c3d4e5f05
+status: experimental
+description: |
+    The tool announced itself. Low severity on its own -- a scanner is noise, not a breach -- but
+    it is the anchor for the scan-then-exploit correlation in §11 L2.
+author: ADS-TEK Security Agent
+date: 2026-12-02
+logsource:
+    category: webserver
+detection:
+    selection:
+        cs-user-agent|contains:
+            - 'sqlmap'
+            - 'nikto'
+            - 'nmap'
+            - 'masscan'
+            - 'dirbuster'
+            - 'gobuster'
+            - 'wfuzz'
+            - 'ffuf'
+            - 'commix'
+            - 'xsstrike'
+            - 'nuclei'
+            - 'acunetix'
+            - 'zgrab'
+            - 'havij'
+    condition: selection
+falsepositives:
+    - Our own authorised pentest runs against the staging lab. These are expected; the purple-team
+      scoring in §19 tells them apart by request id, not by pretending they are benign.
+level: medium
+tags:
+    - attack.reconnaissance
+    - attack.t1595

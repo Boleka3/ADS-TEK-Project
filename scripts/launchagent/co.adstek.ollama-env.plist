@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Make Ollama's context settings survive a RE-LOGIN, not just a service restart.
+
+  BUILD-SPEC §24 (P0) asks for `launchctl setenv OLLAMA_CONTEXT_LENGTH 32768` and
+  `OLLAMA_NUM_PARALLEL 1`. §26 asks that the setting survive `brew services restart` AND a
+  re-login. The restart is verified. A re-login is NOT survived by `launchctl setenv` alone: it
+  sets the variable in the current user's launchd session, which is torn down at logout.
+
+  Homebrew regenerates ~/Library/LaunchAgents/sh.brew.ollama.plist from the formula, so editing
+  that file is not durable either. This agent runs `launchctl setenv` once at login instead, and
+  survives Homebrew upgrades because it is a separate file.
+
+  NOT INSTALLED. Install it only if you want it (one command, reversible):
+
+      cp scripts/launchagent/co.adstek.ollama-env.plist ~/Library/LaunchAgents/
+      launchctl load  ~/Library/LaunchAgents/co.adstek.ollama-env.plist
+      brew services restart ollama
+
+  Remove it with:
+
+      launchctl unload ~/Library/LaunchAgents/co.adstek.ollama-env.plist
+      rm ~/Library/LaunchAgents/co.adstek.ollama-env.plist
+
+  Correctness does NOT depend on this. The model gateway (§15, P2) sends `num_ctx` on every call,
+  so the env var is a safety net for anything that calls Ollama without it — including the pentest
+  code, which until Combine calls Ollama directly.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>co.adstek.ollama-env</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>launchctl setenv OLLAMA_CONTEXT_LENGTH 32768; launchctl setenv OLLAMA_NUM_PARALLEL 1</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
