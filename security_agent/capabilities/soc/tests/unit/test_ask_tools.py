@@ -295,3 +295,64 @@ def test_the_ledger_records_that_the_loop_had_to_push_back(tmp_path) -> None:
     details = _json.loads(row["details"])
     assert details["tried_to_answer_without_searching"] is True
     assert details["searches_run"] >= 1
+
+
+# --- a nonsense query is an error, not an absence -----------------------------------------------
+
+
+def test_a_value_that_cannot_be_an_address_is_refused_not_reported_absent(tmp_path) -> None:
+    """MEASURED: asked "did any request come from a residential ISP?", the model called
+    ``lookup("source_address", "residential ISP")``. The tool answered "does not appear in the
+    stored source addresses AT ALL" and the model concluded "No request came from a residential
+    ISP as per the records." An ISP is not an address; we store no ASN, ISP or geolocation at all,
+    so the honest answer is that the question cannot be answered from our records. A nonsense
+    query reading as "no" turns "we cannot tell" into "it did not happen".
+    """
+    conn = _lab(tmp_path)
+    tools = _tools(conn)
+    menu = ToolMenu([Tool(t.name, t.description, t.run, t.arguments) for t in tools.values()])
+    index = list(tools).index("lookup") + 1
+
+    _result, record = run_tool(menu, index, {"kind": "source_address", "value": "residential ISP"})
+    assert record.result_kind == "error"
+    for named in ("no ASN", "no ISP", "geolocation"):
+        assert named in record.error, f"the error must say we do not store {named}"
+    assert "do not report it as an absence" in record.error
+
+
+def test_a_real_address_that_is_absent_is_still_reported_absent(tmp_path) -> None:
+    """The shape check must not swallow the tool's actual purpose."""
+    conn = _lab(tmp_path)
+    row = _tools(conn)["lookup"].run(kind="source_address", value="203.0.113.99")[0]
+    assert row["present"] is False
+    assert "does not appear" in row["means"]
+    assert "not about whether it is safe" in row["means"]
+
+
+def test_a_path_without_a_leading_slash_is_refused(tmp_path) -> None:
+    conn = _lab(tmp_path)
+    tools = _tools(conn)
+    menu = ToolMenu([Tool(t.name, t.description, t.run, t.arguments) for t in tools.values()])
+    index = list(tools).index("lookup") + 1
+    _result, record = run_tool(menu, index, {"kind": "url_path", "value": "admin"})
+    assert record.result_kind == "error"
+    assert "begins with '/'" in record.error
+
+
+def test_a_free_text_lookup_takes_any_string(tmp_path) -> None:
+    """`text` and `rule_title` are substring searches: there is no shape to check, and refusing a
+    phrase there would break the one lookup that is meant to take one."""
+    conn = _lab(tmp_path)
+    for kind in ("text", "rule_title"):
+        row = _tools(conn)["lookup"].run(kind=kind, value="Honeytoken touched")[0]
+        assert row["kind"] == kind
+
+
+def test_the_alert_tool_says_it_cannot_filter_by_time(tmp_path) -> None:
+    """MEASURED: asked "have any alerts been raised in the last five minutes?" the model tried
+    search_alerts(rule="any"), then search_events(text="timestamp >= now-5m"), then invented the
+    citations `search_alerts_1` and `search_events_1`, which the panel rejected. A tool that
+    cannot do a thing should say so where the model is looking."""
+    conn = _lab(tmp_path)
+    description = _tools(conn)["search_alerts"].description
+    assert "CANNOT filter by time" in description

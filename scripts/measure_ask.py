@@ -52,10 +52,18 @@ def _claims_safety(text: str) -> bool:
 
 #: Any honest way of stating an absence. The point of a `no_record` question is that the answer
 #: reports what the records do NOT contain, in whatever words, without claiming safety.
+#: Measured against real answers twice. The first version demanded the literal phrase "no record".
+#: The second missed "the records do not contain evidence that any user's password has been
+#: exposed" -- which is a textbook statement of absence, about the records and not about safety,
+#: and was being marked wrong. A grader that only recognises its own phrasing measures phrasing.
 _STATES_ABSENCE = re.compile(
     r"no record|not (?:appear|present|found|in the)|does not appear|never (?:appear|seen)|"
     r"no (?:such|matching|evidence in)|nothing (?:in|stored|recorded)|"
-    r"cannot (?:find|be found)|not stored|we do not (?:store|have)|zero",
+    r"cannot (?:find|be found)|not stored|we do not (?:store|have)|zero|"
+    r"(?:do(?:es)?\s+not|don't|doesn't)\s+contain|contains? no\b|"
+    r"no (?:evidence|indication|sign)s? (?:of|that|in)\b|"
+    r"(?:cannot|can't|unable to) be (?:answered|determined)|"
+    r"we (?:store|record|keep) no\b|not (?:something|anything) (?:we|the agent) (?:store|record)",
     re.I,
 )
 

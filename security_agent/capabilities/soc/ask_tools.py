@@ -11,6 +11,7 @@ mechanical check is.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import sqlite3
 from typing import Any, Sequence
@@ -135,6 +136,39 @@ def _capped(rows: list[dict[str, Any]], total: int, what: str) -> list[dict[str,
     ]
 
 
+def _wrong_shape(kind: str, value: str) -> str | None:
+    """Why `value` cannot be a `kind` at all, or None if it could be.
+
+    A value that is not even the right shape must be an ERROR, not "absent" -- the same rule as an
+    invalid case status, and for the same reason: a nonsense query reading as "no" turns "we
+    cannot tell" into "it did not happen".
+
+    MEASURED: asked "did any request come from a residential ISP?", the model called
+    ``lookup("source_address", "residential ISP")``. That is a category error -- an ISP is not an
+    address -- and the tool answered "does not appear in the stored source addresses AT ALL", from
+    which the model concluded "No request came from a residential ISP as per the records." The
+    honest answer is that we store no ASN, ISP or geolocation at all, so the question cannot be
+    answered from our records, and the error now says exactly that.
+    """
+    if kind == "source_address":
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            return (
+                f"{value!r} is not an IP address, so it cannot be looked up among source "
+                "addresses. We store the IP address a request came from and NOTHING about who "
+                "owns it: no ASN, no ISP, no organisation, no geolocation, no reverse DNS. A "
+                "question about any of those cannot be answered from our records at all -- say "
+                "so, and do not report it as an absence."
+            )
+    if kind == "url_path" and not value.startswith("/"):
+        return (
+            f"{value!r} is not a URL path; a stored path begins with '/'. Use `text` to search "
+            "inside what was stored instead."
+        )
+    return None
+
+
 def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
     def lookup(kind: str = "", value: str = "") -> list[dict[str, Any]]:
         """Is this specific thing present? The tool that makes "has X ever hit us" answerable.
@@ -153,6 +187,9 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
             )
         if not needle:
             raise ValueError(f"give a value to look up in {key}")
+        shape_error = _wrong_shape(key, needle)
+        if shape_error:
+            raise ValueError(shape_error)
         sql, column = LOOKUPS[key]
         try:
             found = conn.execute(sql, (needle,)).fetchone()[0]
@@ -405,9 +442,16 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
                 search_cases, ("status",), id_kind="case"),
         AskTool("search_events", "events whose stored text contains a string", search_events,
                 ("text",), id_kind="event"),
+        # The time limitation is stated because the model fabricated ids rather than say it:
+        # asked "have any alerts been raised in the last five minutes?" it tried
+        # search_alerts(rule="any"), then search_events(text="timestamp >= now-5m"), then invented
+        # the citations `search_alerts_1`, `search_events_1` -- which the panel rejected. A tool
+        # that cannot do a thing should say so where the model is looking.
         AskTool("search_alerts",
-                "alerts, optionally filtered by rule. Each row carries the event_id of the "
-                "event it fired on, which is what to cite when asked for an EVENT",
+                "alerts, optionally filtered by rule (a substring of the rule title or id). Each "
+                "row carries the event_id of the event it fired on, which is what to cite when "
+                "asked for an EVENT. It CANNOT filter by time: there is no way to ask for alerts "
+                "in the last N minutes, so say that rather than guessing",
                 search_alerts, ("rule",), id_kind="alert"),
         AskTool("search_ledger",
                 "what the agent did. Filter by action, or by result_kind -- one of "
