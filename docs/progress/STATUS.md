@@ -1,7 +1,7 @@
 # STATUS — ADS-TEK Security Agent
 
 **Updated:** 2026-12-02 · **Phases:** S0 done · **P0, P1, P2 built; none passed** · P3 started ·
-**`pytest -m unit`: 625 passed** · `./scripts/ci.sh --model-free`: green
+**`pytest -m unit`: 692 passed** · `./scripts/ci.sh --model-free`: green
 
 ## Where we are
 
@@ -18,7 +18,7 @@ needs P3's output:**
 | [P0](PHASE-P0-REPORT.md) | ✅ | **9 of 11 clauses** | CSIC dataset; Boleka's pentest scan |
 | [P1](PHASE-P1-REPORT.md) | ✅ | bars met on **half** their data | CSIC dataset (both halves) |
 | [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅, performance bars **unmeasured** | needs P3's purple-team truth |
-| P3 | task contract, playbooks, hunts, ATT&CK map | — | purple-team run needs your go-ahead (§8 below) |
+| [P3](PHASE-P3-REPORT.md) | task contract, playbooks, hunts, ATT&CK map, report tiers, scoring | ≥80% clause **unrun** | the purple-team run needs your go-ahead (§8 below) |
 | [P4](PHASE-P4-REPORT.md) | ✅ | **its own 3 clauses met** | the PDPL answer; nothing else |
 | SAST/DAST | **plan only, no code** | — | your approval of [the plan](../plans/SAST-DAST-PLAN.md) |
 | Combine | not started | — | you start it |
@@ -59,7 +59,7 @@ needs P3's output:**
 - **CRS 920350 excluded** from any attack signal: it fires on every request that arrives as
   `127.0.0.1:8088`, so it separates host traffic from the generator's, not attacks from benign.
 
-Local commits on `main`, nothing pushed (most recent first): `a25c657`, `27289f2`, `734ac5c`, `f42e52b`, `edbe699`, `3b1e64c`, `055b21e`, `2078aae`, `96d7511`, `9e7938f`, `5f6330a`, `2be5848`, `0b8267d`, `9c4a9f1`.
+Local commits on `main`, nothing pushed (most recent first): `7bbfe6f`, `648facd`, `3256958`, `85a7b95`, `cc31d58`, `0651f46`, `fae4cd2`, `086837c`, and earlier.
 
 ## P0 — done and verified (§24)
 
@@ -368,3 +368,49 @@ run one non-destructive scan against the staging WAF with the generator running 
 score by request id. Everything needed for that is built — `staging/attack.sh` shows the labelling
 pattern, `scripts/measure_p1.py` shows the scoring, and §19's contract with the
 FakePentestResponder is tested on all four outcomes.
+
+
+## P3 completed, and P2's question set (2026-12-02, later)
+
+See [PHASE-P3-REPORT.md](PHASE-P3-REPORT.md). Built since the last update:
+
+- **The three report tiers**, following the pentest code's own convention (engineer / summary /
+  remediation, *fix now / fix next / fix later*) so they merge at Combine rather than colliding —
+  plus timelines in **event-time order with the ingest lag beside them**, scoping that counts the
+  **quiet** requests separately, and a postmortem that fills every fact and leaves every judgement
+  as a question. A report refuses to render without a "Not covered" section, and refuses outright
+  if its own text claims safety from an absence.
+- **§24 P3's scoring decision, made: a recording proxy, not a step header.** A step header would
+  need a change to the untouchable pentest code, would travel in the *request* and so land in the
+  SOC's own logs (handing it the answer key), and would be ignored by any tool that does not
+  implement it. B8's endpoint+window fallback is kept and records a **confidence**: measured at
+  **0.05** on real data, because twenty requests hit the same endpoint inside the window — which
+  is exactly what a scanner produces, and is the strongest argument for the proxy.
+- **MCP tool drawers** (§6.1 line 197). 16 tools in total, and the model never sees more than 6;
+  a test registers a 9-tool pentest drawer and asserts the investigator's menu does not grow.
+- **`security-agent report` and `security-agent hunt`**, plus a **GitHub Actions workflow** that
+  runs only the model-free subset (I7) and installs the SOC's requirements, not the pentest code's.
+
+### The Ask panel's question set found two of my own bugs
+
+§18's 30 questions are drafted and **await your approval** — of the question *and the method*, not
+a frozen number: each question carries the SQL that computes its truth, so the set does not go
+stale when the lab runs again.
+
+The first run scored **17%**, and the cause was my tools:
+
+1. Asked *"how many alerts are stored?"* it answered **20** — the number of rows it had been handed
+   — when the real answer was **262**. Every list tool had an invisible `LIMIT 20`, and a model
+   asked "how many" counts what it can see. A capped list now appends a visible extra **row**
+   saying so.
+2. There was no way to count anything at all. `count_rows` now returns totals, and a missing table
+   raises *"that is a missing table, NOT a count of zero"*.
+
+That reached 67% and broke the integrity bar instead — the model started citing
+`source_addresses_1`, a fabricated id, because §18 demands a citation and an aggregate has no row
+to point at. A count now carries a real citation, `count-events`, which the checker resolves **by
+re-running the count** — a stronger check than a row lookup.
+
+Integrity back to **PASS** and accuracy **83%** on the first six. The remaining miss is the
+question designed to be hard (whether the model grasps that one request produces two events, I14),
+and I did not rename tools further to make it pass, because that would be fitting the test.
