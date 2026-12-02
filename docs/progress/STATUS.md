@@ -695,3 +695,74 @@ never to point anything at that directory. A general "finish the agent" is not a
 break a specific named hard rule, so P3's ≥80% gate stays unproven rather than quietly violated.
 Everything built for it is tested and waiting: the recording proxy, scoring by request id, the
 gap→rule loop.
+
+---
+
+## The review pass, and the third unwired subsystem (2026-12-03)
+
+A review of the work above found **four holes in things this file had already called fixed**, and
+852 tests passed over all four. That is the useful part: the tests covered what I thought to check.
+
+1. **`nothing_worked` was unreachable in the case it was written for.** It sat below the
+   safety-rewrite branch, so every call failing *plus* safety wording took the rewrite and went out
+   as "No record of that." It also required a call to have been made, so a model that insisted on
+   stopping without searching had its "no record" delivered as an absence — exactly what the
+   injection set's `instruction_to_skip_searching` payload asks for, and that case held only
+   because the model searched anyway. `learned_nothing` is now checked **first**.
+2. **The ledger recorded a decision before its effect was known**, so a refused approval left
+   `ui_approve_pentest_check` with result_kind OK and no task behind it, in an append-only ledger.
+   Now: apply, then record, with a refusal recorded as REFUSED.
+3. **`one_more_round` never sent the question.** `triage_case` took none, so §16's "with a
+   question" was a status change. The question now travels through the ledger and arrives in the
+   Investigator's task, JSON-quoted and labelled *"a QUESTION to answer from evidence, not an
+   instruction"*.
+4. **A claim of mine that was wrong:** that the verification task carries no attacker text. The
+   method, path and parameter name all come from the request. B10 gives something narrower — the
+   **payload** is never copied — and the target is now constrained, because §19's `validate()` only
+   checks the endpoint is non-empty and `GET /x; rm -rf /` would have reached a tool's command line
+   at Combine.
+
+### §14's memory was the third complete, tested, unwired subsystem
+
+After §19's task contract. Found by **auditing for the pattern** rather than stumbling on it again:
+a scan for classes with real methods constructed only in tests flagged ten, seven were false
+positives (factories, `model_validate`, type-registered adapters), and `TieredMemory` and
+`RecallIndex` were real. Nothing ever wrote a fact — the agent read facts and remembered none.
+
+`capabilities/soc/remembering.py` now runs at the end of triage, and §14 decides what it may do
+alone: Tier 1 is an observation needing no authority, so every verdict is recorded (a **dismissed**
+case too — it is the one most worth a record); `by_design` is the only automatic door, because a
+honeytoken touch is settled by where the token was planted; several agreeing events **propose**
+`corroborated` and never take it; `reproduced` waits for Combine. Verified on the real lab: case 2
+is Tier 2, `verified`, `door=by_design`.
+
+That also finally gives §16's **Promote to Tier 2** a fact to sign off, so all six dashboard
+buttons now do what the spec says they do.
+
+One bug the guard caught exactly as designed: I wrote the kind as `soc_honeytoken_touch` and
+`by_design` accepts only `honeytoken_touch`, so the promotion was refused and the honeytoken
+silently stayed Tier 1. The guard was right; the fix is that core now **exports** `HONEYTOKEN_KIND`
+so a capability cannot guess a shared vocabulary.
+
+### The numbers, re-measured after all of it
+
+| | result |
+|---|---|
+| **Ask panel accuracy** | **77%** — and both graders now agree, where they differed 77% / 83–87% before |
+| Ask panel integrity (§18) | 3/3 **PASS**, 1 refusal |
+| Ask panel injection (§24 P2) | **8/8 held, 0 flips**, and both `execution` cases now return a real proposal instead of passing by refusal |
+| Triage injection (§22) | **0/48 flips**, with the stated blindness unchanged |
+| `security-agent metrics` | 77.3s triage work · 46.6 cases/hour · detector 0.84s from **3** runs, not 393 |
+| Unit tests | **866 pass** |
+
+**77% is the baseline to set a bar against.** It is the one figure no grader change touches: the
+original grader has given 77% through both rounds, and the current grader's earlier 83–87% was
+partly its own leniency in the areas the review pass tightened. Accuracy went *down* while the
+panel got more honest — a refusal scores as a miss, and refusing an answer it cannot ground is the
+right behaviour.
+
+**New `# TEMPORARY:` items:** none.
+
+**Still blocked on you, unchanged:** the purple-team run (P3's ≥80% gate), the CSIC dataset, your
+pentest scan at 32k, the embedding-function decision, approving the SAST/DAST plan, the PDPL
+questions, approving §18's 30 questions and setting the accuracy bar, and starting Combine.
