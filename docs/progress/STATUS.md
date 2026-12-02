@@ -17,7 +17,7 @@ needs P3's output:**
 | S0 | ✅ | ✅ passed, signed off | — |
 | [P0](PHASE-P0-REPORT.md) | ✅ | **9 of 11 clauses** | CSIC dataset; Boleka's pentest scan |
 | [P1](PHASE-P1-REPORT.md) | ✅ | bars met on **half** their data | CSIC dataset (both halves) |
-| [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅, performance bars **unmeasured** | needs P3's purple-team truth |
+| [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅ · Ask panel **83–87%** · triage bar **unmeasurable here** | the triage bar needs P3's purple-team truth; the Ask bar needs you to set it |
 | [P3](PHASE-P3-REPORT.md) | task contract, playbooks, hunts, ATT&CK map, report tiers, scoring | ≥80% clause **unrun** | the purple-team run needs your go-ahead (§8 below) |
 | [P4](PHASE-P4-REPORT.md) | ✅ | **its own 3 clauses met** | the PDPL answer; nothing else |
 | SAST/DAST | **plan only, no code** | — | your approval of [the plan](../plans/SAST-DAST-PLAN.md) |
@@ -313,9 +313,12 @@ templates (B10).
 ## What I did NOT do, from P1–P3
 
 - Dataset loaders (CSIC, BOTS) — blocked, above.
-- The Ask panel's 30-question accuracy set — needs Boleka's approved answers (§18).
-- MCP drawers (§24 P2 names them; the harness and the read-only Query drawer exist, nothing is
-  exposed over MCP).
+- ~~The Ask panel's 30-question accuracy set~~ — **done and measured since**: 83–87%, all three
+  integrity bars passing. Still needs your approval of the questions and the method (§18), and a
+  bar set against the baseline. See the last section of this file.
+- MCP drawers — **the drawers are built** (three for the SOC, two for the Ask panel, and
+  `open_for` returns one drawer or refuses). Nothing is exposed over MCP as a protocol, which is
+  what §24 P2 still wants.
 - Chroma as a server on 8001 — interface and fallback exist, the server does not.
 - P3 beyond the task contract: purple-team runs, scoring by request id, the hunt library, IR
   playbooks, timelines and the three report tiers, the ATT&CK coverage map.
