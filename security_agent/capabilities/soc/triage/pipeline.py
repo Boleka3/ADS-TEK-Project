@@ -230,13 +230,15 @@ def triage_case(
     )
     if not outcome.investigator.ok:
         outcome.rejections.append(f"investigator: {outcome.investigator.rejected}")
-        return _finish(outcome, builder, ledger, clock, severity)
+        return _finish(outcome, builder, ledger, clock, severity,
+                       conn=conn, case=dict(case), alerts=alerts)
 
     # 3. Challenger — evidence only, no thesis
     outcome.challenger = pipeline.challenge(case_id=case_id, book=book)
     if not outcome.challenger.ok:
         outcome.rejections.append(f"challenger: {outcome.challenger.rejected}")
-        return _finish(outcome, builder, ledger, clock, severity)
+        return _finish(outcome, builder, ledger, clock, severity,
+                       conn=conn, case=dict(case), alerts=alerts)
 
     # 4. Judge
     outcome.judge = pipeline.judge(
@@ -249,7 +251,8 @@ def triage_case(
     )
     if not outcome.judge.ok:
         outcome.rejections.append(f"judge: {outcome.judge.rejected}")
-        return _finish(outcome, builder, ledger, clock, severity)
+        return _finish(outcome, builder, ledger, clock, severity,
+                       conn=conn, case=dict(case), alerts=alerts)
 
     judged = outcome.judge.data
     cited_labels = judged.get("cited_ids") or []
@@ -268,7 +271,8 @@ def triage_case(
             + "; ".join(problems[:3])
         )
         outcome.cited_event_ids = resolved
-        return _finish(outcome, builder, ledger, clock, severity)
+        return _finish(outcome, builder, ledger, clock, severity,
+                       conn=conn, case=dict(case), alerts=alerts)
 
     # 6. The asymmetric rule
     verdict, override = TriagePipeline.enforce_asymmetric_rule(
@@ -287,13 +291,26 @@ def triage_case(
     if override:
         outcome.rejections.append(f"asymmetric rule: {override}")
 
-    return _finish(outcome, builder, ledger, clock, severity)
+    return _finish(outcome, builder, ledger, clock, severity,
+                   conn=conn, case=dict(case), alerts=alerts)
 
 
 def _finish(
-    outcome: TriageOutcome, builder: CaseBuilder, ledger, clock, severity: str
+    outcome: TriageOutcome,
+    builder: CaseBuilder,
+    ledger,
+    clock,
+    severity: str,
+    *,
+    conn: sqlite3.Connection,
+    case: dict[str, Any],
+    alerts: Sequence[Any] = (),
 ) -> TriageOutcome:
-    """Write the outcome to the case and the ledger. Recommend-only: no action is taken."""
+    """Write the outcome to the case and the ledger, and remember it (§14).
+
+    `conn`, `case` and `alerts` are passed in rather than re-read: this helper used to take only
+    what it needed to WRITE, and remembering needs what was triaged.
+    """
     at = clock() if clock else None
 
     status_for = {
@@ -345,4 +362,37 @@ def _finish(
             "recommend_only": True,
         },
     )
+
+    # §14: what the agent observed, remembered. Nothing wrote a fact before this -- the memory
+    # subsystem was the third found complete, tested and unwired -- so the agent read facts and
+    # remembered none, and §16's "Promote to Tier 2" button had nothing to sign off.
+    #
+    # A failure to remember must NOT take the verdict down with it: the verdict is already correct
+    # and already in the ledger above. So it is caught, recorded and reported.
+    try:
+        from security_agent.capabilities.soc.remembering import remember_case
+        from security_agent.core.memory.tiers import TieredMemory
+
+        outcome.remembered = remember_case(
+            conn,
+            TieredMemory(conn),
+            case=dict(case),
+            verdict=str(outcome.verdict),
+            cited_event_ids=outcome.cited_event_ids,
+            rule_titles=[str(a["rule_title"]) for a in alerts],
+            at=at,
+            ledger=ledger,
+        )
+    except Exception as exc:  # noqa: BLE001 - a memory failure must not lose a verdict
+        outcome.rejections.append(f"memory: could not remember this case: {exc}")
+        ledger.append(
+            actor="soc/triage",
+            action="remember",
+            input=f"case {outcome.case_id}",
+            case=str(outcome.case_id),
+            result=f"could not remember: {exc}",
+            result_kind=ResultKind.ERROR,
+            at=at,
+        )
+
     return outcome

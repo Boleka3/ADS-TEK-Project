@@ -46,6 +46,12 @@ DOORS = ("reproduced", "corroborated", "by_design", "human")
 #: Doors that need outside confirmation, not the model's judgement.
 DOORS_NEEDING_AUTHORITY = ("reproduced", "corroborated", "human")
 
+#: The one fact kind the `by_design` door accepts. EXPORTED, because it used to be a bare literal
+#: in the check and a capability had to guess it: the SOC wrote "soc_honeytoken_touch", the door
+#: refused, and the honeytoken promotion silently became a Tier-1 observation. The guard was right
+#: to refuse an unrecognised kind -- so the shared vocabulary has to be shared, not guessed.
+HONEYTOKEN_KIND = "honeytoken_touch"
+
 #: §14: Tier 1 has a 30-day TTL.
 TIER1_TTL_DAYS = 30
 
@@ -165,8 +171,8 @@ class TieredMemory:
                 "evidence_state, evidence, scope, subject_ip, observed_at, expires_at) "
                 "VALUES (?, ?, ?, ?, ?, 'observed', ?, ?, ?, ?, ?) "
                 "ON CONFLICT (fact_id) DO UPDATE SET fact=excluded.fact, "
-                "evidence=excluded.evidence, observed_at=excluded.observed_at, "
-                "expires_at=excluded.expires_at",
+                "kind=excluded.kind, evidence=excluded.evidence, "
+                "observed_at=excluded.observed_at, expires_at=excluded.expires_at",
                 (
                     fact_id,
                     TIER_OBSERVED,
@@ -254,7 +260,7 @@ class TieredMemory:
                     "the 'corroborated' door needs TWO independent evidence sources, "
                     f"got {len(distinct)}"
                 )
-        if door == "by_design" and existing.kind != "honeytoken_touch":
+        if door == "by_design" and existing.kind != HONEYTOKEN_KIND:
             raise PromotionRefused(
                 "the 'by_design' door is only for a honeytoken touch (§14): it is the one "
                 f"conclusion that needs no corroboration, and this fact is {existing.kind!r}"

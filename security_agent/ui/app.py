@@ -280,17 +280,34 @@ def _apply_effect(
         return Applied(note="back to triage with the question")
 
     if action == "promote_tier2":
-        # §16 calls this a "Human sign-off door", and §14's `TieredMemory.promote(fact_id=...,
-        # door="human")` is that door. But NOTHING PROPOSES A FACT: `TieredMemory` is instantiated
-        # nowhere outside tests, exactly as §19's task contract was before this round. So there is
-        # no fact on a case to promote, and inventing one here would be worse than refusing.
-        #
-        # Stated rather than left silent: this button previously fell through to "recorded only"
-        # with no comment, which read as deliberate.
+        # §16's "Human sign-off door", which is §14's `human` door. Triage now remembers every
+        # case it reaches a verdict on, so there IS a fact here to sign off -- until memory was
+        # wired this button refused for exactly the reason "Approve pentest check" did.
+        from security_agent.core.memory.tiers import PromotionRefused, TieredMemory
+
+        memory = TieredMemory(conn)
+        memory.ensure_schema()
+        fact_id = f"soc-case-{case_id:04d}"
+        fact = memory.get(fact_id)
+        if fact is None:
+            return Applied(
+                refused=f"there is no fact for case {case_id} yet. Triage records one when it "
+                        "reaches a verdict, so this case has not been triaged."
+            )
+        if fact.tier == 2:
+            return Applied(
+                refused=f"{fact_id} is already Tier 2, through the {fact.door!r} door. Signing it "
+                        "off again would record a second authority for one fact."
+            )
+        try:
+            # §14: "Human sign-off: Boleka confirms it WITH A REASON." `validate_action` already
+            # requires a reason for this action, so one is present here.
+            promoted = memory.promote(fact_id=fact_id, door="human", at=at, approved_by=user)
+        except PromotionRefused as exc:
+            return Applied(refused=f"the promotion door refused this: {exc}")
         return Applied(
-            refused="nothing has been proposed for Tier 2 on this case. §14's memory tiers are "
-                    "built and tested but not yet wired into triage, so no fact exists to sign "
-                    "off. This is a known gap, recorded in STATUS, not a failure of this case."
+            note=f"{fact_id} promoted to Tier 2 through the human door "
+                 f"({promoted.evidence_state}); it may now be cited in a verdict"
         )
 
     if action == "approve_pentest_check":

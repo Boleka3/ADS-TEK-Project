@@ -449,3 +449,41 @@ def test_a_dismissal_after_a_refused_repeat_still_becomes_needs_human(tmp_path: 
     assert not any(k == "rows" for k in kinds), "and nothing returned a row"
     assert out.verdict == "needs_human", "a dismissal with no row returned must not stand"
     assert "never grounds to dismiss" in " ".join(out.rejections)
+
+
+def test_a_memory_failure_does_not_lose_the_verdict(tmp_path: Path) -> None:
+    """§14's memory is wired into the end of triage. The verdict is already decided and already in
+    the ledger by then, so a capability that cannot remember must report that and leave the
+    verdict standing -- losing a correct escalation because a fact could not be written would be
+    the worst possible trade.
+    """
+    import security_agent.capabilities.soc.remembering as remembering
+
+    conn, ledger, builder, case_id = _lab(tmp_path)
+    replies = _replies(verdict="escalate", cited=["E1"], loop_steps=1,
+                       searches_return_rows=True)
+    replies[0] = json.dumps(
+        {"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False}
+    )
+
+    def explode(*_a, **_kw):
+        raise RuntimeError("the memory disk is full")
+
+    original = remembering.remember_case
+    remembering.remember_case = explode
+    try:
+        gw = ModelGateway(FakeBackend(replies))
+        out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger,
+                          clock=lambda: NOW)
+    finally:
+        remembering.remember_case = original
+
+    assert out.verdict == "escalate", "the verdict must survive a memory failure"
+    assert out.remembered is None
+    assert any("could not remember" in r for r in out.rejections), out.rejections
+
+    row = conn.execute(
+        "SELECT result_kind, result FROM ledger WHERE action = 'remember'"
+    ).fetchone()
+    assert row["result_kind"] == "error"
+    assert "disk is full" in row["result"]

@@ -139,6 +139,11 @@ class TriageOutcome:
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     rejections: list[str] = field(default_factory=list)
     rounds: int = 0
+    #: What §14's memory kept from this case: the Tier-1 fact, and any door taken or proposed.
+    #: `None` when memory was unavailable, which is recorded in `rejections` rather than hidden --
+    #: a capability that could not remember is worth reporting, and must not take a correct
+    #: verdict down with it.
+    remembered: Any = None
 
     @property
     def ok(self) -> bool:

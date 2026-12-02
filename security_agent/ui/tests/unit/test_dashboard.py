@@ -550,18 +550,76 @@ def test_sending_a_case_back_without_a_question_is_refused(lab) -> None:
     assert _status(db) == "needs_human", "the status must not have moved"
 
 
-def test_promote_to_tier_2_refuses_because_nothing_proposes_a_fact(lab) -> None:
-    """§16 calls this a "Human sign-off door" and §14's `promote(door="human")` is that door --
-    but `TieredMemory` is instantiated nowhere outside tests, so no fact exists to sign off.
-    Refusing with that reason beats inventing a fact, and beats the silent fall-through this used
-    to have, which read as deliberate."""
-    client, _db, _tmp = lab
-    _page, csrf = _sign_in(client)
+def test_promote_to_tier_2_signs_off_the_cases_fact(lab) -> None:
+    """§16's "Human sign-off door" is §14's `human` door. It refused until memory was wired, for
+    exactly the reason "Approve pentest check" did: nothing had written a fact."""
+    from security_agent.core.memory.tiers import TieredMemory
 
+    client, db, _tmp = lab
+    conn = store.connect(db)
+    try:
+        memory = TieredMemory(conn)
+        memory.ensure_schema()
+        memory.observe(fact_id="soc-case-0001", capability="soc", kind="soc_attack_pattern",
+                       fact="172.18.0.1 against staging: SQL injection", at=NOW,
+                       evidence=["case-1", "event-1"])
+    finally:
+        conn.close()
+
+    _page, csrf = _sign_in(client)
     response = client.post(
         "/case/1/action",
-        data={"action": "promote_tier2", "csrf": csrf, "reason": "looks settled to me"},
+        data={"action": "promote_tier2", "csrf": csrf, "reason": "I confirmed this myself"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303, response.text
+
+    conn = store.connect(db)
+    try:
+        fact = TieredMemory(conn).get("soc-case-0001")
+    finally:
+        conn.close()
+    assert fact.tier == 2
+    assert fact.door == "human"
+    assert fact.promoted_by == "boleka", "§14 records WHO signed it off"
+
+
+def test_promote_to_tier_2_refuses_a_case_that_was_never_triaged(lab) -> None:
+    """No fact means triage never reached a verdict. Promoting nothing would be a sign-off on
+    nothing."""
+    client, _db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    response = client.post(
+        "/case/1/action",
+        data={"action": "promote_tier2", "csrf": csrf, "reason": "looks settled"},
         follow_redirects=False,
     )
     assert response.status_code == 400
-    assert "not yet wired into triage" in response.text
+    assert "has not been triaged" in response.text
+
+
+def test_a_fact_already_in_tier_2_is_not_signed_off_twice(lab) -> None:
+    """A honeytoken case is promoted by design when triaged (§14). A human sign-off on top would
+    record a second authority for one fact."""
+    from security_agent.core.memory.tiers import HONEYTOKEN_KIND, TieredMemory
+
+    client, db, _tmp = lab
+    conn = store.connect(db)
+    try:
+        memory = TieredMemory(conn)
+        memory.ensure_schema()
+        memory.observe(fact_id="soc-case-0001", capability="soc", kind=HONEYTOKEN_KIND,
+                       fact="honeytoken touched", at=NOW, evidence=["case-1"])
+        memory.promote(fact_id="soc-case-0001", door="by_design", at=NOW)
+    finally:
+        conn.close()
+
+    _page, csrf = _sign_in(client)
+    response = client.post(
+        "/case/1/action",
+        data={"action": "promote_tier2", "csrf": csrf, "reason": "me too"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+    assert "already Tier 2" in response.text
+    assert "by_design" in response.text
