@@ -80,11 +80,6 @@ class LoopTranscript:
             call.result_kind == "rows" for call in self.tool_calls
         )
 
-    @property
-    def all_empty(self) -> bool:
-        """Kept for callers that mean "nothing was found". Prefer :attr:`found_nothing`."""
-        return self.found_nothing
-
     def render(self) -> str:
         """What has been searched so far, and what came back."""
         # No tool call means nothing has been searched, even when there are steps: a refused stop

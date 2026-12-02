@@ -195,7 +195,7 @@ def test_a_conclusion_resting_on_nothing_but_empty_searches_is_pushed_back() -> 
     transcript = _run(script, _empty_menu())
 
     assert transcript.searches_run == 2, "the push-back must have produced a second search"
-    assert not transcript.all_empty, "and the second one found the record"
+    assert not transcript.found_nothing, "and the second one found the record"
     assert transcript.concluded_from_one_empty_search, "the first conclusion must be recorded"
     assert "NOT ONE of your searches returned a row" in script.prompts[2]
     assert "not an absence" in script.prompts[2]
@@ -236,7 +236,7 @@ def test_only_one_push_back_is_spent_per_run_whichever_kind() -> None:
     transcript = _run(script, _empty_menu())
 
     assert transcript.searches_run == 1
-    assert transcript.all_empty
+    assert transcript.found_nothing
     assert transcript.stopped_early_without_searching
     assert len(script.prompts) == 3, "it must not be pushed back a second time"
 
