@@ -282,3 +282,119 @@ def test_the_case_status_values_are_named_in_the_tool_description() -> None:
     description = next(t for t in soc_tools(conn) if t.name == "search_cases").description
     assert "needs_human" in description
     assert "'open' is not a status" in description
+
+
+# --- a count has no row to point at, so it gets a checkable id ---------------------------------
+
+
+def test_a_count_carries_an_id_that_resolves_by_recomputation() -> None:
+    """§18 requires every claim to cite an id, and an aggregate has no row to point at. Measured:
+    without an id the model invented `source_addresses_1`, a fabricated citation, which the panel
+    rejected -- failing the integrity bar for a reason that was the TOOL's fault.
+
+    `count-events` is a real citation: the checker resolves it by re-running the same count, which
+    is a stronger check than a row lookup — it is valid only if the count can still be produced.
+    """
+    from security_agent.capabilities.soc.ask_tools import soc_id_checker, soc_tools
+    from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
+    from security_agent.capabilities.soc.event_store import EventStore
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    EventStore(conn).ensure_schema()
+    store.apply_schema(conn, DET, name="soc_detection", version=1)
+
+    tools = {t.name: t for t in soc_tools(conn)}
+    rows = tools["count_rows"].run(what="events")
+    assert rows[0]["id"] == "count-events"
+
+    good, bad = soc_id_checker(conn)(["count-events"])
+    assert good == ["count-events"] and bad == []
+
+
+def test_a_count_of_something_uncountable_is_refused() -> None:
+    from security_agent.capabilities.soc.ask_tools import soc_id_checker, soc_tools
+    from security_agent.capabilities.soc.event_store import EventStore
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    EventStore(conn).ensure_schema()
+    tools = {t.name: t for t in soc_tools(conn)}
+    with pytest.raises(ValueError, match="not something I can count"):
+        tools["count_rows"].run(what="everything")
+
+    good, bad = soc_id_checker(conn)(["count-everything"])
+    assert bad == ["count-everything"], "a citation naming a count we cannot produce is invalid"
+
+
+def test_a_capped_list_says_it_is_capped() -> None:
+    """Measured: asked "how many alerts are stored?", the model answered 20 -- the number of rows
+    it had been handed -- when the real answer was 262. A model asked "how many" counts what it
+    can see, so a capped list has to say so, as a visible extra ROW in the same shape as the data.
+    """
+    from security_agent.capabilities.soc.ask_tools import ROW_CAP, soc_tools
+    from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
+    from security_agent.capabilities.soc.event_store import EventStore
+
+    import hashlib
+
+    from security_agent.capabilities.soc.events import Event
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    events = EventStore(conn)
+    events.ensure_schema()
+    store.apply_schema(conn, DET, name="soc_detection", version=1)
+    # Real events first: `alerts.event_id` has a foreign key to `events.id`.
+    for i in range(ROW_CAP + 5):
+        raw = f'{{"n": {i}}}'
+        events.insert(
+            Event.model_validate(
+                {
+                    "@timestamp": "2026-12-02T12:00:00.000000Z",
+                    "event.original_time": "2026-12-02T12:00:00.000000Z",
+                    "event.dataset": "nginx.access",
+                    "http.request.id": f"cap-{i}",
+                    "raw.line": raw,
+                    "raw.sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                    "raw.masked": False,
+                    "ingest.source": "t",
+                    "ingest.offset": i,
+                    "ingest.time": "2026-12-02T12:00:00.000000Z",
+                }
+            )
+        )
+    for row in conn.execute("SELECT id FROM events").fetchall():
+        conn.execute(
+            "INSERT INTO alerts (event_id, rule_id, rule_title, rule_version, rule_sha256, "
+            "severity, source, detected_at, run_id) VALUES (?, 'r', 't', 'v', 'x', 'Low', "
+            "'sigma', '2026-12-02T12:00:00.000000Z', 1)",
+            (row["id"],),
+        )
+
+    rows = {t.name: t for t in soc_tools(conn)}["search_alerts"].run()
+    assert len(rows) == ROW_CAP + 1, "the cap note is an extra row"
+    note = rows[-1]["NOTE"]
+    assert f"capped at {ROW_CAP} of {ROW_CAP + 5}" in note
+    assert "Do NOT count these rows" in note
+    assert "count_rows" in note
+
+
+def test_an_uncapped_list_gets_no_note() -> None:
+    from security_agent.capabilities.soc.ask_tools import soc_tools
+    from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
+    from security_agent.capabilities.soc.event_store import EventStore
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    EventStore(conn).ensure_schema()
+    store.apply_schema(conn, DET, name="soc_detection", version=1)
+    rows = {t.name: t for t in soc_tools(conn)}["search_alerts"].run()
+    assert all("NOTE" not in r for r in rows)
+
+
+def test_a_missing_table_is_not_a_count_of_zero() -> None:
+    from security_agent.capabilities.soc.ask_tools import soc_tools
+    from security_agent.capabilities.soc.event_store import EventStore
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    EventStore(conn).ensure_schema()  # no baselines table
+    tools = {t.name: t for t in soc_tools(conn)}
+    with pytest.raises(ValueError, match="NOT a count of zero"):
+        tools["count_rows"].run(what="usable_baselines")

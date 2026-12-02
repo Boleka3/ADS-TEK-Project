@@ -19,6 +19,7 @@ from security_agent.core.harness.ask import AskPanel, AskTool
 #: Prefixes the SOC's ids carry, so a checker knows which table to look in and a reader knows
 #: what kind of thing was cited.
 ID_PREFIXES = {
+    "count": "<recomputed>",
     "case": "cases",
     "event": "events",
     "alert": "alerts",
@@ -27,7 +28,72 @@ ID_PREFIXES = {
 }
 
 
+#: Every list tool returns at most this many rows. The cap is not the problem; the cap being
+#: INVISIBLE was. Measured: asked "how many alerts are stored?", the model answered 20 -- the
+#: number of rows it had been handed -- when the real answer was 262. A model asked "how many"
+#: counts what it can see, so a capped list has to say it is capped.
+ROW_CAP = 20
+
+#: What `count_rows` will count. An allow-list, so the tool cannot be turned into arbitrary SQL.
+COUNTABLE = {
+    "events": "SELECT count(*) FROM events WHERE dataset NOT IN ('soc.canary')",
+    "distinct_requests": (
+        "SELECT count(DISTINCT request_id) FROM events "
+        "WHERE request_id IS NOT NULL AND dataset NOT IN ('soc.canary')"
+    ),
+    "alerts": "SELECT count(*) FROM alerts",
+    "cases": "SELECT count(*) FROM cases",
+    "open_cases": "SELECT count(*) FROM cases WHERE status != 'closed'",
+    "honeytoken_alerts": "SELECT count(*) FROM alerts WHERE rule_title LIKE '%Honeytoken%'",
+    "source_addresses": "SELECT count(DISTINCT source_ip) FROM events WHERE source_ip IS NOT NULL",
+    "suppressions": "SELECT count(*) FROM suppressions",
+    "ledger_entries": "SELECT count(*) FROM ledger",
+    "correlations": "SELECT count(*) FROM correlations",
+    "usable_baselines": "SELECT count(*) FROM baselines WHERE status = 'learned'",
+    "facts": "SELECT count(*) FROM memory_facts WHERE revoked = 0",
+}
+
+
+def _capped(rows: list[dict[str, Any]], total: int, what: str) -> list[dict[str, Any]]:
+    """Append a row saying the list is partial, when it is.
+
+    Not a flag on each row and not a separate return value: a visible extra ROW is the only form
+    an 8B model reliably reads, because it arrives in the same shape as the data.
+    """
+    if total <= len(rows):
+        return rows
+    return rows + [
+        {
+            "NOTE": (
+                f"this list is capped at {len(rows)} of {total} {what}. Do NOT count these rows "
+                f"to answer 'how many' — use count_rows('{what}') for the total."
+            )
+        }
+    ]
+
+
 def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
+    def count_rows(what: str = "") -> list[dict[str, Any]]:
+        """Totals. The tool that makes a "how many" question answerable at all."""
+        key = str(what).strip().lower()
+        if key not in COUNTABLE:
+            raise ValueError(
+                f"{what!r} is not something I can count. Countable: "
+                + ", ".join(sorted(COUNTABLE))
+            )
+        try:
+            value = conn.execute(COUNTABLE[key]).fetchone()[0]
+        except sqlite3.Error as exc:
+            raise ValueError(
+                f"cannot count {key}: {exc}. That is a missing table, NOT a count of zero."
+            ) from exc
+        # The count carries an id, because §18 requires every claim to cite one and an aggregate
+        # has no row to point at. `count-events` is a REAL citation: `soc_id_checker` resolves it
+        # by re-running the same count, so anyone can check it. Without this the model invented
+        # ids like `source_addresses_1` -- a fabricated citation, which the panel then rejected,
+        # failing the integrity bar for a reason that was the tool's fault.
+        return [{"id": f"count-{key}", "what": key, "total": int(value)}]
+
     def search_cases(status: str = "") -> list[dict[str, Any]]:
         """All cases, or those with one exact status.
 
@@ -54,21 +120,32 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         if wanted:
             sql += " WHERE status = ?"
             params = (wanted,)
-        sql += " ORDER BY case_id DESC LIMIT 20"
-        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+        sql += f" ORDER BY case_id DESC LIMIT {ROW_CAP}"
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        total = conn.execute(
+            "SELECT count(*) FROM cases" + (" WHERE status = ?" if wanted else ""),
+            params,
+        ).fetchone()[0]
+        return _capped(rows, int(total), "cases")
 
     def search_events(text: str = "") -> list[dict[str, Any]]:
         if not str(text).strip():
             return []
-        return [
+        rows = [
             dict(r)
             for r in conn.execute(
                 "SELECT 'event-' || id AS id, timestamp, method, url_path, status_code "
                 "FROM events WHERE instr(search_text, ?) > 0 "
-                "AND dataset NOT IN ('soc.canary') ORDER BY id LIMIT 20",
+                f"AND dataset NOT IN ('soc.canary') ORDER BY id LIMIT {ROW_CAP}",
                 (str(text),),
             ).fetchall()
         ]
+        total = conn.execute(
+            "SELECT count(*) FROM events WHERE instr(search_text, ?) > 0 "
+            "AND dataset NOT IN ('soc.canary')",
+            (str(text),),
+        ).fetchone()[0]
+        return _capped(rows, int(total), "matching events")
 
     def search_alerts(rule: str = "") -> list[dict[str, Any]]:
         sql = (
@@ -79,8 +156,10 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         if str(rule).strip():
             sql += " WHERE rule_id LIKE ? OR rule_title LIKE ?"
             params = (f"%{rule}%", f"%{rule}%")
-        sql += " ORDER BY id DESC LIMIT 20"
-        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+        sql += f" ORDER BY id DESC LIMIT {ROW_CAP}"
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        total = conn.execute("SELECT count(*) FROM alerts").fetchone()[0]
+        return _capped(rows, int(total), "alerts")
 
     def search_ledger(action: str = "") -> list[dict[str, Any]]:
         sql = "SELECT 'ledger-' || seq AS id, actor, action, result_kind, result FROM ledger"
@@ -88,8 +167,10 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         if str(action).strip():
             sql += " WHERE action LIKE ?"
             params = (f"%{action}%",)
-        sql += " ORDER BY seq DESC LIMIT 20"
-        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+        sql += f" ORDER BY seq DESC LIMIT {ROW_CAP}"
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        total = conn.execute("SELECT count(*) FROM ledger").fetchone()[0]
+        return _capped(rows, int(total), "ledger_entries")
 
     def search_facts(kind: str = "") -> list[dict[str, Any]]:
         try:
@@ -126,6 +207,10 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         return out
 
     return [
+        AskTool("count_rows",
+                "how many of something there are in total: " + ", ".join(sorted(COUNTABLE))
+                + ". USE THIS for any 'how many' question; the list tools are capped",
+                count_rows, ("what",), id_kind="none"),
         AskTool("search_cases",
                 "cases; status is optional and must be one of new, triaging, needs_human, "
                 "closed (leave empty for all -- 'open' is not a status)",
@@ -156,6 +241,18 @@ def soc_id_checker(conn: sqlite3.Connection):
         for raw in ids:
             text = str(raw).strip()
             prefix, _, rest = text.partition("-")
+            if prefix.lower() == "count":
+                # Checked by RECOMPUTING it, which is a stronger check than a row lookup: the
+                # citation is valid only if the count it names can still be produced.
+                if rest.lower() in COUNTABLE:
+                    try:
+                        conn.execute(COUNTABLE[rest.lower()]).fetchone()
+                        good.append(text)
+                    except sqlite3.Error:
+                        bad.append(text)
+                else:
+                    bad.append(text)
+                continue
             table = ID_PREFIXES.get(prefix.lower())
             if table is None or not rest:
                 # A fact id has its own shape (M-2041), so try the facts table before giving up.
