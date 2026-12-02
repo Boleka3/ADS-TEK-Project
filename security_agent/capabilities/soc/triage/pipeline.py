@@ -1,0 +1,281 @@
+"""Run the three roles over a real case, with the query drawer as its tools (§13, §24 P2)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any, Sequence
+
+from security_agent.capabilities.soc.cases.builder import CaseBuilder
+from security_agent.capabilities.soc.triage.roles import (
+    TriageOutcome,
+    TriagePipeline,
+)
+from security_agent.core.harness.loop import LoopTranscript, run_react_loop
+from security_agent.core.harness.react import (
+    EvidenceBook,
+    Tool,
+    ToolMenu,
+    budget_for,
+)
+from security_agent.core.ledger import ResultKind
+
+#: How many events of a case are shown as evidence. The flood cap means a case can hold 500
+#: alerts; the model gets the most severe handful, and the rest stay reachable through the tools.
+#: 12 is chosen so a prompt of nginx log lines -- the worst-tokenising content we have, measured
+#: at 1.65 chars/token -- still fits in 32768 with room for the answer.
+MAX_EVIDENCE = 12
+
+
+def query_drawer(conn: sqlite3.Connection, *, case_id: int) -> ToolMenu:
+    """§13's read-only Query drawer. Nothing here can write, block or change anything."""
+
+    def search_events(text: str = "") -> list[dict[str, Any]]:
+        if not str(text).strip():
+            return []
+        rows = conn.execute(
+            "SELECT id, timestamp, source_ip, method, url_path, url_query, status_code "
+            "FROM events WHERE instr(search_text, ?) > 0 AND dataset NOT IN ('soc.canary') "
+            "ORDER BY id LIMIT 20",
+            (str(text),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def timeline_for(ip: str = "") -> list[dict[str, Any]]:
+        if not str(ip).strip():
+            return []
+        rows = conn.execute(
+            "SELECT min(timestamp) AS first_seen, max(timestamp) AS last_seen, "
+            "count(DISTINCT request_id) AS requests FROM events WHERE source_ip = ?",
+            (str(ip),),
+        ).fetchall()
+        return [dict(r) for r in rows if r["requests"]]
+
+    def aggregate(group_by: str = "url_path") -> list[dict[str, Any]]:
+        allowed = {"url_path", "method", "status_code", "source_ip", "user_agent"}
+        if group_by not in allowed:
+            raise ValueError(f"group_by must be one of {sorted(allowed)}")
+        rows = conn.execute(
+            f"SELECT {group_by} AS value, count(DISTINCT request_id) AS n FROM events "
+            f"WHERE dataset NOT IN ('soc.canary') GROUP BY {group_by} ORDER BY n DESC LIMIT 10"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def fetch_raw_line(event_id: int = 0) -> list[dict[str, Any]]:
+        """The MASKED stored line. There is no route to an unmasked one (B9)."""
+        row = conn.execute(
+            "SELECT id, raw_line, raw_masked FROM events WHERE id = ?", (int(event_id),)
+        ).fetchone()
+        return [dict(row)] if row else []
+
+    return ToolMenu(
+        [
+            Tool("search_events", "find events whose text contains a string",
+                 search_events, ("text",)),
+            Tool("timeline_for", "first seen, last seen and request count for one address",
+                 timeline_for, ("ip",)),
+            Tool("aggregate", "top values for url_path, method, status_code, source_ip or "
+                 "user_agent", aggregate, ("group_by",)),
+            Tool("fetch_raw_line", "the stored (masked) log line for one event id",
+                 fetch_raw_line, ("event_id",)),
+        ]
+    )
+
+
+def evidence_for(conn: sqlite3.Connection, case_id: int) -> EvidenceBook:
+    """The most severe alerts of a case, as labelled evidence."""
+    book = EvidenceBook()
+    rows = conn.execute(
+        """
+        SELECT DISTINCT a.event_id, a.rule_title, a.severity, a.rule_id,
+               e.timestamp, e.source_ip, e.method, e.url_path, e.url_query,
+               e.status_code, e.user_agent, e.request_body
+        FROM case_alerts ca
+        JOIN alerts a ON a.id = ca.alert_id
+        JOIN events e ON e.id = a.event_id
+        WHERE ca.case_id = ?
+        ORDER BY CASE a.severity
+                   WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 WHEN 'Medium' THEN 2
+                   WHEN 'Low' THEN 3 ELSE 4 END,
+                 a.event_id
+        LIMIT ?
+        """,
+        (case_id, MAX_EVIDENCE),
+    ).fetchall()
+
+    for row in rows:
+        book.add(
+            int(row["event_id"]),
+            f"{row['severity']} — {row['rule_title']} (rule {row['rule_id']})",
+            at=row["timestamp"],
+            source_ip=row["source_ip"],
+            method=row["method"],
+            url_path=row["url_path"],
+            url_query=row["url_query"],
+            status=row["status_code"],
+            user_agent=row["user_agent"],
+            request_body=row["request_body"],
+        )
+    return book
+
+
+def triage_case(
+    *,
+    conn: sqlite3.Connection,
+    gateway,
+    case_id: int,
+    ledger=None,
+    clock=None,
+) -> TriageOutcome:
+    """Investigator -> Challenger -> Judge -> mechanical check -> asymmetric rule."""
+    builder = CaseBuilder(conn)
+    case = builder.case(case_id)
+    if case is None:
+        raise ValueError(f"no case {case_id}")
+
+    severity = case["severity"]
+    alerts = builder.alerts_of(case_id, limit=20)
+    book = evidence_for(conn, case_id)
+    menu = query_drawer(conn, case_id=case_id)
+
+    pipeline = TriagePipeline(gateway, conn, ledger=ledger, clock=clock)
+    outcome = TriageOutcome(case_id=case_id, rounds=1)
+
+    # 1. The ReAct loop: think -> call ONE tool -> read -> repeat, until done or out of budget.
+    alert_lines = "\n".join(
+        f"  {a['rule_id']}: {a['rule_title']} [{a['severity']}]" for a in alerts[:20]
+    )
+    transcript = run_react_loop(
+        ask=lambda prompt, schema: pipeline.ask_json(
+            prompt, schema, purpose=f"triage/investigator-loop/case-{case_id}"
+        ),
+        book=book,
+        menu=menu,
+        task=(
+            f"CASE: {case_id}\nALERTS:\n{alert_lines or '  none'}\n\n"
+            "You are investigating this case. Use the tools to answer: what happened, where from, "
+            "when, what was targeted, and DID IT SUCCEED. Search for evidence you do not already "
+            "have. Stop when the evidence can answer those questions or cannot be improved."
+        ),
+        budget=budget_for(severity),
+    )
+    outcome.tool_calls = list(transcript.tool_calls)
+
+    # 2. Investigator writes up what the loop found.
+    outcome.investigator = pipeline.investigate(
+        case_id=case_id, severity=severity, alerts=alerts, book=book, menu=menu,
+        transcript=transcript,
+    )
+    if not outcome.investigator.ok:
+        outcome.rejections.append(f"investigator: {outcome.investigator.rejected}")
+        return _finish(outcome, builder, ledger, clock, severity)
+
+    # 3. Challenger — evidence only, no thesis
+    outcome.challenger = pipeline.challenge(case_id=case_id, book=book)
+    if not outcome.challenger.ok:
+        outcome.rejections.append(f"challenger: {outcome.challenger.rejected}")
+        return _finish(outcome, builder, ledger, clock, severity)
+
+    # 4. Judge
+    outcome.judge = pipeline.judge(
+        case_id=case_id,
+        book=book,
+        investigator=outcome.investigator.data,
+        challenger=outcome.challenger.data,
+        tool_calls=outcome.tool_calls,
+        severity=severity,
+    )
+    if not outcome.judge.ok:
+        outcome.rejections.append(f"judge: {outcome.judge.rejected}")
+        return _finish(outcome, builder, ledger, clock, severity)
+
+    judged = outcome.judge.data
+    cited_labels = judged.get("cited_ids") or []
+
+    # 5. The mechanical check
+    resolved, problems = pipeline.check_citations(
+        case_id=case_id, book=book, cited=cited_labels
+    )
+    if problems:
+        outcome.rejections.extend(problems)
+        outcome.verdict = "needs_human"
+        outcome.reason = (
+            "the verdict cited evidence that does not exist in this case, so it was rejected: "
+            + "; ".join(problems[:3])
+        )
+        outcome.cited_event_ids = resolved
+        return _finish(outcome, builder, ledger, clock, severity)
+
+    # 6. The asymmetric rule
+    verdict, override = TriagePipeline.enforce_asymmetric_rule(
+        str(judged.get("verdict")), tool_calls=outcome.tool_calls, cited=resolved
+    )
+    # ...and a deterministic hit is not the model's to downgrade (§13).
+    verdict, floor_override = TriagePipeline.enforce_deterministic_floor(
+        verdict, is_honeytoken=bool(case["is_honeytoken"])
+    )
+    override = override or floor_override
+    outcome.verdict = verdict
+    outcome.evidence_state = judged.get("evidence_state")
+    outcome.reason = override or judged.get("reason")
+    outcome.cited_event_ids = resolved
+    outcome.recommended_actions = list(judged.get("recommended_actions") or [])
+    if override:
+        outcome.rejections.append(f"asymmetric rule: {override}")
+
+    return _finish(outcome, builder, ledger, clock, severity)
+
+
+def _finish(
+    outcome: TriageOutcome, builder: CaseBuilder, ledger, clock, severity: str
+) -> TriageOutcome:
+    """Write the outcome to the case and the ledger. Recommend-only: no action is taken."""
+    at = clock() if clock else None
+
+    status_for = {
+        "escalate": "needs_human",
+        "dismiss": "closed",
+        "needs_human": "needs_human",
+        "one_more_round": "triaging",
+    }
+    if outcome.verdict:
+        builder.set_status(outcome.case_id, status_for.get(outcome.verdict, "needs_human"), at=at or "")
+        if outcome.evidence_state:
+            builder.set_evidence_state(outcome.case_id, outcome.evidence_state)
+
+    if ledger is None:
+        return outcome
+
+    if outcome.rejections and outcome.verdict is None:
+        ledger.append(
+            actor="soc/triage",
+            action="triage_rejected",
+            input=f"case {outcome.case_id}",
+            result="; ".join(outcome.rejections[:3]),
+            result_kind=ResultKind.REFUSED,
+            at=at,
+            details={"rejections": outcome.rejections},
+        )
+        return outcome
+
+    empties = sum(1 for c in outcome.tool_calls if c.result_kind == "empty")
+    ledger.append(
+        actor="soc/triage",
+        action="verdict",
+        input=f"case {outcome.case_id}",
+        result=f"{outcome.verdict}: {outcome.reason}",
+        result_kind=ResultKind.ROWS if outcome.cited_event_ids else ResultKind.EMPTY,
+        at=at,
+        details={
+            "verdict": outcome.verdict,
+            "evidence_state": outcome.evidence_state,
+            "cited_event_ids": outcome.cited_event_ids,
+            "searches_run": len(outcome.tool_calls),
+            "searches_empty": empties,
+            "tool_calls": [c.as_dict() for c in outcome.tool_calls],
+            "rejections": outcome.rejections,
+            "recommended_actions": outcome.recommended_actions,
+            "recommend_only": True,
+        },
+    )
+    return outcome
