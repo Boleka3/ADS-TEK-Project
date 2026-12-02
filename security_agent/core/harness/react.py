@@ -31,9 +31,18 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+from security_agent.core.scoring import SEVERITIES
+
 #: §13's tool budgets by severity (I9). Low severity gets fewer calls: a cheap case that takes
 #: eight tool calls has cost more than it is worth, and the budget is how cases/hour stays real.
-TOOL_BUDGETS = {"Critical": 8, "High": 8, "Medium": 6, "Low": 4, "Info": 4}
+#:
+#: Keyed off `core.scoring.SEVERITIES` rather than written out, because this was one of FIVE places
+#: the ladder was spelled out and the first two had already drifted into duplicates. A severity
+#: added to the ladder gets a budget here by position instead of falling through to a default.
+TOOL_BUDGETS = {
+    name: (8 if index <= 1 else 6 if index == 2 else 4)
+    for index, name in enumerate(SEVERITIES)
+}
 
 #: Rules prepended to every role's prompt (§13, verbatim intent).
 SHARED_RULES = """You are the SOC capability of ADS-TEK's Security Agent.

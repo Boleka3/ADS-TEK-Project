@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 
 from security_agent.core import store
+from security_agent.core.scoring import worse as _worse
 
 SCHEMA_NAME = "soc_cases"
 SCHEMA_VERSION = 1
@@ -99,9 +100,6 @@ SCHEMA: tuple[str, ...] = (
     """,
 )
 
-#: Severity order, worst first, for a case's own severity.
-_SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
-
 #: §12: a honeytoken case is high priority. 1 matches the model gateway's CRITICAL lane.
 HONEYTOKEN_PRIORITY = 1
 DEFAULT_PRIORITY = 3
@@ -125,8 +123,6 @@ def _parse(ts: str) -> datetime:
     return datetime.strptime(ts[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
 
 
-def _worse(a: str, b: str) -> str:
-    return a if _SEVERITY_ORDER.get(a, 9) <= _SEVERITY_ORDER.get(b, 9) else b
 
 
 class CaseBuilder:

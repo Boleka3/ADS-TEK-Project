@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
+from security_agent.core.scoring import worse as _worse
 from security_agent.core.reporting.tiers import (
     Citation,
     Claim,
@@ -492,11 +493,6 @@ def remediation_report(conn: sqlite3.Connection, case_id: int) -> Report:
     return report
 
 
-_SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
-
-
-def _worse(a: str, b: str) -> str:
-    return a if _SEVERITY_ORDER.get(a, 9) <= _SEVERITY_ORDER.get(b, 9) else b
 
 
 def _proposal_for(rule_title: str, case: dict[str, Any]) -> str | None:

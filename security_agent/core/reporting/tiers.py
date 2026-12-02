@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
+from security_agent.core.scoring import SEVERITIES
+
 #: The three tiers, in the order the pentest code names them.
 TIERS = ("engineer", "summary", "remediation")
 
@@ -42,12 +44,14 @@ FIX_BUCKETS = (
     ),
 )
 
+#: Derived from `core.scoring.SEVERITIES` rather than written out again: this was the THIRD place
+#: the severity ladder was spelled out, and the other two had already drifted into duplicates of
+#: each other. The buckets follow the ladder's order -- the two worst interrupt work, the middle is
+#: scheduled, the rest is batched -- so a new severity added to `SEVERITIES` lands somewhere
+#: deliberate instead of silently defaulting.
 SEVERITY_TO_BUCKET = {
-    "Critical": "fix_now",
-    "High": "fix_now",
-    "Medium": "fix_next",
-    "Low": "fix_later",
-    "Info": "fix_later",
+    name: ("fix_now" if index <= 1 else "fix_next" if index == 2 else "fix_later")
+    for index, name in enumerate(SEVERITIES)
 }
 
 #: Words that turn "we found nothing" into "there is nothing", which is the lie a report is most
@@ -216,13 +220,12 @@ def severity_table(counts: dict[str, int]) -> list[str]:
     """A plain severity table. No graph: a report read in a terminal needs none."""
     if not counts:
         return ["No alerts in this window. That is a count, not a conclusion.", ""]
-    order = ("Critical", "High", "Medium", "Low", "Info")
     rows = ["| severity | count |", "| --- | --- |"]
-    for name in order:
+    for name in SEVERITIES:
         if counts.get(name):
             rows.append(f"| {name} | {counts[name]} |")
     for name, value in sorted(counts.items()):
-        if name not in order and value:
+        if name not in SEVERITIES and value:
             rows.append(f"| {name} | {value} |")
     rows.append("")
     return rows
