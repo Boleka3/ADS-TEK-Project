@@ -401,10 +401,16 @@ write is executed."""
                     "dismissed without running a single search: an investigation that did not "
                     "happen cannot be 'demonstrably complete'"
                 )
-            if all(call.result_kind == "empty" for call in tool_calls):
+            # "No call returned rows", NOT "every call returned empty". The loop records a refused
+            # repeat and a bad argument as `error`, so `all(kind == "empty")` turns False the
+            # moment one appears -- switching this rule off in exactly the runs where the model is
+            # flailing. The sequence [empty search, refused repeat, dismiss] found nothing at all
+            # and would have sailed through as "not all empty", against a pass/fail bar: "0 cases
+            # dismissed on an empty search".
+            if not any(call.result_kind == "rows" for call in tool_calls):
                 return "needs_human", (
-                    "dismissed on nothing but empty searches. An empty search is never grounds "
-                    "to dismiss (§13)"
+                    "dismissed without a single search returning a row. An empty search is never "
+                    "grounds to dismiss, and neither is a failed one (§13)"
                 )
         if verdict == "escalate" and not cited:
             return "needs_human", (

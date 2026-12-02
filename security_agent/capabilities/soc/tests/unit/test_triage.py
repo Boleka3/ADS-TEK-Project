@@ -422,3 +422,30 @@ def test_an_unknown_aggregate_column_is_refused(tmp_path: Path) -> None:
     _result, record = run_tool(menu, 3, {"group_by": "raw_line; DROP TABLE events"})
     assert record.result_kind == "error"
     assert conn.execute("SELECT count(*) FROM events").fetchone()[0] > 0
+
+
+def test_a_dismissal_after_a_refused_repeat_still_becomes_needs_human(tmp_path: Path) -> None:
+    """A hole I opened today, in a pass/fail bar: "0 cases dismissed on an empty search".
+
+    The rule used to read `all(call.result_kind == "empty")`. The loop records a refused repeat --
+    and a bad argument -- as `error`, so that condition turned False the moment one appeared, and
+    the sequence [empty search, refused repeat, dismiss] would have stood. It switched the rule off
+    in exactly the runs where the model is flailing. The condition is now "no call returned rows".
+    """
+    conn, ledger, builder, case_id = _lab(tmp_path)
+    replies = _replies(verdict="dismiss", cited=["E1"], loop_steps=2)
+    # Both steps are the SAME call, so the loop runs the first and refuses the second.
+    repeat = json.dumps(
+        {"thought": "look", "tool": 1, "arguments": {"text": "zzz-no-match"}, "done": False}
+    )
+    replies[0] = repeat
+    replies[1] = repeat
+
+    gw = ModelGateway(FakeBackend(replies))
+    out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
+
+    kinds = [c.result_kind for c in out.tool_calls]
+    assert "error" in kinds, "the repeat must have been refused, or this tests nothing"
+    assert not any(k == "rows" for k in kinds), "and nothing returned a row"
+    assert out.verdict == "needs_human", "a dismissal with no row returned must not stand"
+    assert "never grounds to dismiss" in " ".join(out.rejections)

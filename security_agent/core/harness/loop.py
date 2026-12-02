@@ -67,10 +67,23 @@ class LoopTranscript:
         return len(self.tool_calls)
 
     @property
-    def all_empty(self) -> bool:
-        return bool(self.tool_calls) and all(
-            call.result_kind == "empty" for call in self.tool_calls
+    def found_nothing(self) -> bool:
+        """Searching happened and **no call returned rows**.
+
+        Deliberately *not* "every call returned empty". A refused repeat is recorded as an `error`,
+        and so is a bad argument, so `all(kind == "empty")` turns FALSE the moment one appears --
+        which would switch off the asymmetric rule precisely in the runs where the model is
+        flailing. Sequence [empty, refused repeat, done] found nothing at all and would have
+        sailed through as "not all empty".
+        """
+        return bool(self.tool_calls) and not any(
+            call.result_kind == "rows" for call in self.tool_calls
         )
+
+    @property
+    def all_empty(self) -> bool:
+        """Kept for callers that mean "nothing was found". Prefer :attr:`found_nothing`."""
+        return self.found_nothing
 
     def render(self) -> str:
         """What has been searched so far, and what came back."""
@@ -142,7 +155,7 @@ def run_react_loop(
                 'Setting "done" now would mean answering from memory, which is not allowed: the '
                 "answer must come from the records. Call the tool your own reasoning names."
             )
-        if transcript.all_empty:
+        if transcript.found_nothing:
             # MEASURED: asked for the id of an event where a honeytoken was touched, the model
             # called `search_events("honeytoken")`, got nothing -- the honeytoken's VALUE is not
             # the word "honeytoken" -- and answered "No record of that in what the agent has
@@ -151,7 +164,7 @@ def run_react_loop(
             # nothing, and concluded the same. Both times the wording was honest and the
             # CONCLUSION was false, which is the worse of the two failures.
             return (
-                "EVERY search you ran came back empty, and you have run "
+                "NOT ONE of your searches returned a row, and you have run "
                 f"{transcript.searches_run}. An empty search is not an absence: it means THAT "
                 "search found nothing, not that the records hold nothing. Before concluding there "
                 "is no record, try a DIFFERENT search -- a different tool, a broader term, or one "
@@ -206,7 +219,7 @@ Think first, in one sentence, in "thought"."""
 
             record_step["tool_name"] = None
             transcript.steps.append(record_step)
-            if pushed_back and (not transcript.tool_calls or transcript.all_empty):
+            if pushed_back and (not transcript.tool_calls or transcript.found_nothing):
                 transcript.stopped_because = (
                     "the model said it was done after being told its searching was not enough"
                 )

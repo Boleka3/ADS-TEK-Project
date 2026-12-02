@@ -197,7 +197,7 @@ def test_a_conclusion_resting_on_nothing_but_empty_searches_is_pushed_back() -> 
     assert transcript.searches_run == 2, "the push-back must have produced a second search"
     assert not transcript.all_empty, "and the second one found the record"
     assert transcript.concluded_from_one_empty_search, "the first conclusion must be recorded"
-    assert "EVERY search you ran came back empty" in script.prompts[2]
+    assert "NOT ONE of your searches returned a row" in script.prompts[2]
     assert "not an absence" in script.prompts[2]
 
 
@@ -285,9 +285,17 @@ def test_running_the_same_call_twice_is_refused_rather_than_run_again() -> None:
     assert "Change an argument" in repeat.error
 
 
-def test_a_repeat_is_an_error_not_a_fresh_empty_result() -> None:
-    """If a refused repeat counted as empty, a run could look like two independent searches that
-    both found nothing -- which is exactly the evidence the asymmetric rule turns on."""
+def test_a_refused_repeat_does_not_switch_off_the_found_nothing_rule() -> None:
+    """This test asserted the BUG when it was written: it checked `not all_empty` for the sequence
+    [empty search, refused repeat], and that is exactly the hole. `all(kind == "empty")` turns
+    False the moment any error appears, so a run that found nothing at all read as "not all
+    empty" -- switching the asymmetric rule off in precisely the runs where the model is flailing.
+    In triage that same condition guards a pass/fail bar: "0 cases dismissed on an empty search".
+
+    The condition is "no call returned rows", so a refused repeat is still a run that found
+    nothing. A repeat must also not COUNT as a second independent empty search, which the
+    `searches that returned rows` framing keeps true.
+    """
     menu = ToolMenu([Tool("search_events", "events", lambda **_kw: [], ("text",))])
     script = Script(
         {"thought": "search", "done": False, "tool": 1, "arguments": {"text": "x"}},
@@ -296,7 +304,10 @@ def test_a_repeat_is_an_error_not_a_fresh_empty_result() -> None:
         {"thought": "done", "done": True, "tool": None},
     )
     transcript = _run(script, menu)
-    assert not transcript.all_empty, "an error is not an empty search"
+    assert transcript.found_nothing, "a run whose only search was empty found nothing"
+    assert [c.result_kind for c in transcript.tool_calls] == ["empty", "error"], (
+        "and the repeat is still recorded as an error, not as a second empty search"
+    )
 
 
 def test_the_same_tool_with_different_arguments_runs_normally() -> None:

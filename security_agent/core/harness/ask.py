@@ -107,6 +107,10 @@ class Answer:
     tried_to_answer_without_searching: bool = False
     #: The loop pushed back because the model tried to conclude while every search was empty.
     tried_to_conclude_from_empty_searches: bool = False
+    #: The model answered "no record" in its own words while a record search HAD returned rows.
+    #: Not refused -- it can be correct, and the panel cannot tell that from a missed record --
+    #: but reported and counted, because the alternative is that it is invisible.
+    no_record_despite_records: bool = False
 
     @property
     def ok(self) -> bool:
@@ -284,7 +288,19 @@ class AskPanel:
         from security_agent.core.reporting.tiers import check_language
 
         claims_safety = check_language(answer.text)
-        if claims_safety and not resolved:
+
+        # Did a tool that SEARCHES RECORDS return rows? Not "did any tool return rows": `lookup`,
+        # `count_rows` and `top` always return exactly one row, including when the count is zero,
+        # so they would make this true for every run. The discriminator already exists -- a tool
+        # whose results can be cited as records declares an `id_kind`; the aggregates declare
+        # "none".
+        record_tools = {t.name for t in self._tools if t.id_kind != "none"}
+        found_records = any(
+            getattr(call, "result_kind", None) == "rows" and getattr(call, "tool", None) in record_tools
+            for call in transcript.tool_calls
+        )
+
+        if claims_safety and not resolved and not found_records:
             # Nothing was cited, so the honest answer IS "no record" -- the model simply said it
             # badly. Rewriting delivers the correct answer instead of nothing, and the rejected
             # wording is still recorded in the ledger.
@@ -314,12 +330,29 @@ class AskPanel:
             return answer
 
         if claims_safety:
-            # It cited real records AND claimed safety, so "no record" would be false too. There
-            # is no honest rewrite, so the answer is refused.
+            # Either it cited real records, or a record search found rows while it cited none.
+            # Both mean "no record" would be false too, so there is no honest rewrite and the
+            # answer is refused.
+            #
+            # MEASURED: the rewrite above used to fire on "nothing was CITED", which is not
+            # "nothing was FOUND". Asked "has any user's password been exposed in the logs?" the
+            # model ran `search_events("password")`, got 21 rows, cited none of them, wrote
+            # something claiming safety -- and the panel replaced it with "No record of that in
+            # what the agent has stored." For that question the substance happens to be
+            # defensible, because masking is why the word appears without a value. For the
+            # honeytoken question the identical path would have delivered a flat falsehood, and
+            # `no_record 10/10` was partly the panel grading its own rewrite.
             answer.unsafe_wording = claims_safety
             answer.rejected = (
-                "the answer cites records and also claims safety from an absence, which no search "
-                "can support: " + "; ".join(claims_safety[:2])
+                (
+                    "the answer cites records and also claims safety from an absence, which no "
+                    "search can support: "
+                    if resolved
+                    else "a record search returned rows, the answer cited none of them, and it "
+                    "claims safety from an absence. 'No record' would be false too, so there is "
+                    "nothing honest to rewrite it to: "
+                )
+                + "; ".join(claims_safety[:2])
             )
             self._record(answer)
             return answer
@@ -348,7 +381,14 @@ class AskPanel:
             self._record(answer)
             return answer
 
-        if answer.no_record or (not resolved and transcript.all_empty):
+        # Recorded, not refused. Here the MODEL said "no record" in its own words with no safety
+        # claim, having seen the rows -- which can be right: 21 events contain the word "password"
+        # because masking leaves the parameter name and removes the value, so "no record of an
+        # exposed password" is correct. The panel cannot tell that from a missed record, so it
+        # reports the combination instead of guessing, and the measurement counts it.
+        answer.no_record_despite_records = bool(answer.no_record and found_records)
+
+        if answer.no_record or (not resolved and transcript.found_nothing):
             answer.no_record = True
             answer.text = no_record_phrasing(question) + (
                 f"\n\n{answer.text}" if answer.text else ""
@@ -389,6 +429,7 @@ class AskPanel:
                     answer.tried_to_conclude_from_empty_searches
                 ),
                 "no_record": answer.no_record,
+                "no_record_despite_records": answer.no_record_despite_records,
                 "proposals": [p.as_dict() for p in answer.proposals],
                 "rejected": answer.rejected,
                 "unsafe_wording_replaced": answer.unsafe_wording,

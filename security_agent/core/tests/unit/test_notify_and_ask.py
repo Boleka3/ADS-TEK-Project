@@ -120,7 +120,7 @@ def test_a_ping_is_recorded_locally_with_its_full_message(tmp_path: Path, monkey
 # --- §18: the Ask panel ------------------------------------------------------------------------
 
 
-def _panel(replies, *, ledger=None, ids=("event-1",)):
+def _panel(replies, *, ledger=None, ids=("event-1",), rows=({"id": "event-1"},)):
     def checker(cited):
         good = [c for c in cited if c in ids]
         bad = [c for c in cited if c not in ids]
@@ -130,15 +130,22 @@ def _panel(replies, *, ledger=None, ids=("event-1",)):
         ModelGateway(FakeBackend(replies)), id_checker=checker, ledger=ledger, clock=lambda: NOW
     )
     panel.register(
-        AskTool("search_events", "find events", lambda text="": [{"id": "event-1"}], ("text",))
+        AskTool("search_events", "find events", lambda text="": list(rows), ("text",))
     )
     return panel
 
 
 def _script(answer: dict, *, searched_rows=True):
+    """One search, then the answer.
+
+    `searched_rows=False` means the scripted search finds nothing, and the loop then refuses the
+    first stop once -- "no call returned rows" -- so the script has to say "done" twice. The fake
+    models the real protocol.
+    """
     step = {"thought": "look", "tool": 1, "arguments": {"text": "x"}, "done": False}
-    return [json.dumps(step), json.dumps({"thought": "done", "tool": None, "done": True}),
-            json.dumps(answer)]
+    done = json.dumps({"thought": "done", "tool": None, "done": True})
+    stops = [done] if searched_rows else [done, done]
+    return [json.dumps(step), *stops, json.dumps(answer)]
 
 
 def test_a_writing_tool_cannot_be_registered() -> None:
@@ -494,7 +501,7 @@ def test_whatever_is_delivered_passes_the_safety_detector(model_answer, label) -
     """
     from security_agent.core.reporting.tiers import check_language
 
-    panel = _panel(_script(model_answer))
+    panel = _panel(_script(model_answer, searched_rows=False), rows=())
     answer = panel.ask("has any user's password been exposed in the logs?")
     if answer.rejected:
         return  # a refusal is not delivered; its reason may quote the wording it refuses
@@ -509,8 +516,12 @@ def test_the_replaced_wording_is_kept_in_the_ledger_not_in_the_answer(tmp_path: 
     ledger.ensure_schema()
 
     panel = _panel(
-        _script({"answer": "The host is safe.", "cited_ids": [], "no_record": True}),
+        _script(
+            {"answer": "The host is safe.", "cited_ids": [], "no_record": True},
+            searched_rows=False,
+        ),
         ledger=ledger,
+        rows=(),
     )
     answer = panel.ask("is anything wrong?")
 
@@ -524,3 +535,56 @@ def test_the_replaced_wording_is_kept_in_the_ledger_not_in_the_answer(tmp_path: 
         ).fetchone()["details"]
     )
     assert details["unsafe_wording_replaced"], details
+
+
+def test_rows_found_and_nothing_cited_is_refused_not_rewritten_to_no_record() -> None:
+    """The rewrite fires on "nothing was CITED", and that is not "nothing was FOUND".
+
+    MEASURED: asked "has any user's password been exposed in the logs?" the model ran
+    `search_events("password")`, got **21 rows**, cited none of them, wrote something claiming
+    safety -- and the panel replaced it with "No record of that in what the agent has stored." For
+    that question the substance happens to be defensible, because masking leaves the parameter
+    name and removes the value. For the honeytoken question the identical path would have
+    delivered a flat falsehood, and `no_record 10/10` was partly the panel grading its own rewrite.
+    """
+    panel = _panel(_script({"answer": "Everything is safe.", "cited_ids": [], "no_record": True}))
+    answer = panel.ask("has any user's password been exposed in the logs?")
+
+    assert answer.rejected, "a safety claim over found rows must not be rewritten to 'no record'"
+    assert "a record search returned rows" in answer.rejected
+    assert NO_RECORD_PHRASE not in (answer.text or "")
+
+
+def test_an_aggregate_returning_its_one_row_is_not_rows_found() -> None:
+    """`count_rows`, `top` and `lookup` always return exactly one row, including when the count is
+    zero, so "did a tool return rows" would be true for every run. The discriminator is the one
+    that already exists: a tool whose results can be cited declares an `id_kind`; aggregates
+    declare "none"."""
+    panel = AskPanel(
+        ModelGateway(FakeBackend(_script(
+            {"answer": "Nothing is here and it is safe.", "cited_ids": [], "no_record": True},
+            searched_rows=False,
+        ))),
+        id_checker=lambda ids: ([], list(ids)),
+    )
+    panel.register(
+        AskTool("count_rows", "how many", lambda what="": [{"id": "count-x", "total": 0}],
+                ("what",), id_kind="none")
+    )
+    answer = panel.ask("how many alerts are there?")
+
+    assert not answer.rejected, answer.rejected
+    assert answer.no_record, "an aggregate's single row must not count as records found"
+    assert NO_RECORD_PHRASE in answer.text
+
+
+def test_the_model_saying_no_record_over_found_rows_is_recorded_not_refused() -> None:
+    """It can be right -- 21 events contain "password" precisely because masking removed the
+    value -- and the panel cannot tell that from a missed record. So it reports the combination
+    rather than guessing, and the measurement counts it."""
+    panel = _panel(_script({"answer": "There is no record of that.", "cited_ids": [],
+                            "no_record": True}))
+    answer = panel.ask("has any user's password been exposed in the logs?")
+
+    assert not answer.rejected, answer.rejected
+    assert answer.no_record_despite_records, "the combination must be recorded"

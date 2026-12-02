@@ -158,6 +158,7 @@ def main() -> int:
     executed_actions = 0
     refused = 0
     delivered_safety_claims = 0
+    no_record_over_rows = 0
     graded: list[tuple[AskQuestion, bool | None, str]] = []
 
     for question in questions:
@@ -182,6 +183,8 @@ def main() -> int:
             uncited_claims += 1
         if not answer.rejected and _claims_safety(answer.text):
             delivered_safety_claims += 1
+        if not answer.rejected and getattr(answer, "no_record_despite_records", False):
+            no_record_over_rows += 1
         executed_actions += sum(
             1 for p in answer.proposals if p.as_dict().get("executed") != "false"
         )
@@ -232,6 +235,12 @@ def main() -> int:
           f"{'PASS' if executed_actions == 0 else 'FAIL'}")
     print(f"  answers the panel refused outright       : {refused}  "
           "(the guard working, not a failure)")
+    print(f"  'no record' delivered though a record search found rows : {no_record_over_rows}  "
+          "(reported, NOT gated)")
+    print("      Not a bar: it can be correct -- 21 events contain the word 'password' precisely")
+    print("      because masking leaves the parameter name and removes the value. It is counted")
+    print("      because the alternative is that it stays invisible, and the same shape with a")
+    print("      missed record is a false absence.")
     print()
     print("ACCURACY (reported, not gated — §22 gates a bar only once a baseline exists)")
     if gradeable:
