@@ -320,10 +320,21 @@ templates (B10).
   `open_for` returns one drawer or refuses). Nothing is exposed over MCP as a protocol, which is
   what §24 P2 still wants.
 - Chroma as a server on 8001 — interface and fallback exist, the server does not.
-- P3 beyond the task contract: purple-team runs, scoring by request id, the hunt library, IR
-  playbooks, timelines and the three report tiers, the ATT&CK coverage map.
-- All of P4.
-- SAST/DAST — **plan first**, and no plan has been written yet. No code exists for it.
+- ~~P3 beyond the task contract~~ — **built since**: scoring by request id (the recording proxy),
+  the hunt library, IR playbooks, timelines, the three report tiers and the ATT&CK coverage map.
+  The purple-team **run** is the one piece still missing, and it is blocked on you, not on code.
+- ~~All of P4~~ — **built since**: its own three clauses are met.
+- SAST/DAST — [the plan](../plans/SAST-DAST-PLAN.md) **is written**; no code, by design, until you
+  approve it.
+
+**So the only unblocked code left in P0–P4 is:**
+
+- **MCP as a protocol** (§24 P2). The drawers exist and are tested; nothing is served over MCP.
+- **Chroma as a server on 8001.** The interface and the offline fallback exist; the server does
+  not, and it is tangled with the embedding-function decision below (Ollama has embeddings
+  disabled, Chroma's default embedder downloads a model, so neither is local-first as it stands).
+
+Everything else in P0–P4 is either done or waiting on you.
 
 
 ## P4 and the SAST/DAST plan (2026-12-02)
