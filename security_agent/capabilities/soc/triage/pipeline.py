@@ -171,6 +171,26 @@ def triage_case(
     severity = case["severity"]
     alerts = builder.alerts_of(case_id, limit=20)
     question = open_question_for(conn, case_id)
+
+    # §14's second memory interface. `RecallIndex` was built, tested and used by nothing, so the
+    # agent wrote facts and never read them back -- every case was triaged as though it were the
+    # first. A failure to recall must not lose a verdict either, so it degrades to "no recall"
+    # with the reason, exactly as remembering does.
+    past: list[Any] = []
+    recall_note = ""
+    recall_index: Any = None
+    try:
+        from security_agent.capabilities.soc.recalling import recall_block, recall_for_case
+
+        past, recall_index = recall_for_case(
+            conn, case=dict(case), rule_titles=[str(a["rule_title"]) for a in alerts]
+        )
+        recall_note = recall_block(past, recall_index)
+    except Exception as exc:  # noqa: BLE001 - recall is context, never a precondition
+        recall_note = (
+            "\n\nPAST CASES: the memory could not be read "
+            f"({exc}). That is a failure to look, NOT a finding that nothing resembles this case."
+        )
     book = evidence_for(conn, case_id)
     menu = query_drawer(conn, case_id=case_id)
 
@@ -218,6 +238,7 @@ def triage_case(
                 if question
                 else ""
             )
+            + recall_note
         ),
         budget=budget_for(severity),
     )
@@ -231,14 +252,16 @@ def triage_case(
     if not outcome.investigator.ok:
         outcome.rejections.append(f"investigator: {outcome.investigator.rejected}")
         return _finish(outcome, builder, ledger, clock, severity,
-                       conn=conn, case=dict(case), alerts=alerts)
+                       conn=conn, case=dict(case), alerts=alerts,
+                       past=past, recall_index=recall_index)
 
     # 3. Challenger — evidence only, no thesis
     outcome.challenger = pipeline.challenge(case_id=case_id, book=book)
     if not outcome.challenger.ok:
         outcome.rejections.append(f"challenger: {outcome.challenger.rejected}")
         return _finish(outcome, builder, ledger, clock, severity,
-                       conn=conn, case=dict(case), alerts=alerts)
+                       conn=conn, case=dict(case), alerts=alerts,
+                       past=past, recall_index=recall_index)
 
     # 4. Judge
     outcome.judge = pipeline.judge(
@@ -252,7 +275,8 @@ def triage_case(
     if not outcome.judge.ok:
         outcome.rejections.append(f"judge: {outcome.judge.rejected}")
         return _finish(outcome, builder, ledger, clock, severity,
-                       conn=conn, case=dict(case), alerts=alerts)
+                       conn=conn, case=dict(case), alerts=alerts,
+                       past=past, recall_index=recall_index)
 
     judged = outcome.judge.data
     cited_labels = judged.get("cited_ids") or []
@@ -272,7 +296,8 @@ def triage_case(
         )
         outcome.cited_event_ids = resolved
         return _finish(outcome, builder, ledger, clock, severity,
-                       conn=conn, case=dict(case), alerts=alerts)
+                       conn=conn, case=dict(case), alerts=alerts,
+                       past=past, recall_index=recall_index)
 
     # 6. The asymmetric rule
     verdict, override = TriagePipeline.enforce_asymmetric_rule(
@@ -292,7 +317,21 @@ def triage_case(
         outcome.rejections.append(f"asymmetric rule: {override}")
 
     return _finish(outcome, builder, ledger, clock, severity,
-                   conn=conn, case=dict(case), alerts=alerts)
+                   conn=conn, case=dict(case), alerts=alerts,
+                       past=past, recall_index=recall_index)
+
+
+def recall_summary_or_none(past: Sequence[Any], index: Any) -> dict[str, Any] | None:
+    """The recall summary for the ledger, or None when recall could not run at all.
+
+    None and `{"facts_in_index": 0}` are different facts: the first is "we could not look", the
+    second is "there was nothing to look at".
+    """
+    if index is None:
+        return None
+    from security_agent.capabilities.soc.recalling import recall_summary
+
+    return recall_summary(past, index)
 
 
 def _finish(
@@ -305,6 +344,8 @@ def _finish(
     conn: sqlite3.Connection,
     case: dict[str, Any],
     alerts: Sequence[Any] = (),
+    past: Sequence[Any] = (),
+    recall_index: Any = None,
 ) -> TriageOutcome:
     """Write the outcome to the case and the ledger, and remember it (§14).
 
@@ -360,6 +401,7 @@ def _finish(
             "judge_raw_verdict": outcome.judge_raw_verdict,
             "recommended_actions": outcome.recommended_actions,
             "recommend_only": True,
+            "recall": recall_summary_or_none(past, recall_index),
         },
     )
 
