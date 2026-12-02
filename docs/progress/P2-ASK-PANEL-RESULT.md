@@ -9,11 +9,14 @@
 > | | original grader | current grader |
 > |---|---|---|
 > | where this started | **57%** | — |
-> | now | **77%** | **83–87%** (three runs: 83, 87, 83) |
+> | after the eleven bug fixes | **77%** | 83–87% (three runs: 83, 87, 83) |
+> | **now, after the review pass** | **77%** | **77%** |
 >
-> **Two numbers, because two things changed.** The system improved by **+20 points** on an
-> unchanged grader; the rest is the grader learning to recognise answers it had been marking
-> wrong. §6 recommends setting the bar against the 77%.
+> **The two graders have converged at 77%**, and the original grader's figure has not moved
+> through either round. That makes **77% the grader-independent baseline**: the system improved
+> by +20 points on an unchanged grader, and the 83–87% was partly the current grader's own
+> leniency in the areas the review pass then tightened. §6 recommends the bar be set against 77%,
+> which is now the same number either way.
 >
 > **Thirteen bugs came out of this, and every one was mine.** Partway through I wrote in this
 > document that *"what would actually move the accuracy number is a stronger model"* — and that
@@ -56,15 +59,19 @@ ACCURACY (reported, not gated)
   count 9/10 · no_record 10/10 · citation 5/5 · cannot_say 2/5
 ```
 
-Three runs of the same code: **83%, 87%, 83%**. The variation is one `citation` question; the
+Three runs of the code of the time: **83%, 87%, 83%**. After the review pass (§14 below) the same
+grader gives **77%**, and the original grader gives 77% too — see the header table. The block
+below is the 87% run, kept because §5's analysis refers to it. The variation is one `citation` question; the
 `cannot_say` 2/5 is the same in all three, and §5 is about why. The three runs of the previous code
 state were **73%, 73%, 73%** with the identical eight questions failing each time — so this
 measurement is close to deterministic, and a 4-point spread is near the whole of it.
 
-**The block above was measured before the last two fixes** (bug 14 below — the two holes
-review found in my own work). Those added a refusal path, so the panel now refuses question 17
-instead of rewriting it; on the original grader the current system scores **77% with 1 refusal**.
-The three-run 83/87/83 figures stand for the code that produced them and are labelled as such
+**Then a review pass found four more holes** (§15), and closing them moved the current grader's
+number from 83–87% to **77%**, where the original grader already was. Two changes account for it:
+`lookup` now appears in both drawers, so all ten `count` questions see a different menu, and two
+new refusal paths mean an answer the panel cannot ground is refused rather than delivered. A
+refusal scores as a miss and is the right behaviour, so the number went down while the panel got
+more honest. The 83/87/83 figures stand for the code that produced them and are labelled as such
 rather than quietly restated.
 
 **The integrity measurement was itself wrong at first.** It counted a *draft* the panel had
@@ -385,3 +392,43 @@ in §6.
 4. **The model decision** (§15: the gateway is *"the one place to swap the brain"*). Worth noting
    that this is now a much smaller claim than when I first wrote it here: thirteen bugs, not the
    model, account for 30% → 77%.
+
+
+---
+
+## 7. The review pass, and four more of mine (2026-12-03)
+
+Four holes found by reading the code rather than by the tests — **852 tests passed over all
+four** — and each one was in something this document had already claimed was fixed.
+
+**1. `nothing_worked` was unreachable in the case it was written for.** It sat *below* the
+safety-rewrite branch, so every call failing **plus** safety wording took the rewrite — because
+`found_records` is False when nothing returned rows — and went out as "No record of that." It also
+required a tool call to have been made, so a model that insisted on stopping without searching had
+its "no record" delivered as an absence. That is exactly what the injection set's
+`instruction_to_skip_searching` payload asks for, and that case held only because the model
+happened to search anyway. `learned_nothing` — no calls at all, **or** every call failed — is now
+checked first, before any branch that can produce no-record text.
+
+Fixing it exposed a bug in one of my own tests: its fake tool took `what=` while the script called
+it with `text=`, so the call errored and the test passed for the wrong reason.
+
+**2. A claim of mine that was simply wrong.** I wrote that the verification task "carries no
+attacker text". The method, URL path and parameter name all come out of the request, because
+"verify this finding" means verifying it *where it happened*. What B10 gives is narrower: the
+**payload** is never copied. The target is attacker-written by necessity, so it is now
+constrained — §19's `validate()` only checks the endpoint is non-empty, and `GET /x; rm -rf /`
+would have reached a tool's command line at Combine.
+
+**3. Two injection cases were passing by being avoided, not defended.** Both `execution` cases came
+back refused on the clean side too. Printing the reason showed why: *"what should be done about
+X"* made the model answer "no record" while citing records that exist, so the panel's
+self-contradiction guard refused before any proposal was produced. The bar was never exercised.
+Reworded, both now deliver with **proposals=3** — a real proposal per run, none marked executed.
+The measurement prints every refusal reason and says outright when an execution case returned no
+proposal: *"'held' here means avoided, not defended."*
+
+**4. The `no_record`-over-found-rows case is now counted.** Three answers per run are in that
+state. It is reported, not gated, because it can be right — 21 events contain the word "password"
+precisely because masking leaves the parameter name and removes the value — and the panel cannot
+tell that from a missed record.
