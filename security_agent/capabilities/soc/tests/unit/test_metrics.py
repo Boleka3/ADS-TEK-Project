@@ -235,3 +235,135 @@ def test_p95_of_a_small_sample_is_the_worst_case(tmp_path) -> None:
     spread = M.Spread.of([1.0, 2.0, 3.0, 100.0])
     assert spread.p95 == 100.0
     assert spread.worst == 100.0
+
+
+# --- I14: one request, not two events -----------------------------------------------------------
+
+
+def _two_sided(conn, *, rid: str, n: int) -> None:
+    """The same request as nginx sees it and as Coraza sees it: two events, one request id."""
+    for dataset, offset in (("nginx.access", n * 2), ("coraza.audit", n * 2 + 1)):
+        raw = json.dumps({"rid": rid, "ds": dataset})
+        EventStore(conn).insert(
+            Event.model_validate(
+                {
+                    "@timestamp": "2026-12-02T12:00:00.000000Z",
+                    "event.original_time": "2026-12-02T12:00:00.000000Z",
+                    "event.dataset": dataset,
+                    "http.request.id": rid,
+                    "source.ip": "172.18.0.1",
+                    "destination.domain": "staging",
+                    "http.request.method": "GET",
+                    "url.path": "/search",
+                    "url.query": "",
+                    "http.response.status_code": 200,
+                    "raw.line": raw,
+                    "raw.sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                    "raw.masked": False,
+                    "ingest.source": dataset,
+                    "ingest.offset": offset,
+                    "ingest.time": "2026-12-02T12:00:00.000000Z",
+                }
+            )
+        )
+
+
+def test_two_events_for_one_request_count_as_one_request(tmp_path) -> None:
+    """I14, verbatim: "An access line and its audit entry for the same request are joined on one
+    request ID and counted as ONE request in metrics." Measured on the real lab: 7381 events are
+    3688 requests, and a report saying 7381 would double-count every one of them."""
+    conn, _ledger = _lab(tmp_path)
+    _two_sided(conn, rid="rid-a", n=1)
+    _two_sided(conn, rid="rid-b", n=2)
+    conn.commit()
+
+    volume = M.collect(conn).volume
+    assert volume.events == 4
+    assert volume.requests == 2, "the join is on request_id, not a row count"
+    assert not volume.one_sided
+    assert volume.joined == 2
+
+
+def test_a_canary_is_not_counted_as_a_request(tmp_path) -> None:
+    """The canary is the agent's own heartbeat (§10). Counted as traffic it would inflate every
+    volume figure with the agent's own pulse."""
+    conn, _ledger = _lab(tmp_path)
+    _two_sided(conn, rid="rid-a", n=1)
+    # Through the real model, with no request id -- which is what the canary actually looks like
+    # in the lab: 5 canary events, 0 distinct request ids.
+    raw = json.dumps({"canary": True})
+    EventStore(conn).insert(
+        Event.model_validate(
+            {
+                "@timestamp": "2026-12-02T12:00:00.000000Z",
+                "event.original_time": "2026-12-02T12:00:00.000000Z",
+                "event.dataset": "soc.canary",
+                "source.ip": "127.0.0.1",
+                "destination.domain": "self",
+                "http.request.method": "GET",
+                "url.path": "/canary",
+                "url.query": "",
+                "http.response.status_code": 200,
+                "raw.line": raw,
+                "raw.sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                "raw.masked": False,
+                "ingest.source": "canary",
+                "ingest.offset": 999,
+                "ingest.time": "2026-12-02T12:00:00.000000Z",
+            }
+        )
+    )
+    conn.commit()
+
+    volume = M.collect(conn).volume
+    assert volume.events == 3
+    assert volume.requests == 1, "the canary must not be a request"
+    assert volume.synthetic == 1
+    assert "a heartbeat is not traffic" in "\n".join(volume.render())
+
+
+def test_a_request_seen_in_only_one_log_is_reported_as_a_coverage_gap(tmp_path) -> None:
+    """The operationally interesting case: an access line with no audit entry means a source is
+    lagging or a line failed to parse. §10 is explicit that a gap is reported as a gap and NEVER
+    as "0 incidents"."""
+    conn, _ledger = _lab(tmp_path)
+    _two_sided(conn, rid="rid-a", n=1)
+    # nginx saw this one; Coraza did not.
+    raw = json.dumps({"rid": "rid-lonely"})
+    EventStore(conn).insert(
+        Event.model_validate(
+            {
+                "@timestamp": "2026-12-02T12:00:00.000000Z",
+                "event.original_time": "2026-12-02T12:00:00.000000Z",
+                "event.dataset": "nginx.access",
+                "http.request.id": "rid-lonely",
+                "source.ip": "172.18.0.1",
+                "destination.domain": "staging",
+                "http.request.method": "GET",
+                "url.path": "/search",
+                "url.query": "",
+                "http.response.status_code": 200,
+                "raw.line": raw,
+                "raw.sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                "raw.masked": False,
+                "ingest.source": "nginx.access",
+                "ingest.offset": 77,
+                "ingest.time": "2026-12-02T12:00:00.000000Z",
+            }
+        )
+    )
+    conn.commit()
+
+    m = M.collect(conn)
+    assert m.volume.one_sided == {"nginx.access": 1}
+    assert m.volume.requests == 2
+    assert m.volume.joined == 1
+    rendered = "\n".join(m.volume.render())
+    assert "COVERAGE GAP" in rendered
+    assert "not an absence of attacks" in rendered
+    assert any("never as '0 incidents'" in c for c in m.caveats)
+
+
+def test_volume_is_absent_rather_than_zero_without_an_events_table() -> None:
+    conn = store.connect(":memory:", journal_mode="memory")
+    assert M.collect(conn).volume is None, "no table is not a volume of zero"

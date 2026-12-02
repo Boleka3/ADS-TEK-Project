@@ -112,20 +112,79 @@ class Spread:
         return out
 
 
+@dataclass(frozen=True)
+class Volume:
+    """I14: *"An access line and its audit entry for the same request are joined on one request ID
+    and counted as **one request** in metrics."*
+
+    Reported because §24 P0 lists it as a build item and nothing surfaced it: the join existed in
+    a count tool and nowhere an operator would see it. 7381 events is 3688 requests, and a report
+    that said "7381" would be double-counting every single one.
+
+    `one_sided` is the operationally interesting number. A request seen by nginx but not by Coraza
+    (or the reverse) means a source is lagging or a line failed to parse — a **coverage gap**, and
+    §10 is explicit that a gap is reported as a gap and never as "0 incidents".
+    """
+
+    events: int
+    requests: int
+    synthetic: int
+    per_dataset: dict[str, int]
+    #: Request ids present in one log but not the other, with the count per side.
+    one_sided: dict[str, int]
+
+    @property
+    def joined(self) -> int:
+        return self.requests - sum(self.one_sided.values())
+
+    def render(self) -> list[str]:
+        lines = [
+            f"  events stored             : {self.events}",
+            f"  requests (I14 join)       : {self.requests}"
+            + ("" if self.requests == 0 else
+               f"  — the {self.events} events above are {self.requests} requests: an access line "
+               "and its audit entry are one request, not two"),
+        ]
+        if self.synthetic:
+            lines.append(
+                f"  synthetic (canary)        : {self.synthetic}, excluded from requests — a "
+                "heartbeat is not traffic"
+            )
+        for dataset, count in sorted(self.per_dataset.items()):
+            lines.append(f"      {dataset:20} {count}")
+        if self.one_sided:
+            for side, count in sorted(self.one_sided.items()):
+                lines.append(
+                    f"  COVERAGE GAP              : {count} request(s) seen only in {side}. "
+                    "A gap, not an absence of attacks."
+                )
+        elif self.requests:
+            lines.append(
+                f"  both sides present        : {self.joined}/{self.requests} — no coverage gap"
+            )
+        return lines
+
+
 @dataclass
 class Metrics:
-    """§22's three, with what each is measured over."""
+    """§22's three, plus I14's request count, with what each is measured over."""
 
     time_to_detect_total: Spread
     time_to_detect_detector: Spread
     time_to_triage: Spread
     cases_per_hour: float | None
+    volume: Volume | None = None
     caveats: list[str] = field(default_factory=list)
 
     def render(self) -> str:
         lines = [
             "§22 reported metrics (reported, NOT gated)",
             "",
+        ]
+        if self.volume is not None:
+            lines.extend(self.volume.render())
+            lines.append("")
+        lines += [
             f"  time-to-detect, total     : {self.time_to_detect_total.render()}",
             "      request -> alert. What an operator experiences; includes the tailing cadence.",
             f"  time-to-detect, detector  : {self.time_to_detect_detector.render()}",
@@ -153,6 +212,17 @@ class Metrics:
             }
 
         return {
+            "volume": (
+                None
+                if self.volume is None
+                else {
+                    "events": self.volume.events,
+                    "requests_i14_join": self.volume.requests,
+                    "synthetic_excluded": self.volume.synthetic,
+                    "per_dataset": dict(self.volume.per_dataset),
+                    "one_sided_coverage_gap": dict(self.volume.one_sided),
+                }
+            ),
             "time_to_detect_total": spread(self.time_to_detect_total),
             "time_to_detect_detector": spread(self.time_to_detect_detector),
             "time_to_triage": spread(self.time_to_triage),
@@ -212,11 +282,62 @@ def _triage_latencies(conn: sqlite3.Connection) -> tuple[list[float], int]:
     return seconds, untied
 
 
+#: Datasets that are the agent's own heartbeat, not visitor traffic. A canary counted as a request
+#: would inflate every volume figure with the agent's own pulse.
+SYNTHETIC_DATASETS = ("soc.canary",)
+
+#: The two sides of one request (§8). A request id in one but not the other is a coverage gap.
+JOINED_DATASETS = ("nginx.access", "coraza.audit")
+
+
+def _volume(conn: sqlite3.Connection) -> Volume | None:
+    try:
+        per_dataset = {
+            row["dataset"]: int(row["n"])
+            for row in conn.execute(
+                "SELECT dataset, count(*) AS n FROM events GROUP BY dataset"
+            ).fetchall()
+        }
+        events = sum(per_dataset.values())
+        synthetic = sum(per_dataset.get(d, 0) for d in SYNTHETIC_DATASETS)
+        placeholders = ",".join("?" for _ in SYNTHETIC_DATASETS)
+        requests = conn.execute(
+            "SELECT count(DISTINCT request_id) FROM events "
+            f"WHERE request_id IS NOT NULL AND dataset NOT IN ({placeholders})",
+            SYNTHETIC_DATASETS,
+        ).fetchone()[0]
+
+        one_sided: dict[str, int] = {}
+        left, right = JOINED_DATASETS
+        for side, other in ((left, right), (right, left)):
+            missing = conn.execute(
+                "SELECT count(*) FROM ("
+                "  SELECT request_id FROM events WHERE dataset = ? AND request_id IS NOT NULL"
+                "  EXCEPT"
+                "  SELECT request_id FROM events WHERE dataset = ?"
+                ")",
+                (side, other),
+            ).fetchone()[0]
+            if missing:
+                one_sided[side] = int(missing)
+    except sqlite3.Error:
+        return None
+
+    return Volume(
+        events=events,
+        requests=int(requests),
+        synthetic=synthetic,
+        per_dataset=per_dataset,
+        one_sided=one_sided,
+    )
+
+
 def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> Metrics:
     """Read the three metrics out of the store. Never raises on a missing table: a metric that
     cannot be computed is reported as absent, which is not the same as zero."""
     total, detector = _detect_latencies(conn)
     triage, untied = _triage_latencies(conn)
+    volume = _volume(conn)
 
     triage_spread = Spread.of(triage)
     cases_per_hour = (
@@ -253,7 +374,14 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
         )
     caveats.extend(extra_caveats)
 
+    if volume is not None and volume.one_sided:
+        caveats.append(
+            "Some requests appear in only one of the two logs. That is a coverage gap in the "
+            "data, and §10 is explicit that a gap is reported as a gap, never as '0 incidents'."
+        )
+
     return Metrics(
+        volume=volume,
         time_to_detect_total=Spread.of(total),
         time_to_detect_detector=Spread.of(detector),
         time_to_triage=triage_spread,
