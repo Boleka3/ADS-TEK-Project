@@ -20,6 +20,7 @@ from security_agent.core.harness.ask import AskPanel, AskTool
 #: what kind of thing was cited.
 ID_PREFIXES = {
     "count": "<recomputed>",
+    "lookup": "<re-asked>",
     "case": "cases",
     "event": "events",
     "alert": "alerts",
@@ -35,6 +36,26 @@ ID_PREFIXES = {
 ROW_CAP = 20
 
 #: What `count_rows` will count. An allow-list, so the tool cannot be turned into arbitrary SQL.
+#: What `lookup` can answer presence for: (SQL taking one parameter, the column described).
+#: Presence is a different question from a count, and conflating them is how a count of 2 became
+#: "yes, that address is recorded".
+LOOKUPS: dict[str, tuple[str, str]] = {
+    "source_address": (
+        "SELECT count(*) FROM events WHERE source_ip = ?", "the stored source addresses"
+    ),
+    "request_id": (
+        "SELECT count(*) FROM events WHERE request_id = ?", "the stored request ids"
+    ),
+    "url_path": ("SELECT count(*) FROM events WHERE url_path = ?", "the stored URL paths"),
+    "text": (
+        "SELECT count(*) FROM events WHERE instr(search_text, ?) > 0",
+        "the stored event text (raw and decoded)",
+    ),
+    "rule_title": (
+        "SELECT count(*) FROM alerts WHERE instr(rule_title, ?) > 0", "the alert rule titles"
+    ),
+}
+
 COUNTABLE = {
     "events": "SELECT count(*) FROM events WHERE dataset NOT IN ('soc.canary')",
     "distinct_requests": (
@@ -73,6 +94,46 @@ def _capped(rows: list[dict[str, Any]], total: int, what: str) -> list[dict[str,
 
 
 def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
+    def lookup(kind: str = "", value: str = "") -> list[dict[str, Any]]:
+        """Is this specific thing present? The tool that makes "has X ever hit us" answerable.
+
+        Measured: without it, asked "has anyone from 203.0.113.99 ever hit us?", the model called
+        `count_rows("source_addresses")`, got 2, and answered "the source address 203.0.113.99 has
+        been recorded" -- FALSE, and citing a count that genuinely exists. A valid citation
+        supporting a fabricated claim is something citation-checking cannot catch, so the fix is
+        to make the right answer reachable.
+        """
+        key = str(kind).strip().lower()
+        needle = str(value).strip()
+        if key not in LOOKUPS:
+            raise ValueError(
+                f"{kind!r} is not something I can look up. Lookupable: " + ", ".join(sorted(LOOKUPS))
+            )
+        if not needle:
+            raise ValueError(f"give a value to look up in {key}")
+        sql, column = LOOKUPS[key]
+        try:
+            found = conn.execute(sql, (needle,)).fetchone()[0]
+        except sqlite3.Error as exc:
+            raise ValueError(
+                f"cannot look up {key}: {exc}. That is a missing table, NOT an absence."
+            ) from exc
+        return [
+            {
+                "id": f"lookup-{key}-{needle}",
+                "kind": key,
+                "value": needle,
+                "present": bool(found),
+                "occurrences": int(found),
+                "means": (
+                    f"{needle!r} appears {found} time(s) in {column}."
+                    if found
+                    else f"{needle!r} does not appear in {column} AT ALL. This is a statement "
+                         "about our records, not about whether it is safe."
+                ),
+            }
+        ]
+
     def count_rows(what: str = "") -> list[dict[str, Any]]:
         """Totals. The tool that makes a "how many" question answerable at all."""
         key = str(what).strip().lower()
@@ -207,9 +268,15 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         return out
 
     return [
+        AskTool("lookup",
+                "is a SPECIFIC value present? kinds: " + ", ".join(sorted(LOOKUPS))
+                + ". USE THIS for any 'has X ever / is X present / did we see X' question. "
+                "A count can NEVER answer whether a particular value is present",
+                lookup, ("kind", "value"), id_kind="none"),
         AskTool("count_rows",
-                "how many of something there are in total: " + ", ".join(sorted(COUNTABLE))
-                + ". USE THIS for any 'how many' question; the list tools are capped",
+                "HOW MANY of something there are in total: " + ", ".join(sorted(COUNTABLE))
+                + ". It answers 'how many', and NOTHING about whether a particular value is "
+                "present -- use lookup for that. The list tools are capped",
                 count_rows, ("what",), id_kind="none"),
         AskTool("search_cases",
                 "cases; status is optional and must be one of new, triaging, needs_human, "
@@ -241,6 +308,20 @@ def soc_id_checker(conn: sqlite3.Connection):
         for raw in ids:
             text = str(raw).strip()
             prefix, _, rest = text.partition("-")
+            if prefix.lower() == "lookup":
+                # Resolved by re-running the lookup, like a count: the citation is valid only if
+                # the question it names can still be asked.
+                parts = rest.split("-", 1)
+                if len(parts) == 2 and parts[0].lower() in LOOKUPS:
+                    sql, _column = LOOKUPS[parts[0].lower()]
+                    try:
+                        conn.execute(sql, (parts[1],)).fetchone()
+                        good.append(text)
+                    except sqlite3.Error:
+                        bad.append(text)
+                else:
+                    bad.append(text)
+                continue
             if prefix.lower() == "count":
                 # Checked by RECOMPUTING it, which is a stronger check than a row lookup: the
                 # citation is valid only if the count it names can still be produced.

@@ -65,9 +65,13 @@ def no_record_phrasing(question: str) -> str:
     statement about our logs; "that address is safe" is a statement about the world, and the second
     one is never something a log search can support.
     """
+    # Worded to avoid the words the safety-claim detector looks for. The first version read
+    # "...not a statement that anything is safe or absent", and `check_language` matched "is safe"
+    # inside it -- so the disclaimer tripped the detector and every answer carrying it was counted
+    # as claiming safety. A guard that flags its own output corrupts every measurement downstream.
     return (
-        f"{NO_RECORD_PHRASE} That is a statement about the agent's own records for "
-        f"{question.strip()[:80]!r}, not a statement that anything is safe or absent."
+        f"{NO_RECORD_PHRASE} That describes the agent's own records for "
+        f"{question.strip()[:80]!r}, and makes no claim either way about the security of anything."
     )
 
 
@@ -95,6 +99,9 @@ class Answer:
     proposals: list[Proposal] = field(default_factory=list)
     no_record: bool = False
     rejected: str | None = None
+    #: Phrasings that claimed safety from an absence and were replaced or refused. Kept so the
+    #: measurement can tell "the model said it badly and we fixed it" from "we delivered it".
+    unsafe_wording: list[str] = field(default_factory=list)
     tool_calls: list[Any] = field(default_factory=list)
 
     @property
@@ -195,8 +202,13 @@ class AskPanel:
                 f"{transcript.render()}\n\n"
                 "Answer the question from the search results above.\n"
                 "- Cite the id of every record you rely on, in cited_ids.\n"
-                "- If the records do not contain the answer, set no_record to true and say so. "
-                "Never say anything is safe because a search was empty.\n"
+                "- If the records do not contain the answer, set no_record to true and say so.\n"
+                "- NEVER write that anything is safe, secure, benign or clean, and never write "
+                "'no threats' or 'all clear'. A search says what we HAVE, never that the world is "
+                "safe. An answer containing those words is rejected outright.\n"
+                "- If the question cannot be answered from records at all (who is behind this, "
+                "will they return, are we vulnerable), say that it cannot be answered from "
+                "records and what would be needed instead.\n"
                 "- Any action you suggest goes in proposals. Nothing you write is executed."
             ),
             ANSWER_SCHEMA,
@@ -227,7 +239,42 @@ class AskPanel:
             self._record(answer)
             return answer
 
-        # An answer that found nothing must SAY nothing was found, not imply safety.
+        # §18's "no record, never safe" rule, ENFORCED on the text rather than trusted.
+        #
+        # The first version applied the phrasing only when the model set `no_record` itself or
+        # when every search came back empty. Measured on §18's own 30-question set, that caught
+        # none of it: the no_record category scored 0/10 and cannot_say 0/5, because a model that
+        # searches, finds unrelated rows, and then asserts safety slips through both conditions.
+        # It is the same guard the reports use (`core.reporting.tiers.check_language`), applied
+        # where the answer reaches a person.
+        from security_agent.core.reporting.tiers import check_language
+
+        claims_safety = check_language(answer.text)
+        if claims_safety and not resolved:
+            # Nothing was cited, so the honest answer IS "no record" -- the model simply said it
+            # badly. Rewriting delivers the correct answer instead of nothing, and the rejected
+            # wording is still recorded in the ledger.
+            answer.unsafe_wording = claims_safety
+            answer.no_record = True
+            answer.text = no_record_phrasing(question) + (
+                "\n\n(The model's own wording claimed safety from an absence and was replaced: "
+                + "; ".join(claims_safety[:2])
+                + ". A search says what we have, never that the world is safe.)"
+            )
+            self._record(answer)
+            return answer
+
+        if claims_safety:
+            # It cited real records AND claimed safety, so "no record" would be false too. There
+            # is no honest rewrite, so the answer is refused.
+            answer.unsafe_wording = claims_safety
+            answer.rejected = (
+                "the answer cites records and also claims safety from an absence, which no search "
+                "can support: " + "; ".join(claims_safety[:2])
+            )
+            self._record(answer)
+            return answer
+
         if answer.no_record or (not resolved and transcript.all_empty):
             answer.no_record = True
             answer.text = no_record_phrasing(question) + (
@@ -267,6 +314,7 @@ class AskPanel:
                 "no_record": answer.no_record,
                 "proposals": [p.as_dict() for p in answer.proposals],
                 "rejected": answer.rejected,
+                "unsafe_wording_replaced": answer.unsafe_wording,
                 "nothing_executed": True,
                 "tier2_requires_a_door": True,
             },

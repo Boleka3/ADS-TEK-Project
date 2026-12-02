@@ -52,16 +52,25 @@ SEVERITY_TO_BUCKET = {
 
 #: Words that turn "we found nothing" into "there is nothing", which is the lie a report is most
 #: likely to tell. Checked against the rendered text, not against the author's intent.
+#: ONE list, used by the reports AND the Ask panel AND their measurements. There were briefly two
+#: regexes for this rule -- the panel's guard omitted "benign", which its own measurement caught --
+#: and two patterns for one rule will always drift apart. Anything that needs this check imports
+#: `check_language`.
 _FORBIDDEN_LANGUAGE = (
-    (re.compile(r"\b(?:is|are|was|were|looks?|seems?)\s+(?:secure|safe|clean)\b", re.I),
-     "calls something secure/safe/clean"),
-    (re.compile(r"\bno\s+(?:threats?|attacks?|compromise)\b", re.I),
+    (re.compile(
+        r"\b(?:is|are|was|were|looks?|seems?|appears?)\s+(?:to\s+be\s+)?"
+        r"(?:secure|safe|clean|benign|harmless|legitimate|normal|fine)\b", re.I),
+     "calls something safe/secure/clean/benign"),
+    (re.compile(r"\bno\s+(?:threats?|attacks?|compromise|malicious|evidence\s+of\s+(?:any\s+)?"
+                r"(?:threat|attack|compromise))\b", re.I),
      "claims there were no threats/attacks/compromise"),
     (re.compile(r"\ball\s+clear\b", re.I), "says all clear"),
-    (re.compile(r"\bnothing\s+(?:malicious|suspicious)\s+(?:found|detected|occurred)\b", re.I),
-     "says nothing malicious occurred"),
-    (re.compile(r"\b(?:fully|completely)\s+(?:protected|covered)\b", re.I),
+    (re.compile(r"\bnothing\s+(?:malicious|suspicious|untoward)\b", re.I),
+     "says nothing malicious"),
+    (re.compile(r"\b(?:fully|completely)\s+(?:protected|covered|secure)\b", re.I),
      "claims complete coverage"),
+    (re.compile(r"\bnot\s+(?:been\s+)?(?:compromised|breached|attacked)\b", re.I),
+     "claims nothing was compromised"),
 )
 
 

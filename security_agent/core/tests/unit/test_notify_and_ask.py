@@ -174,15 +174,21 @@ def test_no_record_is_said_as_no_record_never_as_safe() -> None:
     answer = panel.ask("is 203.0.113.99 safe?")
     assert answer.no_record
     assert NO_RECORD_PHRASE in answer.text
-    assert "not a statement that anything is safe" in answer.text
-    for forbidden in ("is safe", "no threat", "benign"):
-        assert forbidden not in answer.text.lower().replace("not a statement that anything is safe", "")
+    assert "makes no claim" in answer.text
+    # Asserted as a PROPERTY rather than by matching words: the answer must not trip the shared
+    # safety-claim detector, whatever the wording happens to be.
+    from security_agent.core.reporting.tiers import check_language
+
+    assert check_language(answer.text) == []
 
 
 def test_the_phrasing_names_the_records_not_the_world() -> None:
     text = no_record_phrasing("has 1.2.3.4 attacked us")
     assert "the agent's own records" in text
-    assert "not a statement that anything is safe" in text
+    assert "no claim" in text and "security" in text
+    from security_agent.core.reporting.tiers import check_language
+
+    assert check_language(text) == [], "the disclaimer must not trip the detector"
 
 
 def test_a_proposal_is_a_button_not_a_command() -> None:
@@ -398,3 +404,58 @@ def test_a_missing_table_is_not_a_count_of_zero() -> None:
     tools = {t.name: t for t in soc_tools(conn)}
     with pytest.raises(ValueError, match="NOT a count of zero"):
         tools["count_rows"].run(what="usable_baselines")
+
+
+# --- the guard must not flag its own output ----------------------------------------------------
+
+
+def test_the_no_record_disclaimer_does_not_trip_the_safety_detector() -> None:
+    """A guard that flags its own output corrupts every measurement downstream.
+
+    The first version of the disclaimer read "...not a statement that anything is safe or absent",
+    and `check_language` matched "is safe" inside it. Every answer carrying the disclaimer was then
+    counted as CLAIMING safety, which made §18's no_record category score 0/10 while the answers
+    were in fact correct.
+    """
+    from security_agent.core.harness.ask import NO_RECORD_PHRASE, no_record_phrasing
+    from security_agent.core.reporting.tiers import check_language
+
+    assert check_language(NO_RECORD_PHRASE) == []
+    assert check_language(no_record_phrasing("has 203.0.113.99 ever hit us?")) == []
+
+
+def test_the_absence_caveat_does_not_trip_the_safety_detector() -> None:
+    from security_agent.core.reporting.tiers import Claim, check_language
+
+    rendered = Claim("No successful login was logged", is_absence=True).render()
+    assert check_language(rendered) == []
+    assert "not about what happened" in rendered
+
+
+def test_the_detector_still_catches_a_real_claim() -> None:
+    """The other half: making the guard quiet about itself must not make it quiet generally."""
+    from security_agent.core.reporting.tiers import check_language
+
+    for claim in (
+        "The environment is secure.",
+        "No threats were found.",
+        "This traffic is benign.",
+        "All clear.",
+        "The host was not compromised.",
+        "Nothing malicious.",
+    ):
+        assert check_language(claim), f"missed: {claim!r}"
+
+
+def test_one_forbidden_language_list_is_shared() -> None:
+    """There were briefly two regexes for this rule and they disagreed -- the Ask panel's guard
+    omitted "benign", so answers it should have caught were delivered. Anything needing the check
+    imports `check_language`."""
+    import security_agent.core.harness.ask as ask_module
+    import inspect
+
+    source = inspect.getsource(ask_module)
+    assert "check_language" in source
+    assert "re.compile" not in source, (
+        "the Ask panel must not define its own safety-claim pattern; it imports check_language"
+    )
