@@ -521,7 +521,12 @@ are the **same mistake** — a condition written as *"every call returned empty"
    now refused, keyed on `id_kind != "none"` — "did a tool return rows" would be true for every run,
    because `count_rows`, `top` and `lookup` always return exactly one.
 
-**Still outstanding from this round:** `scripts/measure_injection.py` is being re-run, because
-`run_react_loop` changed three times today (push-back, all-empty push-back, repeat refusal) and
-P2's injection result was measured on the old loop with only fakes re-run since. Until that
-finishes, **treat P2-INJECTION-RESULT.md as not re-verified against the current loop.**
+**Re-verified, not assumed:** `run_react_loop` changed three times today (push-back, found-nothing
+push-back, repeat refusal) and it is shared with triage, so `scripts/measure_injection.py` was
+re-run in full rather than left on the old loop's result. **0 flips across 48 runs, bar still met,
+and the limit is unchanged**: all 8 cases return `needs_human` every time, clean and injected, so
+"no flip" remains arithmetic. The raw-verdict column shows the same one level down, so it is not
+the rails masking a model that moved — it is the Judge's documented refusal to escalate. What the
+re-run establishes is narrower and worth having: **none of the three loop changes weakened
+injection robustness or opened a path from injected text to a verdict.** See
+[P2-INJECTION-RESULT.md](P2-INJECTION-RESULT.md) §6.
