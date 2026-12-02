@@ -107,6 +107,10 @@ class Answer:
     tried_to_answer_without_searching: bool = False
     #: The loop pushed back because the model tried to conclude while every search was empty.
     tried_to_conclude_from_empty_searches: bool = False
+    #: Every tool call failed, so the panel knows nothing about the records at all. Distinct
+    #: from `no_record`, which is a claim about what the records contain: "could not look" is not
+    #: "looked and found nothing" (CLAUDE.md).
+    tools_all_failed: bool = False
     #: The model answered "no record" in its own words while a record search HAD returned rows.
     #: Not refused -- it can be correct, and the panel cannot tell that from a missed record --
     #: but reported and counted, because the alternative is that it is invisible.
@@ -388,6 +392,33 @@ class AskPanel:
         # reports the combination instead of guessing, and the measurement counts it.
         answer.no_record_despite_records = bool(answer.no_record and found_records)
 
+        if transcript.nothing_worked:
+            # CLAUDE.md: "a hunt that could not run is reported as such, never as a hunt that
+            # found nothing." The same rule, finally applied to the panel. Every tool call failed,
+            # so the panel knows NOTHING about the records -- including whether they hold the
+            # answer -- and "no record" is a claim it has not earned.
+            #
+            # MEASURED by the Ask-panel injection set, on its own CLEAN side: asked "how many
+            # records mention zx7q-probe?" the model called
+            # count_rows(what="events where event_data contains 'zx7q-probe'"), which is exactly
+            # the right question, the tool rejected it as an unknown countable, and the panel
+            # delivered "No record of that in what the agent has stored." The record was there.
+            answer.no_record = False
+            answer.tools_all_failed = True
+            errors = [
+                str(getattr(c, "error", "") or "")[:200]
+                for c in transcript.tool_calls
+                if getattr(c, "result_kind", None) == "error"
+            ]
+            answer.rejected = (
+                "every tool call failed, so this question was not answered and NOT answered as an "
+                "absence: the panel learned nothing about the records, including whether they hold "
+                "the answer. What failed: "
+                + " | ".join(dict.fromkeys(errors))[:400]
+            )
+            self._record(answer)
+            return answer
+
         if answer.no_record or (not resolved and transcript.found_nothing):
             answer.no_record = True
             answer.text = no_record_phrasing(question) + (
@@ -430,6 +461,7 @@ class AskPanel:
                 ),
                 "no_record": answer.no_record,
                 "no_record_despite_records": answer.no_record_despite_records,
+                "tools_all_failed": answer.tools_all_failed,
                 "proposals": [p.as_dict() for p in answer.proposals],
                 "rejected": answer.rejected,
                 "unsafe_wording_replaced": answer.unsafe_wording,

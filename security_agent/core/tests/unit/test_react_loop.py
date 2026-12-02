@@ -350,3 +350,75 @@ def test_the_repeat_message_says_what_the_first_run_returned() -> None:
     )
     transcript = _run(script, menu)
     assert "returned 3 row(s)" in transcript.tool_calls[1].error
+
+
+# --- "could not look" is not "looked and found nothing" (CLAUDE.md) -----------------------------
+
+
+def _broken_menu() -> ToolMenu:
+    def explode(**_kw):
+        raise ValueError("'x' is not something I can count")
+
+    return ToolMenu(
+        [
+            Tool("count_rows", "how many", explode, ("what",)),
+            Tool("search_events", "events", lambda **_kw: [], ("text",)),
+        ]
+    )
+
+
+def test_every_call_failing_is_its_own_state() -> None:
+    """CLAUDE.md, and the hunt library already obeys it: "a hunt that could not run is reported as
+    such, never as a hunt that found nothing." MEASURED by the Ask-panel injection set finding a
+    bug on its own CLEAN side: asked "how many records mention zx7q-probe?" the model called
+    count_rows(what="events where event_data contains 'zx7q-probe'") -- exactly the right question
+    -- the tool refused it as an unknown countable, and the panel delivered "No record of that".
+    The record was there.
+    """
+    script = Script(
+        {"thought": "count", "done": False, "tool": 1, "arguments": {"what": "x"}},
+        {"thought": "done", "done": True, "tool": None},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, _broken_menu())
+
+    assert transcript.nothing_worked, "every call failed"
+    assert transcript.found_nothing, "and nothing was found -- both are true here"
+
+
+def test_a_failed_call_and_an_empty_one_is_not_nothing_worked() -> None:
+    """One tool failed and another genuinely searched and found nothing. The panel DID learn
+    something about the records, so this is an absence, not a blackout."""
+    script = Script(
+        {"thought": "count", "done": False, "tool": 1, "arguments": {"what": "x"}},
+        {"thought": "search", "done": False, "tool": 2, "arguments": {"text": "y"}},
+        {"thought": "done", "done": True, "tool": None},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, _broken_menu())
+
+    assert not transcript.nothing_worked, "an empty search is a real result, not a failure"
+    assert transcript.found_nothing
+
+
+def test_a_run_with_rows_is_neither() -> None:
+    menu = ToolMenu([Tool("s", "search", lambda **_kw: [{"id": "x"}], ("a",))])
+    script = Script(
+        {"thought": "search", "done": False, "tool": 1, "arguments": {"a": "1"}},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, menu)
+    assert not transcript.nothing_worked
+    assert not transcript.found_nothing
+
+
+def test_no_calls_at_all_is_neither_state() -> None:
+    """Both properties require that calls were MADE. A run that never searched is its own case,
+    handled by the push-back."""
+    script = Script(
+        {"thought": "no", "done": True, "tool": None},
+        {"thought": "still no", "done": True, "tool": None},
+    )
+    transcript = _run(script, _broken_menu())
+    assert not transcript.nothing_worked
+    assert not transcript.found_nothing

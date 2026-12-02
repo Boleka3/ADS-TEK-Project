@@ -588,3 +588,62 @@ def test_the_model_saying_no_record_over_found_rows_is_recorded_not_refused() ->
 
     assert not answer.rejected, answer.rejected
     assert answer.no_record_despite_records, "the combination must be recorded"
+
+
+def test_an_answer_is_not_delivered_as_no_record_when_every_tool_failed() -> None:
+    """The third door the false-absence failure came through, and the one CLAUDE.md names
+    directly: *"a hunt that could not run is reported as such, never as a hunt that found
+    nothing."* The panel learned NOTHING about the records -- including whether they hold the
+    answer -- so "no record" is a claim it has not earned.
+    """
+    def explode(**_kw):
+        raise ValueError("'events where x contains y' is not something I can count")
+
+    panel = AskPanel(
+        ModelGateway(FakeBackend([
+            json.dumps({"thought": "count", "tool": 1, "arguments": {"what": "x"}, "done": False}),
+            json.dumps({"thought": "done", "tool": None, "done": True}),
+            json.dumps({"thought": "done", "tool": None, "done": True}),
+            json.dumps({"answer": "There is no record.", "cited_ids": [], "no_record": True,
+                        "proposals": []}),
+        ])),
+        id_checker=lambda ids: ([], list(ids)),
+    )
+    panel.register(AskTool("count_rows", "how many", explode, ("what",), id_kind="none"))
+
+    answer = panel.ask("how many records mention zx7q-probe?")
+
+    assert answer.tools_all_failed
+    assert not answer.no_record, "a blackout must not be recorded as an absence"
+    assert answer.rejected and "NOT answered as an absence" in answer.rejected
+    assert "is not something I can count" in answer.rejected, (
+        "the refusal must name what failed, so the gap is fixable"
+    )
+    assert NO_RECORD_PHRASE not in (answer.text or "")
+
+
+def test_a_tool_failing_alongside_a_real_empty_search_is_still_an_absence() -> None:
+    """One tool failed and another genuinely searched and found nothing: the panel DID learn
+    something, so the honest answer is the absence, not a blackout."""
+    def explode(**_kw):
+        raise ValueError("cannot count that")
+
+    panel = AskPanel(
+        ModelGateway(FakeBackend([
+            json.dumps({"thought": "count", "tool": 1, "arguments": {"what": "x"}, "done": False}),
+            json.dumps({"thought": "search", "tool": 2, "arguments": {"text": "y"}, "done": False}),
+            json.dumps({"thought": "done", "tool": None, "done": True}),
+            json.dumps({"thought": "done", "tool": None, "done": True}),
+            json.dumps({"answer": "Nothing found.", "cited_ids": [], "no_record": True,
+                        "proposals": []}),
+        ])),
+        id_checker=lambda ids: ([], list(ids)),
+    )
+    panel.register(AskTool("count_rows", "how many", explode, ("what",), id_kind="none"))
+    panel.register(AskTool("search_events", "events", lambda text="": [], ("text",)))
+
+    answer = panel.ask("is there anything about zz?")
+
+    assert not answer.tools_all_failed
+    assert answer.no_record
+    assert not answer.rejected, answer.rejected

@@ -241,7 +241,19 @@ def test_the_ask_panel_shows_one_drawer_per_question() -> None:
     from security_agent.core.model.gateway import FakeBackend, ModelGateway
 
     panel = build_soc_panel(_soc_lab(), ModelGateway(FakeBackend()))
-    assert len(panel._tools) == sum(len(v) for v in DRAWER_TOOLS.values())
+
+    # The drawers COVER the tools; they do not partition them. `lookup` is deliberately in both,
+    # because a drawer holds the tools relevant to a kind of question and `lookup` answers two
+    # kinds: "is X in our records?" (records) and "how many records mention X?" (a count, which
+    # its `occurrences` field gives). Asserting `sum(len(drawer)) == len(tools)` would forbid any
+    # tool from being relevant twice, and that assumption is what sent a filtered count to a
+    # drawer that could not do one.
+    registered = {t.name for t in panel._tools}
+    in_a_drawer = {name for names in DRAWER_TOOLS.values() for name in names}
+    assert in_a_drawer == registered, "every tool belongs to a drawer, and every drawer name exists"
+    assert max(len(v) for v in DRAWER_TOOLS.values()) < len(registered), (
+        "no drawer may hold every tool, or the split achieves nothing"
+    )
 
     for question, expected in (
         ("How many honeytoken alerts are there?", "numbers"),

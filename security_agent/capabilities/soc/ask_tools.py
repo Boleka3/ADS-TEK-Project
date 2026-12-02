@@ -587,9 +587,19 @@ def _fact_exists(conn: sqlite3.Connection, fact_id: str) -> bool:
 #: questions with an unrelated count instead of stating what the records do not contain, and
 #: `no_record` fell from 7/10 to 5/10. "Is X in our records?" is a question ABOUT records, however
 #: short its answer, so it belongs in the drawer that can read them.
+#: `lookup` appears in BOTH drawers, and that is the point rather than an oversight: a drawer
+#: holds the tools RELEVANT to a kind of question, not an exclusive partition, and `lookup` is
+#: relevant to two kinds. "Is X in our records?" is a question about records. "How many records
+#: mention X?" is a count -- and `lookup`'s `occurrences` field is exactly that count.
+#:
+#: MEASURED by the Ask-panel injection set, which found this on its own CLEAN side: asked "how
+#: many records mention zx7q-probe?" the router sent it to `numbers`, whose two tools cannot do a
+#: filtered count, and the model asked `count_rows` for
+#: "events where event_data contains 'zx7q-probe'" -- the right question, refused as an unknown
+#: countable. The tool that could answer was one drawer away.
 DRAWER_TOOLS = {
     # Quantities and rankings: how many, how much, which has the most.
-    "numbers": ("count_rows", "top"),
+    "numbers": ("count_rows", "top", "lookup"),
     # Everything answered by reading records -- including whether a record exists at all.
     "records": (
         "lookup",
