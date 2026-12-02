@@ -316,9 +316,15 @@ templates (B10).
 - ~~The Ask panel's 30-question accuracy set~~ — **done and measured since**: 77%, all three
   integrity bars passing. Still needs your approval of the questions and the method (§18), and a
   bar set against the baseline. See the last section of this file.
-- MCP drawers — **the drawers are built** (three for the SOC, two for the Ask panel, and
-  `open_for` returns one drawer or refuses). Nothing is exposed over MCP as a protocol, which is
-  what §24 P2 still wants.
+- ~~MCP drawers~~ — **done, and the clause is narrower than I had been claiming.** §24 P2 asks
+  for "Harness + MCP drawers in `core/` (generic, capability-agnostic)", and §6.1 line 197 defines
+  `core/mcp` as "tool drawers (only the relevant drawer shown to the model)". That is all the spec
+  says about MCP — **it never asks for an MCP server or protocol surface.** `core/mcp/drawers.py`
+  exists, imports no capability (the boundary test enforces that across all of `core/`), and the
+  SOC registers three drawers plus two for the Ask panel. I had been carrying "nothing is exposed
+  over MCP as a protocol, which is what §24 P2 still wants" — that was **my own invention, not a
+  spec requirement**, and building it would pull in an SDK the spec does not list, which CLAUDE.md
+  says to stop and ask about.
 - Chroma as a server on 8001 — interface and fallback exist, the server does not.
 - ~~P3 beyond the task contract~~ — **built since**: scoring by request id (the recording proxy),
   the hunt library, IR playbooks, timelines, the three report tiers and the ATT&CK coverage map.
@@ -329,12 +335,15 @@ templates (B10).
 
 **So the only unblocked code left in P0–P4 is:**
 
-- **MCP as a protocol** (§24 P2). The drawers exist and are tested; nothing is served over MCP.
 - **Chroma as a server on 8001.** The interface and the offline fallback exist; the server does
   not, and it is tangled with the embedding-function decision below (Ollama has embeddings
   disabled, Chroma's default embedder downloads a model, so neither is local-first as it stands).
+  This one needs your decision before it can be finished, not more code.
 
-Everything else in P0–P4 is either done or waiting on you.
+Everything else in P0–P4 is either done or waiting on you. Two items that were missing when this
+audit was run have since been built: the **Ask-panel injection set** (§24 P2 asks for "injected log
+text in Ask-panel questions" and only the triage half existed) and **§22's three reported metrics**
+(§24 P2's "Measure cases/hour" had no code behind it). See the last sections of this file.
 
 
 ## P4 and the SAST/DAST plan (2026-12-02)
