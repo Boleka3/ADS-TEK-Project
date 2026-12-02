@@ -488,3 +488,80 @@ def test_a_decision_is_recorded_against_its_case_in_the_ledger(lab) -> None:
         conn.close()
     assert row["action"] == "ui_decline"
     assert row["case_id"] == "1", "the decision must be findable from the case"
+
+
+def _ledger_tail(db, n: int = 1):
+    conn = store.connect(db)
+    try:
+        return conn.execute(
+            "SELECT action, result, result_kind, case_id, details FROM ledger "
+            "WHERE action LIKE 'ui_%' ORDER BY seq DESC LIMIT ?", (n,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def test_a_refused_action_is_recorded_as_refused_not_as_a_decision(lab) -> None:
+    """The decision used to be written BEFORE its effect was known, so a refused approval left
+    `ui_approve_pentest_check` with result_kind OK in an append-only ledger with no task behind
+    it -- and an append-only ledger cannot take it back."""
+    client, db, _tmp = lab
+    _alert_on_case(db, rule_id="7a1c-uuid", rule_title="Honeytoken touched",
+                   tags="attack.credential-access,attack.t1078")
+    _page, csrf = _sign_in(client)
+
+    response = client.post("/case/1/action",
+                           data={"action": "approve_pentest_check", "csrf": csrf},
+                           follow_redirects=False)
+    assert response.status_code == 400
+
+    row = _ledger_tail(db)[0]
+    assert row["action"] == "ui_approve_pentest_check"
+    assert row["result_kind"] == "refused", "an OK entry would claim something that did not happen"
+    assert "malicious by design" in row["result"]
+
+
+def test_an_applied_action_records_what_it_did(lab) -> None:
+    client, db, _tmp = lab
+    _alert_on_case(db, rule_id="7a1c-uuid", rule_title="SQL injection strings in the URI",
+                   tags="attack.t1190,verify.sqli")
+    _page, csrf = _sign_in(client)
+
+    client.post("/case/1/action", data={"action": "approve_pentest_check", "csrf": csrf},
+                follow_redirects=False)
+
+    row = _ledger_tail(db)[0]
+    assert row["result_kind"] == "ok"
+    assert "task-0001-sqli" in row["result"], row["result"]
+    assert json.loads(row["details"])["applied"]
+
+
+def test_sending_a_case_back_without_a_question_is_refused(lab) -> None:
+    """§16 is "back to the AI WITH a question". Without one this is a status change dressed up as
+    a request, and the AI would get nothing new to work with."""
+    client, db, _tmp = lab
+    _page, csrf = _sign_in(client)
+
+    response = client.post("/case/1/action",
+                           data={"action": "one_more_round", "csrf": csrf, "reason": "  "},
+                           follow_redirects=False)
+    assert response.status_code == 400
+    assert "needs a question" in response.text
+    assert _status(db) == "needs_human", "the status must not have moved"
+
+
+def test_promote_to_tier_2_refuses_because_nothing_proposes_a_fact(lab) -> None:
+    """§16 calls this a "Human sign-off door" and §14's `promote(door="human")` is that door --
+    but `TieredMemory` is instantiated nowhere outside tests, so no fact exists to sign off.
+    Refusing with that reason beats inventing a fact, and beats the silent fall-through this used
+    to have, which read as deliberate."""
+    client, _db, _tmp = lab
+    _page, csrf = _sign_in(client)
+
+    response = client.post(
+        "/case/1/action",
+        data={"action": "promote_tier2", "csrf": csrf, "reason": "looks settled to me"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+    assert "not yet wired into triage" in response.text

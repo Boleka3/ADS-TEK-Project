@@ -264,10 +264,34 @@ def _apply_effect(
 
     if action == "one_more_round":
         # §16: "Sends the case back to the AI with a question." `triaging` is the status §13's
-        # pipeline already maps a `one_more_round` verdict to, so the case re-enters triage by the
-        # same door rather than through a second mechanism.
+        # pipeline already maps a `one_more_round` verdict to, and `security-agent triage` picks up
+        # cases in ("new", "triaging"), so the case really does re-enter triage -- checked, not
+        # assumed.
+        #
+        # The QUESTION reaches the AI through the ledger: `open_question_for` reads the latest
+        # `ui_one_more_round` entry for the case and triage puts it in the Investigator's task. No
+        # new column, and the human's question is already a thing the ledger has to hold anyway.
+        if not (question or "").strip():
+            return Applied(
+                refused="sending a case back needs a question — §16 is 'back to the AI WITH a "
+                        "question', and without one this is just a status change"
+            )
         CaseBuilder(conn).set_status(case_id, "triaging", at=at)
-        return Applied(note="back to triage with the question on the ledger")
+        return Applied(note="back to triage with the question")
+
+    if action == "promote_tier2":
+        # §16 calls this a "Human sign-off door", and §14's `TieredMemory.promote(fact_id=...,
+        # door="human")` is that door. But NOTHING PROPOSES A FACT: `TieredMemory` is instantiated
+        # nowhere outside tests, exactly as §19's task contract was before this round. So there is
+        # no fact on a case to promote, and inventing one here would be worse than refusing.
+        #
+        # Stated rather than left silent: this button previously fell through to "recorded only"
+        # with no comment, which read as deliberate.
+        return Applied(
+            refused="nothing has been proposed for Tier 2 on this case. §14's memory tiers are "
+                    "built and tested but not yet wired into triage, so no fact exists to sign "
+                    "off. This is a known gap, recorded in STATUS, not a failure of this case."
+        )
 
     if action == "approve_pentest_check":
         from security_agent.capabilities.soc.verification import (
@@ -304,11 +328,18 @@ def record_decision(
     at: str,
     reason: str | None = None,
     evidence: str | None = None,
+    applied: str | None = None,
+    refused: str | None = None,
 ) -> None:
-    """Write the decision. §16's ledger column for every row of its table: who, when, what.
+    """Write the decision, and what it actually did. §16's ledger column: who, when, case.
 
-    Nothing here carries the action out. An approved recommendation becomes an action-plan item
-    with an owner; a person does it.
+    Nothing here carries out anything in the WORLD. An approved recommendation becomes an
+    action-plan item with an owner; a person does it. What `applied` records is the effect on the
+    agent's own state -- a case status, a task row -- which §16's table asks for.
+
+    `refused` is recorded as a REFUSED entry rather than an OK one. A decision written before its
+    effect was known left `ui_approve_pentest_check` in an append-only ledger with no task behind
+    it, and an append-only ledger cannot take it back.
     """
     from security_agent.core.ledger import ResultKind
 
@@ -320,8 +351,12 @@ def record_decision(
         # entries: nothing but retention ever passed it. "What did we do about case 3?" was
         # unanswerable from the record of everything the agent did.
         case=str(case_id),
-        result=(reason or f"{action} by {user}"),
-        result_kind=ResultKind.OK,
+        result=(
+            f"REFUSED: {refused}" if refused
+            else f"{reason or action + ' by ' + user}"
+            + (f" — {applied}" if applied else "")
+        ),
+        result_kind=ResultKind.REFUSED if refused else ResultKind.OK,
         at=at,
         details={
             "action": action,
@@ -329,8 +364,11 @@ def record_decision(
             "user": user,
             "reason": reason,
             "benign_evidence": evidence,
+            "applied": applied,
+            "refused": refused,
             "executed": False,
-            "note": "recorded only; a person carries it out (§13 recommend-only)",
+            "note": "nothing in the world was carried out; a person does that (§13 "
+                    "recommend-only). `applied` is the effect on the agent's own state.",
         },
     )
 
@@ -453,6 +491,20 @@ def build_app(
         conn = conn_factory()
         try:
             ledger = ledger_factory(conn)
+
+            # §16's table gives four of the six actions an EFFECT. Recording the decision and
+            # applying nothing would make the buttons theater, which CLAUDE.md forbids outright.
+            # (Recommend-only is about the WORLD -- the agent never blocks, bans or fixes
+            # anything -- not about its own queue.)
+            #
+            # APPLY FIRST, THEN RECORD. The other order wrote `ui_approve_pentest_check` with
+            # result_kind OK and *then* discovered there was nothing to approve, leaving a
+            # decision in an append-only ledger with no task behind it and no way to retract it.
+            # A refusal is now recorded as a refusal, so the attempt is still in the record -- a
+            # human pressing a button and being turned down is exactly the sort of thing the
+            # ledger is for.
+            applied = _apply_effect(conn, action=action, case_id=case_id, user=session.user,
+                                    at=clock(), question=reason or None)
             record_decision(
                 ledger,
                 action=action,
@@ -461,14 +513,9 @@ def build_app(
                 at=clock(),
                 reason=reason or None,
                 evidence=evidence or None,
+                applied=applied.note,
+                refused=applied.refused,
             )
-            # §16's table gives four of the six actions an EFFECT. Recording the decision and
-            # applying nothing would make the buttons theater, which is the one thing CLAUDE.md
-            # forbids outright. `dismiss` already closed the case; these are the other two the
-            # SOC can carry out on its own state. (Recommend-only is about the WORLD -- the agent
-            # never blocks, bans or fixes anything -- not about its own queue.)
-            applied = _apply_effect(conn, action=action, case_id=case_id, user=session.user,
-                                    at=clock(), question=reason)
             if applied.refused:
                 return HTMLResponse(
                     _page("Refused", f'<p class="bad">{esc(applied.refused)}</p>'),

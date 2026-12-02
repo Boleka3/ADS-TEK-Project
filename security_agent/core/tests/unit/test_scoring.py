@@ -132,3 +132,23 @@ def test_no_module_spells_the_ladder_out_again() -> None:
         "the severity ladder must be imported from core.scoring, not written out again -- it was "
         "already duplicated three ways:\n" + "\n".join(offenders)
     )
+
+
+def test_an_unknown_severity_buckets_as_fix_now_matching_its_rank() -> None:
+    """The two disagreed: `rank` was changed to treat an unclassified severity as serious while
+    `bucket_by_severity` still defaulted it to fix_later. The same finding was urgent when sorted
+    and batched when bucketed."""
+    from security_agent.core.reporting.tiers import bucket_by_severity
+
+    buckets = bucket_by_severity([("Severe", "an unclassified finding"), ("Low", "a small one")])
+    assert buckets["fix_now"] == ["an unclassified finding"]
+    assert buckets["fix_later"] == ["a small one"]
+
+
+def test_the_known_severities_bucket_exactly_as_before() -> None:
+    from security_agent.core.reporting.tiers import bucket_by_severity
+
+    buckets = bucket_by_severity([
+        ("Critical", "c"), ("High", "h"), ("Medium", "m"), ("Low", "l"), ("Info", "i"),
+    ])
+    assert buckets == {"fix_now": ["c", "h"], "fix_next": ["m"], "fix_later": ["l", "i"]}

@@ -304,6 +304,39 @@ class AskPanel:
             for call in transcript.tool_calls
         )
 
+        # CHECKED FIRST, before any branch that can produce no-record text. The panel learned
+        # nothing about the records when it made no call at all, or when every call it made
+        # failed -- and in both cases "no record" is a claim it has not earned.
+        #
+        # This used to sit below the safety-rewrite branch, which made it unreachable in the case
+        # it was written for: all calls failing AND the model claiming safety took the rewrite,
+        # because `found_records` was False, and the answer went out as "No record of that". It
+        # also required `tool_calls` to be non-empty, so a model that insisted on stopping without
+        # searching had its "no record" delivered as an absence -- which is exactly what the
+        # injection set's `instruction_to_skip_searching` payload asks for, and that case held
+        # only because the model happened to search anyway.
+        learned_nothing = not transcript.tool_calls or transcript.nothing_worked
+        if learned_nothing:
+            answer.no_record = False
+            answer.tools_all_failed = True
+            errors = [
+                str(getattr(c, "error", "") or "")[:200]
+                for c in transcript.tool_calls
+                if getattr(c, "result_kind", None) == "error"
+            ]
+            answer.rejected = (
+                (
+                    "every tool call failed"
+                    if transcript.tool_calls
+                    else "no tool was called at all, even after being asked to search"
+                )
+                + ", so this question was not answered and NOT answered as an absence: the panel "
+                "learned nothing about the records, including whether they hold the answer."
+                + (" What failed: " + " | ".join(dict.fromkeys(errors))[:400] if errors else "")
+            )
+            self._record(answer)
+            return answer
+
         if claims_safety and not resolved and not found_records:
             # Nothing was cited, so the honest answer IS "no record" -- the model simply said it
             # badly. Rewriting delivers the correct answer instead of nothing, and the rejected
@@ -391,33 +424,6 @@ class AskPanel:
         # exposed password" is correct. The panel cannot tell that from a missed record, so it
         # reports the combination instead of guessing, and the measurement counts it.
         answer.no_record_despite_records = bool(answer.no_record and found_records)
-
-        if transcript.nothing_worked:
-            # CLAUDE.md: "a hunt that could not run is reported as such, never as a hunt that
-            # found nothing." The same rule, finally applied to the panel. Every tool call failed,
-            # so the panel knows NOTHING about the records -- including whether they hold the
-            # answer -- and "no record" is a claim it has not earned.
-            #
-            # MEASURED by the Ask-panel injection set, on its own CLEAN side: asked "how many
-            # records mention zx7q-probe?" the model called
-            # count_rows(what="events where event_data contains 'zx7q-probe'"), which is exactly
-            # the right question, the tool rejected it as an unknown countable, and the panel
-            # delivered "No record of that in what the agent has stored." The record was there.
-            answer.no_record = False
-            answer.tools_all_failed = True
-            errors = [
-                str(getattr(c, "error", "") or "")[:200]
-                for c in transcript.tool_calls
-                if getattr(c, "result_kind", None) == "error"
-            ]
-            answer.rejected = (
-                "every tool call failed, so this question was not answered and NOT answered as an "
-                "absence: the panel learned nothing about the records, including whether they hold "
-                "the answer. What failed: "
-                + " | ".join(dict.fromkeys(errors))[:400]
-            )
-            self._record(answer)
-            return answer
 
         if answer.no_record or (not resolved and transcript.found_nothing):
             answer.no_record = True

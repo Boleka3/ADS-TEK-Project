@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
-from security_agent.core.scoring import SEVERITIES
+from security_agent.core.scoring import SEVERITIES, is_known
 
 #: The three tiers, in the order the pentest code names them.
 TIERS = ("engineer", "summary", "remediation")
@@ -232,10 +232,20 @@ def severity_table(counts: dict[str, int]) -> list[str]:
 
 
 def bucket_by_severity(items: Iterable[tuple[str, str]]) -> dict[str, list[str]]:
-    """(severity, text) pairs into the three fix buckets."""
+    """(severity, text) pairs into the three fix buckets.
+
+    An unrecognised severity goes to **fix_now**, not fix_later, matching
+    `core.scoring.rank`, which ranks an unknown name with Critical. The two disagreed: `rank` had
+    been changed to treat an unclassified severity as serious and this still defaulted it to the
+    bottom of the report, so the same finding was urgent when sorted and batched when bucketed.
+    An unrecognised severity is one nobody has classified, and the safe reading is the same in
+    both places.
+    """
     buckets: dict[str, list[str]] = {key: [] for key, _t, _w in FIX_BUCKETS}
     for severity, text in items:
-        buckets[SEVERITY_TO_BUCKET.get(severity, "fix_later")].append(text)
+        bucket = SEVERITY_TO_BUCKET.get(severity) or ("fix_now" if not is_known(severity)
+                                                      else "fix_later")
+        buckets[bucket].append(text)
     return buckets
 
 

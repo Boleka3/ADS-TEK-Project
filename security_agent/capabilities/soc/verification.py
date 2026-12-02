@@ -13,10 +13,17 @@ case` reads the case and returns a plan or a refusal; the dashboard calls it whe
 the button, and the task is proposed and approved in that one human action.
 
 **Seeds are the pentest capability's own templates, never attacker text (B10).** The SOC names a
-`payload_class` and a template reference like ``sqlmap:boolean-auth-bypass``. It never passes the
-payload it saw. The task contract enforces the shape; this module never even reads the attacker's
-string. Handing a scanner a payload out of a log is how an injection in a log field becomes an
-executed command.
+`payload_class` and a template reference like ``sqlmap:boolean-auth-bypass``; it never passes the
+payload it saw. Handing a scanner a payload out of a log is how an injection in a log field becomes
+an executed command.
+
+**But the task is not free of attacker text, and saying so was wrong.** The method, the URL path
+and the parameter name all come out of the request, because "verify this finding" means verifying
+it *where it happened*. What B10 gives is narrower than "no attacker text": the **payload** is
+never copied. The target is attacker-written by necessity, so it is constrained instead --
+:data:`SAFE_METHODS`, :data:`_SAFE_PATH` and :data:`_SAFE_PARAMETER` refuse anything carrying shell
+metacharacters, because §19's ``validate()`` only checks that the endpoint is non-empty and
+``GET /x; rm -rf /`` would otherwise reach a tool's command line at Combine.
 
 **Recommend-only (§13, CLAUDE.md).** A plan is a proposal. Nothing here scans, and the task waits
 for the pentest capability, which does not exist until Combine.
@@ -32,6 +39,7 @@ what lets the dashboard explain itself.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Any
@@ -142,6 +150,19 @@ def _why_not(rule_id: str, tags: str | None, rule_title: str | None) -> str:
     )
 
 
+#: Methods a verification task may name. Anything else is refused rather than carried: the method
+#: comes out of the request, so it is attacker-written like the rest of it.
+SAFE_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+#: A URL path a task may carry. No spaces, quotes, semicolons, backticks or shell metacharacters --
+#: the path reaches a tool's command line at Combine, and §19's `validate()` only checks that the
+#: endpoint is non-empty.
+_SAFE_PATH = re.compile(r"/[A-Za-z0-9._~\-/%]{0,200}")
+
+#: A query-parameter name a task may carry. Same reasoning, narrower alphabet.
+_SAFE_PARAMETER = re.compile(r"[A-Za-z0-9_.\[\]\-]{1,64}")
+
+
 class NotVerifiable(ValueError):
     """This case cannot be verified by a reproduction. The message says why."""
 
@@ -185,14 +206,34 @@ def _endpoint_and_parameter(conn: sqlite3.Connection, alert_id: int) -> tuple[st
     method = (row["method"] or "GET").strip().upper()
     path = (row["url_path"] or "/").strip()
 
-    # The parameter NAME only -- never its value. The value is the attacker's text, and B10 is
-    # exactly about not handing that to a scanner.
+    # EVERY ONE OF THESE THREE IS ATTACKER-WRITTEN. The method, the path and the parameter name
+    # all come out of the request, so "the task carries no attacker text" -- which I claimed in
+    # the first version of this module -- was wrong. What B10 really gives is narrower and worth
+    # stating exactly: the *payload* is never copied, because the seeds are the pentest
+    # capability's own templates. The target is necessarily taken from the request, because that
+    # is what "verify this finding" means.
+    #
+    # So these are CONSTRAINED instead. §19's `validate()` only checks the endpoint is non-empty,
+    # which would pass `GET /x; rm -rf /` straight through to a tool's command line at Combine.
+    if method not in SAFE_METHODS:
+        raise NotVerifiable(
+            f"the request method {method!r} is not one of {', '.join(sorted(SAFE_METHODS))}, so "
+            "this endpoint is not safe to put in a task"
+        )
+    if not _SAFE_PATH.fullmatch(path):
+        raise NotVerifiable(
+            f"the URL path {path!r} contains characters a verification task will not carry "
+            f"(allowed: {_SAFE_PATH.pattern}). The path is attacker-written, and it ends up on a "
+            "tool's command line at Combine."
+        )
+
+    # The parameter NAME only -- never its value, which is the payload itself.
     parameter = None
     query = row["url_query"] or ""
     for part in query.split("&"):
         name, _, _value = part.partition("=")
         name = name.strip()
-        if name:
+        if name and _SAFE_PARAMETER.fullmatch(name):
             parameter = name
             break
 
