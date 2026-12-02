@@ -250,3 +250,35 @@ def test_ingest_is_listed_in_help(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli.main(["--help"])
     assert "ingest" in capsys.readouterr().out
+
+
+# --- §11 L3: baselines had no caller -----------------------------------------------------------
+
+
+def test_baselines_refuses_to_learn_without_a_labelled_benign_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """§11's rule, and the reason the command exists at all: `baselines.learn` had NO CALLER, so
+    L3 compared against whatever happened to be in the table.
+
+    It REFUSES rather than learning from unlabelled traffic, because a baseline learned from
+    attack traffic teaches the detector that scanning is normal — and then the one thing L3 is for
+    is inverted.
+    """
+    config_dir = _soc_project(tmp_path)
+    cli.main(["ingest", "--config-dir", str(config_dir)])
+    capsys.readouterr()
+
+    assert cli.main(["baselines", "--learn", "--config-dir", str(config_dir)]) == 1
+    err = capsys.readouterr().err
+    assert "nothing was learned" in err
+    assert "teaches the detector that scanning is normal" in err
+
+
+def test_baselines_is_listed_in_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    out = capsys.readouterr().out
+    assert "baselines" in out
+    assert "brief" in out, "§17's brief must be reachable too"
+    assert "metrics" in out

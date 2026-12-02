@@ -608,6 +608,73 @@ def _cmd_brief(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_baselines(args: argparse.Namespace) -> int:
+    """§11 L3: learn a per-endpoint baseline from labelled-benign traffic only (§24 P1).
+
+    `baselines.learn` had NO CALLER. The detection engine reads baselines -- it reports a
+    `baseline_gap` when an endpoint has none usable -- and nothing ever learned one, so in normal
+    operation L3 compared against whatever happened to be in the table.
+
+    Learning is a maintenance pass, not part of detection: it is a window query over labelled
+    traffic, and folding it into `detect` would relearn the past on every run over new events.
+    """
+    from security_agent.capabilities.soc.detection import baselines as baselines_mod
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    try:
+        benign = baselines_mod.benign_source_ips(conn)
+        if not benign:
+            # §11: it REFUSES to learn when it cannot identify the benign source, because a
+            # baseline learned from attack traffic teaches that scanning is normal.
+            print("no labelled-benign source address, so nothing was learned.", file=sys.stderr)
+            print("§11 refuses to learn from unlabelled traffic: a baseline learned from attack "
+                  "traffic teaches the detector that scanning is normal.", file=sys.stderr)
+            return 1
+
+        if args.learn:
+            learned = baselines_mod.learn(conn, now=_utc_now(), window_days=args.window_days)
+            usable = [b for b in learned if b.usable]
+            print(f"benign sources: {', '.join(benign)}")
+            print(f"learned {len(learned)} endpoint baseline(s) over {args.window_days} day(s); "
+                  f"{len(usable)} usable, {len(learned) - len(usable)} insufficient")
+        else:
+            print(f"benign sources: {', '.join(benign)}")
+            print("Nothing learned. Pass --learn to write baselines.")
+
+        rows = conn.execute(
+            "SELECT method, url_path, requests, distinct_ips, status, learned_at "
+            "FROM baselines ORDER BY status, url_path"
+        ).fetchall()
+        if not rows:
+            print("no baselines stored.")
+            return 0
+        print()
+        print(f"{'status':13} {'method':7} {'requests':>8}  endpoint")
+        for row in rows:
+            print(f"  {row['status']:11} {row['method']:7} {row['requests']:>8}  "
+                  f"{row['url_path']}")
+        insufficient = sum(1 for r in rows if r["status"] != "learned")
+        if insufficient:
+            print()
+            print(f"{insufficient} endpoint(s) have too little benign traffic to compare "
+                  "against. §11 stores them as 'insufficient' and L3 skips them, rather than "
+                  "comparing against a number it does not trust.")
+    finally:
+        conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="security-agent",
@@ -721,6 +788,17 @@ def build_parser() -> argparse.ArgumentParser:
     brief.add_argument("--gap-hours", type=int, default=None,
                        help="with --late: how many hours were missed")
     brief.set_defaults(func=_cmd_brief)
+
+    baselines = add(
+        "baselines",
+        "§11 L3: show the per-endpoint baselines, and with --learn relearn them from "
+        "labelled-benign traffic only",
+    )
+    baselines.add_argument("--learn", action="store_true",
+                           help="relearn and store baselines from labelled-benign traffic")
+    baselines.add_argument("--window-days", type=int, default=7,
+                           help="how many days of benign traffic to learn from (default 7)")
+    baselines.set_defaults(func=_cmd_baselines)
 
     hunt = add(
         "hunt",
