@@ -128,12 +128,27 @@ def main() -> int:
     sigma_only = _sigma_request_ids(conn)
 
     # --- recall, overall and per class --------------------------------------------------------
-    detected = [a for a in scorable if a["request_id"] in alerting]
-    missed = [a for a in scorable if a["request_id"] not in alerting]
-    recall = len(detected) / len(scorable) if scorable else 0.0
+    #
+    # A labelled attack whose request id is not in `events` AT ALL was never ingested -- the
+    # answer file and the database are out of step (a stale answer file, a cleared database, an
+    # ingest that did not run). That is an operator error, not a detection failure, and counting
+    # it as a miss silently understates recall. Measured: after clearing soc.db but not the answer
+    # file, 28 stale labels turned 100% into "50%".
+    ingested_ids = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT request_id FROM events WHERE request_id IS NOT NULL"
+        )
+    }
+    not_ingested = [a for a in scorable if a["request_id"] not in ingested_ids]
+    in_scope = [a for a in scorable if a["request_id"] in ingested_ids]
+
+    detected = [a for a in in_scope if a["request_id"] in alerting]
+    missed = [a for a in in_scope if a["request_id"] not in alerting]
+    recall = len(detected) / len(in_scope) if in_scope else 0.0
 
     per_class: dict[str, dict[str, int]] = defaultdict(lambda: {"n": 0, "hit": 0, "crs": 0, "sigma": 0})
-    for a in scorable:
+    for a in in_scope:
         cls = a.get("class", "unclassified")
         per_class[cls]["n"] += 1
         if a["request_id"] in alerting:
@@ -156,7 +171,20 @@ def main() -> int:
     print(f"  labelled attack requests : {len(attacks)}")
     if unscorable:
         print(f"  not scorable             : {len(unscorable)} (the app never answered, so no id)")
-    print(f"  scored                   : {len(scorable)}")
+    if not_ingested:
+        print(
+            f"  NOT IN THE DATABASE      : {len(not_ingested)} — these were never ingested, so "
+            "they are excluded"
+        )
+        print(
+            "      The answer file and soc.db are out of step (a stale answer file, a cleared "
+            "database, or ingest did not run)."
+        )
+        print(
+            "      Counting these as misses would understate recall for a reason that has "
+            "nothing to do with detection."
+        )
+    print(f"  scored                   : {len(in_scope)}")
     print(f"  detected                 : {len(detected)}")
     print(f"  missed                   : {len(missed)}")
     print(f"  recall                   : {recall:.1%}   (bar: >= {RECALL_BAR:.0%})")

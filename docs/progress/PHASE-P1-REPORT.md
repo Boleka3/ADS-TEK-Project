@@ -19,7 +19,7 @@ to a plain-CRS baseline, misses included."*
 |---|---|---|---|
 | Recall on labelled attack requests | **28/28 = 100%** | ≥ 95% | ✅ on the Juice Shop half |
 | Recall on hand-labelled clear CSIC attacks | — | ≥ 95% | ❌ **no dataset** |
-| False positives, generator traffic | **0 of 884 = 0 per 10,000** | ≤ 100 per 10,000 | ✅ on this half |
+| False positives, generator traffic | **0 of 4,503 = 0 per 10,000** | ≤ 100 per 10,000 | ✅ on this half |
 | False positives, CSIC normal test file | — | ≤ 100 per 10,000 | ❌ **no dataset** |
 | Per-class recall vs plain CRS | **published, §3** | reported | ✅ |
 | 100% of findings link to a real log line | **enforced, §5** | pass/fail | ✅ |
@@ -44,7 +44,7 @@ security-agent ingest && security-agent detect --full
 | CRS hits as an alert source (I6) | `soc/detection/crs.py` | done, and it earns its place (§4) |
 | L0 honeytokens seeded + inventory | `config/honeytokens.yaml`, `scripts/seed_honeytokens.py` | done, 4 planted |
 | L2 correlations (§11) | `soc/detection/correlations.py` | all five |
-| L3 per-endpoint baselines, benign only | `soc/detection/baselines.py` | done; see §6 |
+| L3 per-endpoint baselines, benign only | `soc/detection/baselines.py` | done, **12 usable baselines learned**; see §6 |
 | Rule tests, must-match / must-not-match | `rules/tests/` | 51 cases, every rule |
 | Allow-list in the Tier-2 fact table (I10) | `core/memory/facts.py` | done, exact keys only |
 | Rule version on every alert | `alerts.rule_version`, `rule_sha256` | done |
@@ -140,6 +140,17 @@ that scanning is normal. It **refuses** to learn when it cannot identify the ben
 under-learned baseline is `insufficient`: never compared against, and reported as a coverage gap
 rather than counted as "within baseline".
 
+### The final numbers, after the generator was fixed
+
+```text
+  labelled attack requests : 28      detected: 28     recall 100.0%   (bar >= 95%)
+  labelled benign requests : 4503    alerted on: 0    0 per 10,000    (bar <= 100)
+  L2 correlations on the benign source: none, against 172.18.0.3
+```
+
+**12 of 20 endpoints now have a usable baseline**, learned only from the generator's own address.
+The other 8 are reported as coverage gaps, not as normal.
+
 ### The false positive, and why the generator was fixed instead of the threshold
 
 The first measurement reported **0 false positives** — and was wrong, because it counted only the
@@ -156,6 +167,15 @@ and gets it right, which is what a person does. The measured numbers and the rea
 locustfile beside the cap.
 
 ## 7. Found by hitting it
+
+- **A stale answer file silently halved recall.** After clearing `soc.db` but not
+  `answers/attack.jsonl`, 28 labels pointed at events that no longer existed, and the measurement
+  reported **50%**. Those attacks were never ingested, which is an operator error — a stale answer
+  file, a cleared database, an ingest that did not run — and counting them as misses understates
+  recall for a reason that has nothing to do with detection. The script now separates **"not in
+  the database"** from **"missed"** and says which it found. It is the same distinction as the
+  hunts' "could not run" versus "found nothing", and it was worth building: a measurement that
+  reports a tooling mistake as a detection failure will eventually be believed.
 
 - **Juice Shop's `/ftp` route closes the connection** without replying, even for a benign query.
   The request still reaches both logs, but with no response there is no header to carry the label,
@@ -175,9 +195,10 @@ locustfile beside the cap.
 - **Precision and F1** — reported-not-gated in §22, and they need a labelled corpus of the same
   shape, which is the CSIC half.
 - **Time-to-detect** — reported-not-gated; not yet measured.
-- **L3 usable baselines** — the code is done and tested, but a usable baseline needs the generator
-  to run across at least two clock hours. The 45-minute run for this report was started for that
-  reason; before it, all 16 baselines were correctly `insufficient`.
+- ~~L3 usable baselines.~~ **Done.** A 45-minute generator run spanning two clock hours produced
+  **4,503 labelled benign requests** and **12 usable baselines** of 20 endpoints; the other 8 are
+  correctly reported as `insufficient` coverage gaps. Before the run, all 16 were `insufficient`,
+  which is the refusal working rather than a failure.
 
 ## 9. For P2 and P3, recorded now
 
