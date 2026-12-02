@@ -766,3 +766,91 @@ right behaviour.
 **Still blocked on you, unchanged:** the purple-team run (P3's ≥80% gate), the CSIC dataset, your
 pentest scan at 32k, the embedding-function decision, approving the SAST/DAST plan, the PDPL
 questions, approving §18's 30 questions and setting the accuracy bar, and starting Combine.
+
+---
+
+## Five subsystems were built, tested, and had no caller (2026-12-03)
+
+I found §19's task contract unwired by accident, §14's fact store by accident, and then went
+looking. **Five in total.** Each was complete code with passing tests that nothing in the running
+agent ever called, which is why no test caught any of them: the tests exercised the modules
+directly.
+
+| § | subsystem | what "unwired" meant |
+|---|---|---|
+| §19 | the task contract | "Approve pentest check" had nothing to approve |
+| §14 | FactStore / TieredMemory | the agent read facts and wrote none; "Promote to Tier 2" had nothing to sign off |
+| §14 | RecallIndex | every case was triaged as though it were the first |
+| §17 | notifications | **an entire spec section that could not fire** |
+| §11 | L3 baselines | the engine reported `baseline_gap` and nothing ever learned one |
+
+### §14's recall, and the trap in wiring it
+
+`RecallIndex`'s offline backend is a dict that dies with the process. Wiring it as a write-through
+cache would have produced an index that is **always empty** and recall that always finds nothing —
+the exact failure §14's own docstring warns about, because *"no related cases" from an empty index
+reads exactly like "no related cases" from a full one*. So `memory_facts` is the source of truth
+and the index is **derived**: rebuilt from the rows, searched, discarded. When the Chroma server
+arrives (still blocked on the embedding decision) that rebuild becomes an optimisation to drop,
+not a design to unpick.
+
+The prompt states three things every time, because each changes how the list should be read: which
+**tier** each recall is (§14: only Tier 2 may be cited), that the matching is **lexical** until the
+embedding decision is made, and — when the index was empty — that nothing was recalled *because
+there is nothing to recall*. Three distinct sentences for empty index, no match, and could-not-read.
+
+Verified live: cases 4 and 6 recall `soc-case-0002` at similarity 0.47, labelled Tier 2 PROVEN,
+and the ledger records what was recalled and how large the index was.
+
+### §17's notifications, wired without sending anything
+
+Safe by construction: §17 says *"unset = notifications off"*, so with `NTFY_TOPIC` unset `send`
+returns False and nothing leaves the Mac. **I did not set a topic and nothing was sent.** Every
+attempt is recorded either way, so "off" is visible rather than indistinguishable from "nothing
+happened".
+
+- Three triggers apply before Combine: a honeytoken touch (which **wins over** Critical, being the
+  more specific fact), a Critical case, and an attack that likely succeeded.
+  `handoff_reproduced` is deliberately absent — §17 marks it "from Combine on".
+- A **dismissed** case never pings whatever its severity. §11's floor already forbids dismissing a
+  honeytoken case, so this cannot silence one.
+- §17's **"once per case"** is asked of the ledger, because `notify.ping` sends whatever it is
+  given and re-triage is normal (§16's "ask one more round" sends cases back deliberately).
+  Verified: two triages of case 4 produce one ping. A bug found by checking rather than assuming —
+  `notify.ping` left the ledger's `case_id` NULL, so the query could never match.
+- *"Never on the phone: IPs, URLs, payloads, usernames or log text."* The SOC never composes
+  message text: it picks a **reason** from a closed set and hands over a case id and severity. A
+  test asserts the SOC source contains no `notify.send(` at all, because a capability that could
+  write its own text could leak.
+- `security-agent brief` prints §17's counts-only brief and sends **only** with `--send`: a command
+  that notifies someone as a side effect of being run is one that gets run by accident. Real
+  output: `SOC 24h: 6 new cases (6 Critical) · 6 waiting for you (oldest 22h) · 0 hand-offs ·
+  coverage: no gaps · AI backlog 1`.
+
+### §11's L3 baselines
+
+`security-agent baselines [--learn]`. Learning is a maintenance pass, not part of detection: it is
+a window query over labelled traffic, and folding it into `detect` would relearn the past on every
+run over new events. It **refuses** when no benign source is labelled, with §11's reason — a
+baseline learned from attack traffic teaches the detector that scanning is normal, which inverts
+the one thing L3 is for. Real output: 20 endpoint baselines over 7 days, **12 usable, 8
+insufficient**, with the insufficient ones listed rather than silently compared against.
+
+### The audit, and the one thing left unwired on purpose
+
+I audited at module level for the pattern rather than waiting to trip over a sixth: every module no
+production code imports. Four came back, and three are false positives — `__main__` is the entry
+point, the adapters are imported at the bottom of `adapters/__init__.py` for type registration
+(I4), and `rule_tests` is imported by `ci.sh`, which my scan did not read.
+
+The one real remainder is **`soc_drawers()`**, and it stays: it aggregates the SOC's three drawers
+into one `DrawerSet` for `open_for(role)` dispatch, which is what the **orchestrator** will need at
+Combine. Each drawer already has its own caller today — triage builds the query drawer, the Ask
+panel its two — so the aggregator has no pre-Combine consumer. Noted here rather than left to be
+"discovered" later.
+
+**New `# TEMPORARY:` items:** none. **899 unit tests pass; the model-free suite is green.**
+
+**Still blocked on you, unchanged:** the purple-team run (P3's ≥80% gate), the CSIC dataset, your
+pentest scan at 32k, the embedding-function decision (which is what keeps recall lexical), the
+SAST/DAST plan, the PDPL questions, approving §18's 30 questions, and starting Combine.
