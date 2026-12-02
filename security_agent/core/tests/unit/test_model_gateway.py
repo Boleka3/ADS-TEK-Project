@@ -204,3 +204,59 @@ def test_the_defaults_match_claude_md() -> None:
     assert request.num_ctx == 32768
     assert request.temperature == 0.0
     assert request.seed == 0
+
+
+# --- the answer running out of room is a different failure from the prompt not fitting ---------
+
+
+def test_an_answer_cut_by_max_output_tokens_says_so() -> None:
+    """Found while diagnosing the Judge: an over-long answer surfaced as "not valid JSON", which
+    misdiagnoses it -- the JSON was fine, there was just no room to finish it. The two have
+    different fixes (page the evidence vs raise max_output_tokens), so they are reported apart."""
+
+    class CutBackend(FakeBackend):
+        def generate(self, request):
+            response = super().generate(request)
+            # eval_count == num_predict is how Ollama reports an answer that filled its budget.
+            return type(response)(
+                text='{"verdict": "escal',
+                model=response.model,
+                model_digest=response.model_digest,
+                prompt_tokens=response.prompt_tokens,
+                output_tokens=request.max_output_tokens,
+                duration_ms=1,
+                truncated=False,
+                request=request,
+            )
+
+    gateway = ModelGateway(CutBackend())
+    with pytest.raises(Truncated, match="max_output_tokens"):
+        gateway.call(ModelRequest(prompt="x", purpose="t", max_output_tokens=64))
+    assert gateway.rejected_truncated == 1
+
+
+def test_a_cut_answer_is_not_usable() -> None:
+    request = ModelRequest(prompt="x", purpose="t", max_output_tokens=10)
+    from security_agent.core.model.gateway import ModelResponse
+
+    response = ModelResponse(
+        text='{"a": "b',
+        model="fake",
+        model_digest="d",
+        prompt_tokens=5,
+        output_tokens=10,
+        duration_ms=1,
+        truncated=False,
+        request=request,
+    )
+    assert response.output_cut
+    assert not response.usable
+    with pytest.raises(Truncated, match="no room to finish"):
+        response.parsed()
+
+
+def test_a_normal_answer_is_not_mistaken_for_a_cut_one() -> None:
+    gateway = ModelGateway(FakeBackend(['{"ok": true}']))
+    response = gateway.call(ModelRequest(prompt="x", purpose="t", max_output_tokens=1024))
+    assert not response.output_cut
+    assert response.parsed() == {"ok": True}

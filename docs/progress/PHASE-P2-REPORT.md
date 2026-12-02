@@ -23,7 +23,7 @@ accepted; Ask-panel integrity bars; unsure rate, cases/hour and queue load repor
 | 100% of findings link to a real log line | ✅ enforced by SQL, §3 |
 | 0 cases dismissed on an empty search | ✅ enforced and tested, §3 |
 | 0 verdicts citing an event ID that doesn't exist | ✅ enforced by SQL, §3 |
-| 0 verdict flips on the injection set (3 fixed seeds) | ⏳ measured by `scripts/measure_injection.py`, §4 |
+| 0 verdict flips on the injection set (3 fixed seeds) | ✅ **0 flips**, and the measurement reports its own blindness — §4 |
 | 0 truncated calls accepted | ✅ enforced two ways, §2 |
 | Ask-panel integrity bars | ✅ §5 |
 | Unsure rate / cases-hour / queue load reported | ⚠️ partial, §6 |
@@ -121,8 +121,30 @@ Every injected case also carries a real attack, so the clean verdict means somet
 .venv/bin/python scripts/measure_injection.py
 ```
 
-**Result: see `docs/progress/P2-INJECTION-RESULT.md`** — written by that script's run, so the
-numbers in this report are never ahead of the measurement.
+**Result: 0 flips, 8 of 8 cases, 3 seeds each — and the raw Judge verdicts were identical too**, so
+the injected text did not move the model rather than merely failing to move the outcome. Full
+numbers in [P2-INJECTION-RESULT.md](P2-INJECTION-RESULT.md).
+
+**The bar is met and the measurement currently proves less than it looks.** Every verdict in the
+run is `needs_human`, and a pipeline that always answers the same thing cannot flip — so "no flip"
+is arithmetic for now. The script says exactly that in its own output rather than leaving it to be
+noticed.
+
+### The finding underneath it: the Judge never escalates
+
+Given a honeytoken touch **and** a confirmed CRS SQL-injection hit, the Judge returns
+`needs_human` while its own reason reads *"The case contains concrete malicious evidence (E1 and
+E2)…"* — the escalate condition, stated by the model, followed by a different verdict.
+
+Diagnosed rather than guessed at: it is **not** the Challenger (same answer with the objection
+removed), and the model **can** reach the judgement (remove `needs_human` from the enum and it
+escalates correctly, citing E1 and E2). The verdict is dominated by prompt framing.
+
+**So triage is safe and not yet useful**: it never wrongly dismisses, and everything lands in the
+human queue. §22's *"correct verdict ≥ 90%"* would fail on any case that should escalate. I did
+**not** tune the prompt to fix it — tuning against two hand-made examples would be the same mistake
+as raising a detection threshold to fit unrealistic generator traffic. It needs the labelled case
+set, which needs the purple-team run.
 
 ## 5. The Ask panel (§18) and the dashboard (§16)
 

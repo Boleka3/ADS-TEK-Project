@@ -130,8 +130,19 @@ class ModelResponse:
     request: ModelRequest
 
     @property
+    def output_cut(self) -> bool:
+        """The ANSWER ran out of room, as opposed to the prompt not fitting.
+
+        Both are truncation and both make the output unusable, but they have different fixes --
+        page the evidence versus raise `max_output_tokens` -- so they are reported separately.
+        Without this, an over-long answer surfaced as "not valid JSON", which misdiagnoses it:
+        the JSON was fine, there just was not room to finish it.
+        """
+        return self.output_tokens >= self.request.max_output_tokens > 0
+
+    @property
     def usable(self) -> bool:
-        return not self.truncated
+        return not self.truncated and not self.output_cut
 
     def ledger_details(self) -> dict[str, Any]:
         """Every field §15 requires for a model call."""
@@ -156,8 +167,14 @@ class ModelResponse:
         """The JSON the model was told to produce. Raises on anything else."""
         if self.truncated:
             raise Truncated(
-                f"the prompt reported {self.prompt_tokens} tokens against num_ctx "
+                f"the PROMPT reported {self.prompt_tokens} tokens against num_ctx "
                 f"{self.request.num_ctx}: the output is rejected rather than parsed"
+            )
+        if self.output_cut:
+            raise Truncated(
+                f"the ANSWER hit max_output_tokens ({self.request.max_output_tokens}) and was cut "
+                "mid-JSON. This is not a malformed reply: there was no room to finish it. Raise "
+                "max_output_tokens, or ask for a shorter answer."
             )
         return json.loads(self.text)
 
@@ -370,6 +387,12 @@ class ModelGateway:
         response = self.backend.generate(request)
         self._record(response)
 
+        if response.output_cut:
+            self.rejected_truncated += 1
+            raise Truncated(
+                f"the answer hit max_output_tokens ({request.max_output_tokens}) and was cut "
+                "mid-JSON; the output is rejected"
+            )
         if response.truncated:
             self.rejected_truncated += 1
             raise Truncated(
