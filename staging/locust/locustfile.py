@@ -5,6 +5,11 @@ the ordinary behaviour of real visitors, including the failures real visitors pr
 failures matter: a detector that calls every failed login an attack is useless, so the L3 baselines
 (§11) are learned from this traffic and the false-positive rate in §22 is measured against it.
 
+The number of mistyped logins per visitor is **capped** (see `typos_left`). An earlier version let
+each visitor mistype indefinitely, which produced 14 failures for one account in ten minutes and
+fired five L2 correlations on benign traffic. That is brute force by any reasonable definition, so
+calling it benign would have forced the detector's threshold above any real attack.
+
 **The answer file.** Every request's nginx ``X-Request-ID`` (returned by
 ``staging/nginx/detection/nginx.conf``) is appended to ``ANSWER_FILE`` as labeled benign. The SOC
 **never reads this file** (§8): it is the truth key used afterwards to score, and an alert on any
@@ -86,6 +91,17 @@ class Shopper(HttpUser):
         self.password = "Sh0pper-" + "".join(random.choices(string.ascii_letters, k=8))
         self.registered = False
         self.token: str | None = None
+        #: How many times this visitor will mistype its own password BEFORE getting it right.
+        #: A real person mistypes once or twice and then succeeds or resets; they do not fail
+        #: fourteen times in ten minutes on their own account.
+        #:
+        #: MEASURED, not guessed: with an uncapped `@task(3)` wrong-password task, one generator
+        #: account produced 14 failures in a single 10-minute window and five L2 brute-force and
+        #: credential-stuffing correlations fired on benign traffic. Those were real false
+        #: positives -- but the honest fix is here, not in the detector. Raising the brute-force
+        #: threshold above 14 to accommodate this would have blunted a real signal to fit
+        #: unrealistic test data, and a genuine attacker doing 10 attempts would then pass unseen.
+        self.typos_left = random.choice([0, 1, 1, 2])
 
     # -- helpers --------------------------------------------------------------------------------
 
@@ -148,10 +164,16 @@ class Shopper(HttpUser):
 
     @task(3)
     def login_wrong_password(self) -> None:
-        """A real visitor mistypes. A detector that calls this an attack is useless, so these
-        requests are in the baseline and in the false-positive measurement."""
-        if not self.registered:
+        """A real visitor mistypes -- a couple of times, not forever.
+
+        A detector that called an occasional typo an attack would be useless, so these requests
+        are in the baseline and in the false-positive measurement. But a visitor who fails
+        indefinitely is not a visitor, and including that in "benign" would force the brute-force
+        threshold up until it stopped catching brute force.
+        """
+        if not self.registered or self.typos_left <= 0:
             return
+        self.typos_left -= 1
         with self.client.post(
             "/rest/user/login",
             json={"email": self.email, "password": self.password + "-typo"},
