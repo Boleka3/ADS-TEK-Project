@@ -1,43 +1,63 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-02 · **Phase:** S0 done · **P0 near-complete, NOT passed** — the lab runs and
-9 of 11 gate clauses are proven against real WAF traffic; **2 clauses are unmet and both need
-Boleka** · **`pytest -m unit`: 416 passed**
+**Updated:** 2026-12-02 · **Phases:** S0 done · **P0, P1, P2 built; none passed** · P3 started ·
+**`pytest -m unit`: 608 passed**
 
 ## Where we are
 
-S0 is complete and its gate passed ([PHASE-S0-REPORT.md](PHASE-S0-REPORT.md)). Boleka said to
-start P0 on 2026-12-01.
+Boleka said on 2026-12-02: *"continue through the whole agent non stop"*. So P0's sign-off gate was
+not waited on, and P1 and P2 were built straight through. Reports exist for each phase, each
+opening with its own verdict.
 
-**The staging lab now runs.** Docker Desktop was restarted (Boleka's go-ahead, 2026-12-02), which
-cleared the wedged container. Real traffic has been through the WAF, both logs ingested, and the
-whole pipeline proven end to end — see [PHASE-P0-REPORT.md](PHASE-P0-REPORT.md).
+**Nothing is marked passed, and that is not pessimism — three gates are blocked on Boleka and one
+needs P3's output:**
 
-**P0 is NOT passed.** 9 of the 11 gate clauses are proven with real output. Two are unmet, and both
-are Boleka's:
+| Phase | Built | Gate | Blocked on |
+|---|---|---|---|
+| S0 | ✅ | ✅ passed, signed off | — |
+| [P0](PHASE-P0-REPORT.md) | ✅ | **9 of 11 clauses** | CSIC dataset; Boleka's pentest scan |
+| [P1](PHASE-P1-REPORT.md) | ✅ | bars met on **half** their data | CSIC dataset (both halves) |
+| [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅, performance bars **unmeasured** | needs P3's purple-team truth |
+| P3 | task contract only | — | — |
+| P4 | not started | — | — |
 
-1. **CSIC ingested twice** — no dataset. Not started on purpose: CLAUDE.md says to stop and ask
-   when a dataset licence is unclear. Needs a mirror Boleka is happy with and his go-ahead.
-2. **`ollama ps` shows one `qwen3:8b` at 32768** — `OLLAMA_CONTEXT_LENGTH` is unset. The spec's own
-   step ends with *Boleka re-runs one pentest scan*, and restarting Ollama affects whatever else is
-   running. Nothing in P0 is blocked on it: no SOC code calls the model until the P2 gateway.
+### What Boleka has to decide
 
-**What the real traffic cost in corrections.** Running it found **four secret leaks** (all B9 gate
-violations), **two masking bugs that corrupted the stored JSON** — one of them also destroyed the
-nanosecond timestamp — **five wrong field paths** in the Coraza adapter, a **`blocking` profile
-that wrote into the log the SOC ingests**, and, the serious one, that **the join I reported as
-solved last session was impossible**.
+1. **The CSIC 2010 dataset.** Blocks P0 clause 1 and both halves of P1's bar. Not downloaded, on
+   purpose: `isi.csic.es/dataset` refuses connections (ECONNREFUSED), the IMPACT catalogue records
+   *Restriction Type: Unrestricted* but **Commercial Allowed: Unknown** with the Data Use Terms
+   field empty, and a Kaggle mirror says only "Data files © Original Authors". CLAUDE.md says to
+   stop and ask when a dataset licence is unclear, and "commercial use unknown" matters for
+   ADS-TEK specifically. I need a mirror you are happy with and your go-ahead on its terms.
+2. **One pentest scan at 32k.** `OLLAMA_CONTEXT_LENGTH=32768` and `OLLAMA_NUM_PARALLEL=1` are now
+   set and `ollama ps` shows `qwen3:8b` at **32768, 100% GPU** — P0 clause 11 is met. §24 also asks
+   that **you** re-run one pentest scan to confirm it still works, which is yours by the spec and
+   which I will not do (running `agent.py` imports `memory.py`, which opens `agent_memory/`).
+   `scripts/launchagent/co.adstek.ollama-env.plist` is provided, **not installed**, so the setting
+   survives a re-login; `launchctl setenv` alone does not.
+3. **The embedding function for memory** (§14: "all capabilities use the same embedding
+   function"). Ollama has embeddings disabled and Chroma's default downloads a model. The
+   RecallIndex works today with an offline **lexical** embedder that says it is lexical. A semantic
+   one needs either `nomic-embed-text` pulled and Ollama restarted with `--embeddings`, or
+   Chroma's download. Both are reasonable; neither is mine to choose.
+4. **The Ask panel's 30 expected answers** (§18 requires your approval of them).
+5. Still open from S0: the gate-deviation form, and the commit policy. The token-counter question
+   is now **answered** — see below.
 
-Two of those I found only because I was pushed to check further after already marking B9 met:
-cookie values leaked unless the cookie's *name* was a sensitive word, and CRS echoes the whole
-field value it matched inside, so a password reached the store through `messages[].data.data`.
-**I had marked gate clause 7 met before it was** — the first check looked only at the `events`
-table. It now covers every table, the raw database bytes, the WAL and the head file, via
-`scripts/check_b9.py`, which is demonstrated to fail when it should.
+### Decisions I made and recorded, so you can overrule them
 
-Details in the phase report §3 and §5. No pentest file was touched.
+- **Token counting.** S0 left the counter open; P2 needed one. Ollama 0.40.14 has no
+  `/api/tokenize`, so I measured real `prompt_eval_count` values: English prose 6.11 chars/token,
+  attack payloads 2.41, JSON rows 2.06, **nginx log lines 1.65**. The estimator divides by 1.5 —
+  below the worst case — and Ollama's own count is checked after every call. The common "4 chars
+  per token" rule would have under-counted a prompt of log lines by 2.4×.
+- **No new dependencies.** The dashboard needs form parsing, which both FastAPI's `Form()` and
+  Starlette's `request.form()` get from `python-multipart`. That is not in the spec's list, so the
+  body is parsed with `parse_qsl` instead.
+- **CRS 920350 excluded** from any attack signal: it fires on every request that arrives as
+  `127.0.0.1:8088`, so it separates host traffic from the generator's, not attacks from benign.
 
-Local commits on `main`, nothing pushed (most recent first): `0b8267d`, `9c4a9f1`, `6e68c54`, `685e481`, `1b86fbc`, `83b6656`, `7b4b418`, `af5943d`, `cb06487`, `db8373c`, `0b70921`, `7b97ca9`.
+Local commits on `main`, nothing pushed (most recent first): `a25c657`, `27289f2`, `734ac5c`, `f42e52b`, `edbe699`, `3b1e64c`, `055b21e`, `2078aae`, `96d7511`, `9e7938f`, `5f6330a`, `2be5848`, `0b8267d`, `9c4a9f1`.
 
 ## P0 — done and verified (§24)
 
@@ -144,21 +164,18 @@ Done since the last update: `scripts/start.sh` (I3), logs `0600` (B9), the `bloc
    noting: a second container with no bind mounts at all was stuck the same way, so the
    single-file mount was probably not the whole cause — the daemon's container-start path looked
    broken more generally. The mount is a directory mount now either way.
-2. **The Ollama context change**, when convenient. Not blocking: nothing built so far touches the
-   model. The §7 conflict stands — Ollama is a Homebrew LaunchAgent, not `/Applications/Ollama.app`:
-
-   ```bash
-   launchctl setenv OLLAMA_CONTEXT_LENGTH 32768
-   ```
-
-   ```bash
-   brew services restart ollama
-   ```
-
-   Then one pentest scan (non-sabotage rule). Proof needed: `ollama ps` at 32768 after the restart
-   **and** again after a re-login, since `launchctl setenv` durability here is untested.
-3. **A CSIC 2010 mirror.** I will quote its own stated terms and ask before downloading anything.
-4. Still open from S0: the gate-deviation form, the token counter (suggest P2), the commit policy.
+2. ~~The Ollama context change.~~ **Done 2026-12-02**: `OLLAMA_CONTEXT_LENGTH=32768`,
+   `OLLAMA_NUM_PARALLEL=1`, `brew services restart ollama`, and `ollama ps` now shows
+   `qwen3:8b … 100% GPU  32768`. **What is left is yours:** §24 asks that you re-run one pentest
+   scan to confirm it still works at 32k. I have not and will not — `agent.py` imports `memory.py`,
+   which opens `agent_memory/` at import time, and CLAUDE.md forbids pointing anything at it.
+3. **A CSIC 2010 mirror**, and your go-ahead on its terms. I looked: the official page refuses
+   connections and no readable source states a licence, so I did not download it. This blocks P0
+   clause 1 and both halves of P1's bar.
+4. **The memory embedding function** (§14). See "What Boleka has to decide" above.
+5. **The Ask panel's 30 expected answers** (§18 requires your approval of them).
+6. Still open from S0: the gate-deviation form and the commit policy. The token counter is
+   answered: see the decisions above.
 
 ## Blockers
 
@@ -227,14 +244,14 @@ None. No shortcut was taken, and no `# TEMPORARY:` marker exists in the code.
 | Where matched rule IDs live in Coraza's JSON audit entry | ✅ **MEASURED: top-level `messages[].data.id`, an int.** Not `transaction.messages[].details.ruleId` — `messages` is a sibling of `transaction` and there is no `details` key. Four more paths were wrong too (`response.status` not `http_code`; `timestamp` is naive `2026/12/01 23:29:12` so the clock is `unix_timestamp` in ns; header values are **lists**). Before the fix the adapter **rejected all 16 real entries** — it refused rather than storing wrong data, which is what §10 asks for. Real entries are now committed as test fixtures |
 | That an audit entry contains the POST JSON body (part C) | ✅ **CONFIRMED on a real entry.** `transaction.request.body` = `{"email":"admin@juice-sh.op","password":"hunter2"}` — the §25 scenario-1 route, which no Sigma URL rule can see |
 | Log files `0600` (B9) | ✅ **FIXED and verified.** `staging/ensure-logs.sh` pre-creates the logs `0600` in `0700` directories before the containers start; nginx opens an existing file and appends without changing its mode. Proven: a request arrived, both logs grew, the mode stayed `0600`. Called by both `scripts/start.sh` and `staging/reset.sh`. Caveat recorded in that script: this relies on Docker Desktop/macOS mapping bind mounts to the mounting user; a Linux host with a real uid mapping would need the container's user to own the files |
-| SigmaHQ web-rule field names for the processing pipeline | Not started (P1) |
-| A working CSIC 2010 mirror and its file layout | Not started; needs item 3 |
-| `ollama pull qwen3:8b` reuses the existing files; `ollama ps` shows one model | **Half verified** (2026-12-01): `ollama list` shows both tags at ID `500a1f067a9f`. "One loaded model" not verified: `ollama ps` is empty, nothing loaded |
-| Memory at 32k stays 100% GPU with the staging stack + Chroma running | Not started. The estimate predates `OLLAMA_KV_CACHE_TYPE=q8_0`, found 2026-12-01 |
-| That the context setting survives `brew services restart` **and** a re-login | Open, needs item 2 |
+| SigmaHQ web-rule field names for the processing pipeline | ✅ **CONFIRMED** against three real SigmaHQ web rules: `cs-uri-query`, `cs-method`, `sc-status`, `logsource: category: webserver`, and fieldless keyword lists (which is why the full-text column is not optional). Licence is DRL 1.1; its text still needs reading before any rule is copied (§24 P4) |
+| A working CSIC 2010 mirror and its file layout | ❌ **the official page is unreachable** (`isi.csic.es/dataset` → ECONNREFUSED), exactly as §26 warned. No readable source states terms; IMPACT records *Commercial Allowed: Unknown*. **Not downloaded.** Blocks P0 clause 1 and both halves of P1's bar |
+| `ollama pull qwen3:8b` reuses the existing files; `ollama ps` shows one model | ✅ **VERIFIED** 2026-12-02. `ollama ps`: `qwen3:8b  500a1f067a9f  7.7 GB  100% GPU  32768  llamacpp`. One model, 32768 context |
+| Memory at 32k stays 100% GPU with the staging stack + Chroma running | ⚠️ **HALF VERIFIED.** With the staging stack up: 7.14 GiB in VRAM of 7.14 GiB total, **100% GPU** at 32768. Chroma was NOT running (no server exists yet, §14 decision pending), so the full combination is untested |
+| That the context setting survives `brew services restart` **and** a re-login | ⚠️ **restart VERIFIED** (`ps eww` on the new pid shows `OLLAMA_CONTEXT_LENGTH=32768`). Re-login NOT verified and `launchctl setenv` alone will not survive one — `scripts/launchagent/co.adstek.ollama-env.plist` is provided, uninstalled, for that |
 | Exact sqlmap flags for non-destructive verification | Not started (Combine) |
 | Whether the pentest results JSON can score purple team by step | Not started (P3) |
-| Whether the Chroma **server** (`chroma run`, P2) phones home | Open, P2. In chromadb 1.5.9 the Python client's posthog `capture()` is a no-op (`pass`); the `chroma run` server is unchecked |
+| Whether the Chroma **server** (`chroma run`, P2) phones home | Still open, and now it **blocks a decision**: §14 wants one embedding function for all capabilities, Ollama has embeddings disabled, and Chroma's default embedder downloads a model. The RecallIndex ships with an offline lexical embedder that declares itself lexical, so nothing is blocked on it today |
 
 ## Machine facts (checked 2026-12-01)
 
@@ -243,3 +260,55 @@ reports `OLLAMA_CONTEXT_LENGTH:0`, `OLLAMA_NUM_PARALLEL:1`, `OLLAMA_FLASH_ATTENT
 `OLLAMA_KV_CACHE_TYPE:q8_0` (the last two set by the Homebrew formula, so rule 13 says leave them
 alone; proposed §15 addition: record them per model call). Of the §7 ports only **11434** is
 listening, so there is no conflict ahead.
+
+## P1 and P2 — what was built (2026-12-02)
+
+See [PHASE-P1-REPORT.md](PHASE-P1-REPORT.md) and [PHASE-P2-REPORT.md](PHASE-P2-REPORT.md). In short:
+
+**P1 detection core.** The Sigma pipeline with SigmaHQ's W3C field names confirmed against real
+rules; rules run against raw **and** decoded text through one mapping; CRS hits as a second L1
+source; seven rules with 51 must-match / must-not-match cases; four honeytokens planted and
+watched, with the inventory and the rule checked against each other in both directions; all five
+L2 correlations; L3 baselines learned only from the generator and marked `insufficient` rather than
+trusted; an exact-key allow-list with every suppression stored and its reason in the ledger.
+
+**P2 triage and the rest.** The model gateway with a measured token estimator and a priority queue;
+§12's case building with the flood cap, quiet-window relinking and kill-chain links;
+Investigator → Challenger → Judge with the Challenger blind to the thesis; a real ReAct loop;
+tiered memory with four promotion doors the AI cannot open; the dashboard on 8010 with every §16
+safeguard verified over HTTP; counts-only ntfy with a structural redaction check; the Ask panel
+with read-only-by-construction tools; and the prompt-injection test set.
+
+**P3 so far.** §19's task contract with the FakePentestResponder, all four outcomes tested, the
+target allow-list exact-match, and seeds refused unless they are the pentest capability's own
+templates (B10).
+
+## Honest limits added in P1/P2
+
+- **The 100% P1 recall measures implementation, not generalisation.** I wrote both the rules and
+  the attack set. The CSIC half exists to test against attacks nobody here authored, and §22 also
+  requires the hand-labelling be done without the rules being tested, with Boleka reviewing it.
+- **The RecallIndex is lexical, not semantic**, and says so. It finds text that shares words; it
+  will not connect "login bypass" to "authentication bypass".
+- **P2's performance bars need P3.** "Truth = pentest results" and 60 held-out attack *cases*
+  cannot come from 28 attack requests that §12 correctly merges into one case plus a honeytoken
+  case, all from one address.
+- **An 8B model under-calls honeytokens.** On a real case the Judge said `needs_human` while the
+  Challenger argued "likely a false positive or benign automated scan" about a honeytoken touch.
+  The deterministic floor now forbids dismissing one, but the observation stands: the model's own
+  judgement on a settled fact was weaker than the rule that produced it.
+- **Every verdict so far has been `needs_human`.** With the rails in place that is the safe
+  outcome, but it means the triage pipeline has not yet been seen to *decide* anything, and §22's
+  "correct verdict ≥ 90%" has nothing to measure until it does.
+
+## What I did NOT do, from P1–P3
+
+- Dataset loaders (CSIC, BOTS) — blocked, above.
+- The Ask panel's 30-question accuracy set — needs Boleka's approved answers (§18).
+- MCP drawers (§24 P2 names them; the harness and the read-only Query drawer exist, nothing is
+  exposed over MCP).
+- Chroma as a server on 8001 — interface and fallback exist, the server does not.
+- P3 beyond the task contract: purple-team runs, scoring by request id, the hunt library, IR
+  playbooks, timelines and the three report tiers, the ATT&CK coverage map.
+- All of P4.
+- SAST/DAST — **plan first**, and no plan has been written yet. No code exists for it.
