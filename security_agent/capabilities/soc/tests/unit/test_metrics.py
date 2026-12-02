@@ -403,3 +403,20 @@ def test_a_request_seen_in_only_one_log_is_reported_as_a_coverage_gap(tmp_path) 
 def test_volume_is_absent_rather_than_zero_without_an_events_table() -> None:
     conn = store.connect(":memory:", journal_mode="memory")
     assert M.collect(conn).volume is None, "no table is not a volume of zero"
+
+
+def test_batched_detection_is_not_reported_as_many_measurements(tmp_path) -> None:
+    """n=393 on the real lab came from THREE detection runs: detection runs in batches and every
+    alert in a run shares one `detected_at`. Reporting 393 with a p95 would dress three numbers up
+    as four hundred."""
+    conn, _ledger = _lab(tmp_path)
+    for n in range(4):
+        event = _event(conn, happened="2026-12-02T12:00:00.000000Z",
+                       ingested="2026-12-02T12:00:00.000000Z", n=n + 1)
+        _alert(conn, event, at="2026-12-02T12:00:01.000000Z")  # all one run, one timestamp
+    conn.commit()
+
+    m = M.collect(conn)
+    assert m.time_to_detect_detector.n == 4
+    assert any("come from only 1 detection run" in c for c in m.caveats), m.caveats
+    assert any("not a percentile of anything that size" in c for c in m.caveats)

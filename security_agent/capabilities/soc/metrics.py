@@ -236,6 +236,19 @@ class Metrics:
         }
 
 
+def _detection_runs(conn: sqlite3.Connection) -> int:
+    """How many distinct detection runs the alert latencies come from.
+
+    `n=393` on the lab is not 393 independent measurements: detection runs in batches, every alert
+    in a run shares one `detected_at`, and the real figure is **3**. Reporting n=393 with a p95
+    would dress three numbers up as four hundred, so the caveat states both.
+    """
+    try:
+        return int(conn.execute("SELECT count(DISTINCT run_id) FROM alerts").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+
+
 def _detect_latencies(conn: sqlite3.Connection) -> tuple[list[float], list[float]]:
     """(total, detector) seconds, one pair per alert that can be tied to its event."""
     try:
@@ -408,6 +421,14 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
         caveats.append(
             f"{untied} verdict(s) carry no case id and are excluded from time-to-triage. Every "
             "verdict was in that state until the ledger's case_id column was populated."
+        )
+    runs = _detection_runs(conn)
+    if detector and runs and runs < len(detector):
+        caveats.append(
+            f"The {len(detector)} detect latencies come from only {runs} detection run(s) -- "
+            "detection runs in batches and every alert in a run shares one timestamp. So the "
+            f"spread above describes {runs} measurements, not {len(detector)}, and its p95 is not "
+            "a percentile of anything that size."
         )
     if total and detector:
         gap = statistics.fmean(total) - statistics.fmean(detector)
