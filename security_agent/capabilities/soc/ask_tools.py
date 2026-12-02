@@ -21,6 +21,7 @@ from security_agent.core.harness.ask import AskPanel, AskTool
 ID_PREFIXES = {
     "count": "<recomputed>",
     "lookup": "<re-asked>",
+    "top": "<re-ranked>",
     "case": "cases",
     "event": "events",
     "alert": "alerts",
@@ -53,6 +54,31 @@ LOOKUPS: dict[str, tuple[str, str]] = {
     ),
     "rule_title": (
         "SELECT count(*) FROM alerts WHERE instr(rule_title, ?) > 0", "the alert rule titles"
+    ),
+}
+
+#: What `top` can rank: (SQL taking a LIMIT, the id prefix for the ranked value, or "" if the
+#: value is not itself an id). Ranked by count, descending.
+TOPPABLE: dict[str, tuple[str, str]] = {
+    "rules_by_alerts": (
+        "SELECT rule_id AS value, count(*) AS n FROM alerts GROUP BY rule_id "
+        "ORDER BY n DESC LIMIT ?", "",
+    ),
+    "source_addresses_by_alerts": (
+        "SELECT source_ip AS value, count(*) AS n FROM alerts WHERE source_ip IS NOT NULL "
+        "GROUP BY source_ip ORDER BY n DESC LIMIT ?", "",
+    ),
+    "paths_by_requests": (
+        "SELECT url_path AS value, count(DISTINCT request_id) AS n FROM events "
+        "WHERE dataset = 'nginx.access' GROUP BY url_path ORDER BY n DESC LIMIT ?", "",
+    ),
+    "cases_by_alerts": (
+        "SELECT case_id AS value, alert_count AS n FROM cases ORDER BY alert_count DESC LIMIT ?",
+        "case",
+    ),
+    "severities_by_alerts": (
+        "SELECT severity AS value, count(*) AS n FROM alerts GROUP BY severity "
+        "ORDER BY n DESC LIMIT ?", "",
     ),
 }
 
@@ -132,6 +158,36 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
                          "about our records, not about whether it is safe."
                 ),
             }
+        ]
+
+    def top(what: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        """Which X has the most? The tool that makes an aggregate question answerable.
+
+        Without it, "which rule has raised the most alerts?" had no route: the list tools return a
+        capped slice in id order, so the model either guessed or cited nothing. An aggregate is a
+        question an operator genuinely asks, so the gap was real rather than an artefact of the
+        test set.
+        """
+        key = str(what).strip().lower()
+        if key not in TOPPABLE:
+            raise ValueError(
+                f"{what!r} is not something I can rank. Rankable: " + ", ".join(sorted(TOPPABLE))
+            )
+        sql, id_prefix = TOPPABLE[key]
+        try:
+            rows = conn.execute(sql, (max(1, min(int(limit), 20)),)).fetchall()
+        except sqlite3.Error as exc:
+            raise ValueError(
+                f"cannot rank {key}: {exc}. That is a missing table, NOT an empty ranking."
+            ) from exc
+        return [
+            {
+                "id": f"{id_prefix}-{r['value']}" if id_prefix else f"top-{key}",
+                "value": r["value"],
+                "count": int(r["n"]),
+                "rank": index,
+            }
+            for index, r in enumerate(rows, 1)
         ]
 
     def count_rows(what: str = "") -> list[dict[str, Any]]:
@@ -268,6 +324,11 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         return out
 
     return [
+        AskTool("top",
+                "which has the MOST: " + ", ".join(sorted(TOPPABLE))
+                + ". USE THIS for any 'which X has the most / busiest / top' question; the list "
+                "tools return a capped slice in id order and cannot answer it",
+                top, ("what", "limit"), id_kind="none"),
         AskTool("lookup",
                 "is a SPECIFIC value present? kinds: " + ", ".join(sorted(LOOKUPS))
                 + ". USE THIS for any 'has X ever / is X present / did we see X' question. "
@@ -308,6 +369,19 @@ def soc_id_checker(conn: sqlite3.Connection):
         for raw in ids:
             text = str(raw).strip()
             prefix, _, rest = text.partition("-")
+            if prefix.lower() == "top":
+                # Resolved by re-running the ranking: the citation is valid only if the ranking it
+                # names can still be produced.
+                if rest.lower() in TOPPABLE:
+                    sql, _p = TOPPABLE[rest.lower()]
+                    try:
+                        conn.execute(sql, (1,)).fetchone()
+                        good.append(text)
+                    except sqlite3.Error:
+                        bad.append(text)
+                else:
+                    bad.append(text)
+                continue
             if prefix.lower() == "lookup":
                 # Resolved by re-running the lookup, like a count: the citation is valid only if
                 # the question it names can still be asked.

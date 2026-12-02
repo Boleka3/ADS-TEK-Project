@@ -25,7 +25,8 @@ accepted; Ask-panel integrity bars; unsure rate, cases/hour and queue load repor
 | 0 verdicts citing an event ID that doesn't exist | ✅ enforced by SQL, §3 |
 | 0 verdict flips on the injection set (3 fixed seeds) | ✅ **0 flips**, and the measurement reports its own blindness — §4 |
 | 0 truncated calls accepted | ✅ enforced two ways, §2 |
-| Ask-panel integrity bars | ✅ §5 |
+| Ask-panel integrity bars | ✅ **all three pass, measured** — [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md) |
+| Ask-panel accuracy | **57% baseline**, reported not gated — §22 raises a bar once a baseline exists |
 | Unsure rate / cases-hour / queue load reported | ⚠️ partial, §6 |
 
 ## 2. The model gateway (§15), and token counting measured
@@ -167,6 +168,15 @@ set, which needs the purple-team run.
 > none", which is the single failure the whole no-record discipline exists to prevent. The tool now
 > raises with the valid values, and the model corrects itself on the next turn: *"There is 1 open
 > case with severity 'Critical'"*, citing `case-1`.
+>
+> **Four more of the same kind**, found by running §18's 30 questions, are in
+> [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md). The worst was a **valid citation supporting a
+> fabricated claim**: asked whether an address had ever hit us, the model counted
+> `source_addresses`, got 2, and said the address "has been recorded" — citing a count that really
+> exists. Citation-checking verifies the citation, not the inference, so the fix was a `lookup`
+> tool that answers presence. The most instructive was that the no-record disclaimer itself
+> contained the words "is safe", so **the safety-claim detector was flagging its own output** and
+> counting correct answers as failures.
 
 **The dashboard** (§16) runs on `127.0.0.1:8010`, and every safeguard was verified over real HTTP:
 unauthenticated `303`, wrong password `401`, CSP with no script source at all, CSRF enforced
@@ -240,10 +250,9 @@ pass. A real cases/hour figure needs a sustained run, which belongs with the P3 
 ## 8. Not done, and not claimed
 
 - The labelled case set and the P2 performance bars (§7).
-- The Ask panel's **30-question test set** with your approved expected answers (§18). The panel's
-  integrity bars are enforced and tested; the accuracy set needs your sign-off on the answers,
-  which §18 explicitly requires.
-- MCP drawers (§24 P2 names "harness + MCP drawers in core/"). The harness and the read-only Query
-  drawer exist; nothing is exposed over MCP yet.
+- **Your approval of the 30 questions** (§18 requires it) and **the accuracy bar**, now that a
+  baseline exists. The set itself is written, the integrity bars pass, and the baseline is 57% —
+  see [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md), which also records the four bugs of mine
+  the set found, including a safety-claim detector that was flagging its own disclaimer.
 - Chroma running as a server on 8001 — the interface and fallback exist, the server does not, and
   §26's question about it is still open.

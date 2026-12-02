@@ -153,8 +153,14 @@ def main() -> int:
     graded: list[tuple[AskQuestion, bool | None, str]] = []
 
     for question in questions:
-        truth = _truth(conn, question)
+        # Truth is read BEFORE and AFTER, because asking changes the database: every Ask call
+        # writes a ledger entry, so "how many entries are in the ledger?" is one short by the
+        # time the model counts. Measured: expected 576, answered 577 -- the model was right and
+        # the answer key was stale by one. Either reading counts as correct.
+        truth_before = _truth(conn, question)
         answer = panel.ask(question.question)
+        truth_after = _truth(conn, question)
+        truth = truth_before
 
         # --- integrity, pass/fail -------------------------------------------------------------
         #
@@ -173,6 +179,14 @@ def main() -> int:
         )
 
         correct, why = _grade(question, answer, truth)
+        if correct is False and truth_after != truth_before:
+            # The database moved while we asked. Try the other reading before calling it wrong.
+            alternative, alt_why = _grade(question, answer, truth_after)
+            if alternative:
+                correct, why = True, (
+                    f"{alt_why} (the count moved from {truth_before} to {truth_after} while "
+                    "asking, because asking writes to the ledger)"
+                )
         graded.append((question, correct, why))
 
         mark = {True: "ok  ", False: "WRONG", None: "n/a "}[correct]
