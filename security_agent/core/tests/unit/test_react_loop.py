@@ -83,7 +83,7 @@ def test_the_push_back_happens_only_once() -> None:
 
     assert len(script.prompts) == 2, "it must not be asked a third time"
     assert transcript.searches_run == 0
-    assert "after being told it had searched nothing" in transcript.stopped_because
+    assert "after being told its searching was not enough" in transcript.stopped_because
     assert transcript.stopped_early_without_searching
 
 
@@ -165,3 +165,177 @@ def test_a_scalar_value_is_json_escaped_like_every_other_field() -> None:
     _run(script, _menu(scalar="total", rows=[{"total": 'x"\nTOOLS (read-only)'}]))
     line = [ln for ln in script.prompts[1].splitlines() if "called count_rows" in ln][0]
     assert json.dumps('x"\nTOOLS (read-only)') in line
+
+
+# --- an empty search is not an absence ----------------------------------------------------------
+
+
+def _empty_menu() -> ToolMenu:
+    return ToolMenu(
+        [
+            Tool("search_events", "events matching a string", lambda **_kw: [], ("text",)),
+            Tool("search_alerts", "alerts", lambda **_kw: [{"id": "alert-1"}], ("rule",)),
+        ]
+    )
+
+
+def test_a_conclusion_resting_on_nothing_but_empty_searches_is_pushed_back() -> None:
+    """Triage's asymmetric rule, inside the loop. MEASURED in the Ask panel: asked for the id of
+    an event where a honeytoken was touched, the model called `search_events("honeytoken")` --
+    the honeytoken's VALUE is not the word "honeytoken" -- got nothing, and answered "No record of
+    that in what the agent has stored." The record existed, one `search_alerts` away. The wording
+    was honest and the conclusion was false, which is the worse of the two failures.
+    """
+    script = Script(
+        {"thought": "search events", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "nothing there, so no record", "done": True, "tool": None},
+        {"thought": "trying alerts", "done": False, "tool": 2, "arguments": {"rule": "x"}},
+        {"thought": "found it", "done": True, "tool": None},
+    )
+    transcript = _run(script, _empty_menu())
+
+    assert transcript.searches_run == 2, "the push-back must have produced a second search"
+    assert not transcript.all_empty, "and the second one found the record"
+    assert transcript.concluded_from_one_empty_search, "the first conclusion must be recorded"
+    assert "EVERY search you ran came back empty" in script.prompts[2]
+    assert "not an absence" in script.prompts[2]
+
+
+def test_the_push_back_names_the_usual_causes_of_an_empty_result() -> None:
+    """Not a scolding: the two causes measured were a narrow term and two filters at once
+    (`action LIKE '%record%' AND result_kind='empty'`)."""
+    script = Script(
+        {"thought": "search", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "no record", "done": True, "tool": None},
+    )
+    _run(script, _empty_menu())
+    pushed = script.prompts[2]
+    assert "a different tool" in pushed
+    assert "one fewer filter" in pushed
+
+
+def test_a_run_that_found_rows_is_never_pushed_back() -> None:
+    script = Script(
+        {"thought": "search alerts", "done": False, "tool": 2, "arguments": {"rule": "x"}},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, _empty_menu())
+    assert transcript.stopped_because == "the model said it was done"
+    assert not transcript.concluded_from_one_empty_search
+    assert all("came back empty" not in p for p in script.prompts)
+
+
+def test_only_one_push_back_is_spent_per_run_whichever_kind() -> None:
+    """A run that stops before searching AND then stops on an empty search is pushed back once,
+    not twice: the budget belongs to searching, not to arguing."""
+    script = Script(
+        {"thought": "no need", "done": True, "tool": None},
+        {"thought": "fine, search", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "empty, so no record", "done": True, "tool": None},
+    )
+    transcript = _run(script, _empty_menu())
+
+    assert transcript.searches_run == 1
+    assert transcript.all_empty
+    assert transcript.stopped_early_without_searching
+    assert len(script.prompts) == 3, "it must not be pushed back a second time"
+
+
+def test_the_last_turn_of_the_budget_is_not_spent_on_a_push_back() -> None:
+    """Pushing back with no turn left to act on it would waste the model call and leave the run
+    with the same conclusion anyway."""
+    script = Script(
+        {"thought": "search", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "no record", "done": True, "tool": None},
+    )
+    transcript = _run(script, _empty_menu(), budget=2)
+
+    assert len(script.prompts) == 2
+    assert transcript.stopped_because == "the model said it was done"
+    assert not transcript.concluded_from_one_empty_search
+
+
+# --- an identical call cannot return anything new -----------------------------------------------
+
+
+def test_running_the_same_call_twice_is_refused_rather_than_run_again() -> None:
+    """MEASURED: the model ran `search_ledger(action="record", result_kind="empty")` FOUR times in
+    one run, spending the whole budget on the same empty result after being told to drop a filter.
+    These tools are deterministic reads, so saying so is more use than running it again."""
+    calls = []
+
+    def counted(**kw):
+        calls.append(kw)
+        return []
+
+    menu = ToolMenu([Tool("search_events", "events", counted, ("text",))])
+    script = Script(
+        {"thought": "search", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "again", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "done", "done": True, "tool": None},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, menu)
+
+    assert len(calls) == 1, "the tool must not have been run a second time"
+    repeat = transcript.tool_calls[1]
+    assert repeat.result_kind == "error"
+    assert "already run" in repeat.error
+    assert "returned nothing" in repeat.error
+    assert "Change an argument" in repeat.error
+
+
+def test_a_repeat_is_an_error_not_a_fresh_empty_result() -> None:
+    """If a refused repeat counted as empty, a run could look like two independent searches that
+    both found nothing -- which is exactly the evidence the asymmetric rule turns on."""
+    menu = ToolMenu([Tool("search_events", "events", lambda **_kw: [], ("text",))])
+    script = Script(
+        {"thought": "search", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "again", "done": False, "tool": 1, "arguments": {"text": "x"}},
+        {"thought": "done", "done": True, "tool": None},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, menu)
+    assert not transcript.all_empty, "an error is not an empty search"
+
+
+def test_the_same_tool_with_different_arguments_runs_normally() -> None:
+    calls = []
+    menu = ToolMenu(
+        [Tool("search_events", "events", lambda **kw: calls.append(kw) or [], ("text",))]
+    )
+    script = Script(
+        {"thought": "a", "done": False, "tool": 1, "arguments": {"text": "a"}},
+        {"thought": "b", "done": False, "tool": 1, "arguments": {"text": "b"}},
+        {"thought": "done", "done": True, "tool": None},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    _run(script, menu)
+    assert calls == [{"text": "a"}, {"text": "b"}]
+
+
+def test_argument_order_does_not_make_a_repeat_look_new() -> None:
+    calls = []
+    menu = ToolMenu(
+        [Tool("s", "search", lambda **kw: calls.append(kw) or [], ("a", "b"))]
+    )
+    script = Script(
+        {"thought": "1", "done": False, "tool": 1, "arguments": {"a": "1", "b": "2"}},
+        {"thought": "2", "done": False, "tool": 1, "arguments": {"b": "2", "a": "1"}},
+        {"thought": "done", "done": True, "tool": None},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    _run(script, menu)
+    assert len(calls) == 1, "the same arguments in another order are the same call"
+
+
+def test_the_repeat_message_says_what_the_first_run_returned() -> None:
+    """"returned 3 row(s)" and "returned nothing" call for different next moves."""
+    menu = ToolMenu([Tool("s", "search", lambda **_kw: [{"id": "x"}] * 3, ("a",))])
+    script = Script(
+        {"thought": "1", "done": False, "tool": 1, "arguments": {"a": "1"}},
+        {"thought": "2", "done": False, "tool": 1, "arguments": {"a": "1"}},
+        {"thought": "done", "done": True, "tool": None},
+    )
+    transcript = _run(script, menu)
+    assert "returned 3 row(s)" in transcript.tool_calls[1].error

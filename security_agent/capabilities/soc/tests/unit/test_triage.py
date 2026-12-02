@@ -98,16 +98,23 @@ def _lab(tmp_path: Path, *, query: str = "id=1 UNION SELECT NULL", honeytoken: b
     return conn, ledger, builder, int(row["case_id"])
 
 
-def _replies(*, verdict: str, cited: list[str], loop_steps: int = 1):
-    """A scripted run: `loop_steps` loop turns, then investigator, challenger, judge."""
+def _replies(*, verdict: str, cited: list[str], loop_steps: int = 1,
+             searches_return_rows: bool = False):
+    """A scripted run: `loop_steps` loop turns, then investigator, challenger, judge.
+
+    The loop refuses a stop that rests on nothing -- no search at all, or nothing but empty
+    searches -- ONCE, and asks again. That is triage's own asymmetric rule applied inside the
+    loop, so a scripted model whose searches found nothing has to say "done" twice. Only a script
+    whose searches return rows stops on the first `done`, and those pass `searches_return_rows`.
+    """
     out = []
     for i in range(loop_steps):
-        out.append(json.dumps({"thought": f"step {i}", "tool": 1, "arguments": {"text": "zzz-no-match"}, "done": False}))
+        # Distinct terms: the loop refuses an identical re-run, because a deterministic read
+        # cannot return anything new, and a model repeating one verbatim is a pathology rather
+        # than a search.
+        out.append(json.dumps({"thought": f"step {i}", "tool": 1, "arguments": {"text": f"zzz-no-match-{i}"}, "done": False}))
     out.append(json.dumps({"thought": "done", "tool": None, "done": True}))
-    if loop_steps == 0:
-        # The loop refuses a stop made before ANY tool call, once, and asks again. So a model
-        # that intends to search nothing has to say "done" twice -- the fake models the real
-        # protocol rather than the old one. (A model that insists is what this scripts.)
+    if not searches_return_rows:
         out.append(json.dumps({"thought": "still done", "tool": None, "done": True}))
     out.append(json.dumps({
         "thesis": "someone tried an injection",
@@ -314,7 +321,8 @@ def test_a_honeytoken_case_cannot_be_dismissed(tmp_path: Path) -> None:
     # One real loop step, with a tool that returns rows: `_replies`' default search matches
     # nothing, and an empty search is caught by the asymmetric rule rather than by what this test
     # is about.
-    replies = _replies(verdict="dismiss", cited=["E1"], loop_steps=1)
+    replies = _replies(verdict="dismiss", cited=["E1"], loop_steps=1,
+                       searches_return_rows=True)
     replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
     gw = ModelGateway(FakeBackend(replies))
     out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
@@ -328,7 +336,8 @@ def test_a_sound_escalation_is_accepted(tmp_path: Path) -> None:
     # One real loop step, with a tool that returns rows: `_replies`' default search matches
     # nothing, and an empty search is caught by the asymmetric rule rather than by what this test
     # is about.
-    replies = _replies(verdict="escalate", cited=["E1"], loop_steps=1)
+    replies = _replies(verdict="escalate", cited=["E1"], loop_steps=1,
+                       searches_return_rows=True)
     replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
     gw = ModelGateway(FakeBackend(replies))
     out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)

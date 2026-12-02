@@ -56,6 +56,11 @@ class LoopTranscript:
     #: different thing from a run that looked and found nothing, and the ledger must tell them
     #: apart.
     stopped_early_without_searching: bool = False
+    #: True when the model tried to conclude while every search it had run came back empty. It is
+    #: pushed back once; this records that it happened, because an answer the model first wanted
+    #: to give on one empty search is worth knowing about even when the second search found the
+    #: record.
+    concluded_from_one_empty_search: bool = False
 
     @property
     def searches_run(self) -> int:
@@ -115,7 +120,45 @@ def run_react_loop(
     anyway, and a model that asks for tool 7 of 4 gets a recorded error rather than a crash.
     """
     transcript = LoopTranscript()
+    #: The push-back to append to the NEXT prompt, and the proof that one has already been spent.
+    #: At most one per run, of either kind: a model that will not search is recorded as such
+    #: rather than argued with, and the budget belongs to searching.
+    push_back: str | None = None
     pushed_back = False
+    #: (tool name, canonical arguments) -> what it returned, so an identical re-run is answered
+    #: from here instead of being run again.
+    already_run: dict[tuple[str | None, str], str] = {}
+
+    #: Why a stop is refused, in the order it is checked. Each is a thing the task prompt already
+    #: asks for, enforced instead of hoped for -- the same move as triage's `enforce_asymmetric_
+    #: rule`, which exists because "the single most consequential failure this system could have
+    #: is closing a real attack because a search came back empty". The Ask panel had no equivalent.
+    def _why_not_done() -> str | None:
+        if not transcript.tool_calls:
+            # MEASURED: the model's own thought read "a specific count that can be obtained using
+            # the count_rows tool" and it set done=true, tool=null in the same object.
+            return (
+                "You have made NO tool call yet, so there is nothing to answer from. "
+                'Setting "done" now would mean answering from memory, which is not allowed: the '
+                "answer must come from the records. Call the tool your own reasoning names."
+            )
+        if transcript.all_empty:
+            # MEASURED: asked for the id of an event where a honeytoken was touched, the model
+            # called `search_events("honeytoken")`, got nothing -- the honeytoken's VALUE is not
+            # the word "honeytoken" -- and answered "No record of that in what the agent has
+            # stored." The record existed, one `search_alerts` away. Asked for a ledger entry with
+            # an empty result it filtered action LIKE '%record%' AND result_kind='empty', matched
+            # nothing, and concluded the same. Both times the wording was honest and the
+            # CONCLUSION was false, which is the worse of the two failures.
+            return (
+                "EVERY search you ran came back empty, and you have run "
+                f"{transcript.searches_run}. An empty search is not an absence: it means THAT "
+                "search found nothing, not that the records hold nothing. Before concluding there "
+                "is no record, try a DIFFERENT search -- a different tool, a broader term, or one "
+                "fewer filter. Narrow terms and two filters at once are the usual reason for an "
+                "empty result."
+            )
+        return None
 
     for turn in range(budget):
         body = f"""{task}
@@ -134,15 +177,11 @@ Decide ONE of:
 
 Think first, in one sentence, in "thought"."""
 
-        if pushed_back:
-            # Stated once, not repeated, and only after the model has actually tried to stop
-            # without looking. Appending it to every turn would be telling a model that HAS
-            # searched that it has not.
-            body += (
-                "\n\nYou have made NO tool call yet, so there is nothing to answer from. "
-                'Setting "done" now would mean answering from memory, which is not allowed: the '
-                "answer must come from the records. Call the tool your own reasoning names."
-            )
+        if push_back:
+            # Stated once, not repeated, and only after the model has actually tried to stop too
+            # early. Appending it to every turn would be telling a model that HAS searched enough
+            # that it has not.
+            body += "\n\n" + push_back
 
         step = ask(prompt_for(body), STEP_SCHEMA)
         if step is None:
@@ -152,36 +191,73 @@ Think first, in one sentence, in "thought"."""
         record_step: dict[str, Any] = {"thought": str(step.get("thought", ""))}
 
         if step.get("done") or step.get("tool") in (None, 0):
-            # "Done" before anything was searched is refused ONCE. The prompt already says to
-            # search before answering, and this enforces it rather than hoping.
-            #
-            # MEASURED: asked "how many honeytoken alerts are there?" the model's own thought was
-            # "a specific count that can be obtained using the count_rows tool" -- and it set
-            # done=true, tool=null in the same object. The reasoning was right and the field was
-            # wrong, the same shape as the Judge naming the escalate condition and then choosing
-            # `needs_human`. One push-back is cheap; a model that insists is recorded as insisting,
-            # never looped on.
-            if not transcript.tool_calls and not pushed_back:
+            reason = None if pushed_back else _why_not_done()
+            if reason is not None and turn + 1 < budget:
                 pushed_back = True
+                push_back = reason
                 record_step["tool_name"] = None
-                record_step["refused_stop"] = True
+                record_step["refused_stop"] = reason
                 transcript.steps.append(record_step)
-                transcript.stopped_early_without_searching = True
+                if not transcript.tool_calls:
+                    transcript.stopped_early_without_searching = True
+                else:
+                    transcript.concluded_from_one_empty_search = True
                 continue
+
             record_step["tool_name"] = None
             transcript.steps.append(record_step)
-            transcript.stopped_because = (
-                "the model said it was done after being told it had searched nothing"
-                if not transcript.tool_calls
-                else "the model said it was done"
-            )
+            if pushed_back and (not transcript.tool_calls or transcript.all_empty):
+                transcript.stopped_because = (
+                    "the model said it was done after being told its searching was not enough"
+                )
+            else:
+                transcript.stopped_because = "the model said it was done"
             return transcript
 
         arguments = step.get("arguments")
         if not isinstance(arguments, dict):
             arguments = {}
+
+        # An identical call cannot return anything new: these tools are deterministic reads. The
+        # model repeated `search_ledger(action="record", result_kind="empty")` FOUR times in one
+        # run, spending the whole budget on the same empty result after being told to drop a
+        # filter. Saying so is more use than running it again -- and it is recorded as an error,
+        # so a repeat never looks like a fresh empty search.
+        tool = menu.get(step.get("tool"))
+        signature = (getattr(tool, "name", None), json.dumps(arguments, sort_keys=True, default=str))
+        if tool is not None and signature in already_run:
+            record = ToolCallRecord(
+                tool=tool.name,
+                arguments=dict(arguments),
+                result_kind="error",
+                rows=0,
+                error=(
+                    f"you have already run {tool.name} with exactly these arguments, and it "
+                    f"returned {already_run[signature]}. Running it again cannot give a different "
+                    "answer. Change an argument or call a different tool."
+                ),
+            )
+            transcript.tool_calls.append(record)
+            record_step.update(
+                {
+                    "tool_name": record.tool,
+                    "arguments": record.arguments,
+                    "result_kind": record.result_kind,
+                    "rows": 0,
+                    "result_text": "",
+                    "scalar": None,
+                    "error": record.error,
+                }
+            )
+            transcript.steps.append(record_step)
+            continue
+
         result, record = run_tool(menu, step.get("tool"), arguments)
         transcript.tool_calls.append(record)
+        if tool is not None:
+            already_run[signature] = (
+                "nothing" if record.result_kind == "empty" else f"{record.rows} row(s)"
+            )
 
         record_step.update(
             {

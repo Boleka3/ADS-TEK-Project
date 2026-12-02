@@ -300,6 +300,30 @@ class AskPanel:
             self._record(answer)
             return answer
 
+        if answer.no_record and resolved:
+            # A "no record" claim beside citations that mechanically resolve is self-contradictory,
+            # and the contradiction was being resolved the wrong way: the phrasing was prepended
+            # and a FALSE absence went out with the evidence against it attached.
+            #
+            # MEASURED: asked for the id of an event where a honeytoken was touched, the model
+            # searched events (empty), was pushed back, searched alerts, got 18 rows, and cited
+            # `alert-9` and `event-870` -- both resolve, and `event-870` is the answer. The text
+            # delivered was "No record of that in what the agent has stored."
+            #
+            # There is no honest rewrite: mechanical resolution beats the model's self-report, so
+            # "no record" is false, and the panel cannot know which of the two the model meant.
+            # Same shape as citing records while claiming safety, directly above, and refused the
+            # same way. A refusal is counted and reported as the guard working.
+            answer.rejected = (
+                "the answer says there is no record and cites records that exist ("
+                + ", ".join(resolved[:3])
+                + "). One of the two is false and the panel cannot tell which, so it is not "
+                "delivered. An absence beside evidence of presence is the worst answer this panel "
+                "could give."
+            )
+            self._record(answer)
+            return answer
+
         if answer.no_record or (not resolved and transcript.all_empty):
             answer.no_record = True
             answer.text = no_record_phrasing(question) + (
