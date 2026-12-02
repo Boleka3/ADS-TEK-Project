@@ -16,7 +16,7 @@ The decision: a **recording proxy**, with the time-window fallback kept
    step header would hand the SOC the answer key it is being tested against. "Stripped" is meant
    to solve that, but then the strip becomes a thing that can fail silently, and a scoring run
    whose labels leaked is worse than no scoring run.
-3. Many of the tools (sqlmap, Commix, XSStrike) are invoked as separate processes with their own
+3. Many of the pentest tools are invoked as separate processes with their own
    HTTP clients. Getting a custom header onto every request they send means configuring each one,
    and any tool that ignored it would produce unlabelled steps that score as misses.
 
@@ -35,8 +35,9 @@ matches a step to the earliest request in the window with the same method and pa
 **confidence** with every match, because a fallback match is a guess with a good reason and must
 never be read as an exact one.
 
-This module does the scoring. The proxy itself is not written here: it belongs with the purple-team
-run, which needs Boleka's go-ahead (running the pentest code touches `agent_memory/`).
+This module does the scoring. The proxy itself is not written here: it belongs with the
+purple-team run, which needs Boleka's go-ahead, because running the pentest capability opens the
+store CLAUDE.md says never to point anything at.
 """
 
 from __future__ import annotations
