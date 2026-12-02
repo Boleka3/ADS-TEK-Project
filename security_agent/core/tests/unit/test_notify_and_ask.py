@@ -237,3 +237,48 @@ def test_a_panel_with_no_tools_refuses_rather_than_guessing() -> None:
     answer = panel.ask("anything?")
     assert not answer.ok
     assert "no read-only tools" in answer.rejected
+
+
+# --- a silently empty result is the one thing the panel must never produce ---------------------
+
+
+def test_an_invalid_filter_raises_instead_of_returning_nothing() -> None:
+    r"""Measured: asked "how many cases are open", the model filtered by `status="open"` -- not one
+    of our statuses -- got zero rows, and answered "no record" while cases existed.
+
+    A silently empty result from an invalid filter is indistinguishable from "there are none",
+    which is exactly the failure the no-record discipline exists to prevent. The tool now raises
+    with the valid values, and the model corrects itself on the next turn.
+    """
+    from security_agent.capabilities.soc.ask_tools import soc_tools
+    from security_agent.capabilities.soc.cases.builder import CaseBuilder
+    from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
+    from security_agent.capabilities.soc.event_store import EventStore
+    from security_agent.core.harness.react import ToolMenu, Tool, run_tool
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    EventStore(conn).ensure_schema()
+    store.apply_schema(conn, DET, name="soc_detection", version=1)
+    CaseBuilder(conn).ensure_schema()
+
+    tools = {t.name: t for t in soc_tools(conn)}
+    menu = ToolMenu([Tool(t.name, t.description, t.run, t.arguments) for t in tools.values()])
+    index = list(tools).index("search_cases") + 1
+
+    _result, record = run_tool(menu, index, {"status": "open"})
+    assert record.result_kind == "error", "an invalid status must not look like 'no cases'"
+    assert "not a case status" in record.error
+    assert "needs_human" in record.error, "the error must name the valid values"
+
+    # ...and a valid call still works, returning empty only when it really is empty.
+    _result, record = run_tool(menu, index, {"status": "needs_human"})
+    assert record.result_kind == "empty"
+
+
+def test_the_case_status_values_are_named_in_the_tool_description() -> None:
+    from security_agent.capabilities.soc.ask_tools import soc_tools
+
+    conn = store.connect(":memory:", journal_mode="memory")
+    description = next(t for t in soc_tools(conn) if t.name == "search_cases").description
+    assert "needs_human" in description
+    assert "'open' is not a status" in description

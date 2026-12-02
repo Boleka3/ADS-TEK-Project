@@ -29,14 +29,31 @@ ID_PREFIXES = {
 
 def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
     def search_cases(status: str = "") -> list[dict[str, Any]]:
+        """All cases, or those with one exact status.
+
+        An unknown status RAISES rather than returning nothing. Measured: asked "how many cases
+        are open", the model filtered by `status="open"` -- not one of our statuses -- got zero
+        rows, and answered "no record" while cases existed. A silently empty result from an
+        invalid filter is indistinguishable from "there are none", which is the single failure
+        mode the whole no-record discipline exists to prevent.
+        """
+        from security_agent.capabilities.soc.cases.builder import STATUSES
+
+        wanted = str(status).strip()
+        if wanted and wanted not in STATUSES:
+            raise ValueError(
+                f"{wanted!r} is not a case status. The statuses are {', '.join(STATUSES)}. "
+                "Leave it empty for every case; 'open' is not a status -- it means any status "
+                "other than 'closed'."
+            )
         sql = (
             "SELECT 'case-' || case_id AS id, severity, status, evidence_state, alert_count, "
             "opened_at FROM cases"
         )
         params: tuple[Any, ...] = ()
-        if str(status).strip():
+        if wanted:
             sql += " WHERE status = ?"
-            params = (str(status),)
+            params = (wanted,)
         sql += " ORDER BY case_id DESC LIMIT 20"
         return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
@@ -109,8 +126,10 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         return out
 
     return [
-        AskTool("search_cases", "cases, optionally filtered by status", search_cases,
-                ("status",), id_kind="case"),
+        AskTool("search_cases",
+                "cases; status is optional and must be one of new, triaging, needs_human, "
+                "closed (leave empty for all -- 'open' is not a status)",
+                search_cases, ("status",), id_kind="case"),
         AskTool("search_events", "events whose stored text contains a string", search_events,
                 ("text",), id_kind="event"),
         AskTool("search_alerts", "alerts, optionally filtered by rule", search_alerts,

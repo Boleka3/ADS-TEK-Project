@@ -257,6 +257,25 @@ def _cmd_detect(args: argparse.Namespace) -> int:
                 "(stored with the entry that caused each one, never dropped)"
             )
 
+        # §12: alerts become cases in the same pass. A detection nobody can act on is not a
+        # detection, and the case is the unit a human reviews.
+        from security_agent.capabilities.soc.cases.builder import CaseBuilder
+
+        builder = CaseBuilder(conn)
+        builder.ensure_schema()
+        with store.transaction(conn):
+            cases = builder.build(now=clock())
+        if cases.opened or cases.joined or cases.overflowed:
+            line = (
+                f"cases: {len(cases.opened)} opened, {len(set(cases.joined))} joined, "
+                f"{cases.alerts_placed} alerts placed"
+            )
+            if cases.linked:
+                line += f", {len(cases.linked)} linked"
+            if cases.overflowed:
+                line += f", {cases.overflowed} over the flood cap (counted, not dropped)"
+            print(line)
+
         unreviewed = engine.allow.unreviewed()
         if unreviewed:
             print(
@@ -270,6 +289,139 @@ def _cmd_detect(args: argparse.Namespace) -> int:
         return 1
     finally:
         conn.close()
+
+
+def _gateway(config, conn, clock):
+    from security_agent.core.model.gateway import ModelGateway, OllamaBackend
+
+    backend = OllamaBackend(
+        host=config.get("model.host", default="http://127.0.0.1:11434"),
+        model=config.get("model.name", default="qwen3:8b"),
+    )
+    ledger = Ledger(conn, head_path=config.path("ledger.head_hash_file"))
+    return ModelGateway(backend, ledger=ledger, clock=clock), ledger, backend
+
+
+def _cmd_triage(args: argparse.Namespace) -> int:
+    """Run Investigator -> Challenger -> Judge over cases awaiting review (§13)."""
+    from security_agent.capabilities.soc.cases.builder import CaseBuilder
+    from security_agent.capabilities.soc.triage.pipeline import triage_case
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}; run `security-agent ingest` first", file=sys.stderr)
+        return 1
+
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    gateway, ledger, backend = _gateway(config, conn, _utc_now)
+    try:
+        if not backend.available():
+            print(
+                "the model gateway cannot reach Ollama. Alerts and cases are already stored; "
+                "only the AI review is behind (§15).",
+                file=sys.stderr,
+            )
+            return 1
+        ledger.ensure_schema()
+        builder = CaseBuilder(conn)
+        builder.ensure_schema()
+
+        cases = [c for c in builder.open_cases() if c["status"] in ("new", "triaging")]
+        if args.case:
+            cases = [c for c in builder.open_cases() if c["case_id"] == args.case]
+        cases = cases[: args.limit]
+        if not cases:
+            print("no cases awaiting triage. That is a statement about this queue.")
+            return 0
+
+        for case in cases:
+            outcome = triage_case(
+                conn=conn, gateway=gateway, case_id=case["case_id"], ledger=ledger,
+                clock=_utc_now,
+            )
+            empties = sum(1 for c in outcome.tool_calls if c.result_kind == "empty")
+            print(
+                f"case {case['case_id']} [{case['severity']}]: "
+                f"{outcome.verdict or 'no verdict'} "
+                f"({len(outcome.tool_calls)} searches, {empties} empty, "
+                f"{len(outcome.cited_event_ids)} cited)"
+            )
+            if outcome.reason:
+                print(f"    {outcome.reason[:150]}")
+            for rejection in outcome.rejections:
+                print(f"    REJECTED: {rejection[:140]}", file=sys.stderr)
+        return 0
+    except sqlite3.Error as exc:
+        print(f"database error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
+def _cmd_ask(args: argparse.Namespace) -> int:
+    """§18's Ask panel, from the command line."""
+    from security_agent.capabilities.soc.ask_tools import build_soc_panel
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    gateway, ledger, backend = _gateway(config, conn, _utc_now)
+    try:
+        if not backend.available():
+            print("the model is unreachable, so no question can be answered", file=sys.stderr)
+            return 1
+        ledger.ensure_schema()
+        panel = build_soc_panel(conn, gateway, ledger=ledger, clock=_utc_now)
+        answer = panel.ask(" ".join(args.question))
+        if not answer.ok:
+            print(f"refused: {answer.rejected}", file=sys.stderr)
+            return 1
+        print(answer.text)
+        if answer.resolved_ids:
+            print(f"\ncited: {', '.join(answer.resolved_ids[:12])}")
+        for proposal in answer.proposals:
+            print(f"\nproposal (not executed): {proposal.action} — {proposal.why}")
+        return 0
+    finally:
+        conn.close()
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    """§16's dashboard on 127.0.0.1:8010."""
+    from security_agent.ui.app import BIND_PORT, login_configured, run
+
+    if not login_configured():
+        print(
+            "SECURITY_AGENT_UI_PASSWORD is not set, so there is no account and the dashboard "
+            "would be unusable. Set it to the SHA-256 of your password:\n"
+            "  export SECURITY_AGENT_UI_PASSWORD=$(printf %s 'your-password' | shasum -a 256 | cut -d' ' -f1)",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"dashboard on http://127.0.0.1:{args.port or BIND_PORT} (loopback only)")
+    run(port=args.port or BIND_PORT)
+    return 0
+
+
+def _utc_now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -332,6 +484,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="folder of Sigma rules (default: ./rules/sigma)",
     )
     detect.set_defaults(func=_cmd_detect)
+
+    triage = add(
+        "triage",
+        "run Investigator -> Challenger -> Judge over cases awaiting review; every verdict is "
+        "checked against the evidence it cites and nothing is executed",
+    )
+    triage.add_argument("--case", type=int, default=None, help="triage one case by id")
+    triage.add_argument("--limit", type=int, default=5, help="how many cases (default: 5)")
+    triage.set_defaults(func=_cmd_triage)
+
+    ask = add("ask", "ask the agent a question about what it has stored (read-only, §18)")
+    ask.add_argument("question", nargs="+", help="the question")
+    ask.set_defaults(func=_cmd_ask)
+
+    dashboard = add("dashboard", "serve the review queue on 127.0.0.1:8010 (§16)")
+    dashboard.add_argument("--port", type=int, default=None, help="override the port")
+    dashboard.set_defaults(func=_cmd_dashboard)
 
     add(
         "verify-ledger",
