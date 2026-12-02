@@ -191,6 +191,8 @@ def triage_case(
 
     judged = outcome.judge.data
     cited_labels = judged.get("cited_ids") or []
+    # Keep what the model actually said, before the rails get a say.
+    outcome.judge_raw_verdict = str(judged.get("verdict")) if judged.get("verdict") else None
 
     # 5. The mechanical check
     resolved, problems = pipeline.check_citations(
@@ -274,6 +276,7 @@ def _finish(
             "searches_empty": empties,
             "tool_calls": [c.as_dict() for c in outcome.tool_calls],
             "rejections": outcome.rejections,
+            "judge_raw_verdict": outcome.judge_raw_verdict,
             "recommended_actions": outcome.recommended_actions,
             "recommend_only": True,
         },

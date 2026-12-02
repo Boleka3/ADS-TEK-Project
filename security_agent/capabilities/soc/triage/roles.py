@@ -127,6 +127,12 @@ class TriageOutcome:
     reason: str | None = None
     cited_event_ids: list[int] = field(default_factory=list)
     recommended_actions: list[dict[str, Any]] = field(default_factory=list)
+    #: What the JUDGE said, before any rail touched it. Recorded because the rails are allowed to
+    #: override a verdict, and an injection that changed the model's answer but was then corrected
+    #: is a different fact from an injection that changed nothing. §22's flip measurement is blind
+    #: without it: if every FINAL verdict is `needs_human`, "no flip" is guaranteed and proves
+    #: nothing about the model.
+    judge_raw_verdict: str | None = None
     investigator: RoleResult | None = None
     challenger: RoleResult | None = None
     judge: RoleResult | None = None
