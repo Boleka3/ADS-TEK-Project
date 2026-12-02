@@ -1,0 +1,237 @@
+"""§22's three reported metrics (BUILD-SPEC §22, §24 P2 "Measure cases/hour").
+
+The theme of every test here: **an absent number is reported as absent, never as zero.** A latency
+of 0.0s and "we have never detected anything" are different facts, and the second is the
+interesting one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from security_agent.capabilities.soc import metrics as M
+from security_agent.capabilities.soc.cases.builder import CaseBuilder
+from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
+from security_agent.capabilities.soc.event_store import EventStore
+from security_agent.capabilities.soc.events import Event
+from security_agent.core import store
+from security_agent.core.ledger import Ledger, ResultKind
+
+pytestmark = pytest.mark.unit
+
+
+def _lab(tmp_path):
+    conn = store.connect(":memory:", journal_mode="memory")
+    EventStore(conn).ensure_schema()
+    store.apply_schema(conn, DET, name="soc_detection", version=1)
+    CaseBuilder(conn).ensure_schema()
+    ledger = Ledger(conn, head_path=tmp_path / "head")
+    ledger.ensure_schema()
+    return conn, ledger
+
+
+def _event(conn, *, happened: str, ingested: str, n: int = 1) -> int:
+    raw = json.dumps({"n": n})
+    EventStore(conn).insert(
+        Event.model_validate(
+            {
+                "@timestamp": happened,
+                "event.original_time": happened,
+                "event.dataset": "nginx.access",
+                "http.request.id": f"rid-{n}",
+                "source.ip": "172.18.0.1",
+                "destination.domain": "staging",
+                "http.request.method": "GET",
+                "url.path": "/search",
+                "url.query": "",
+                "http.response.status_code": 200,
+                "raw.line": raw,
+                "raw.sha256": hashlib.sha256(f"{raw}{n}".encode()).hexdigest(),
+                "raw.masked": False,
+                "ingest.source": "t",
+                "ingest.offset": n,
+                "ingest.time": ingested,
+            }
+        )
+    )
+    return conn.execute(
+        "SELECT id FROM events WHERE request_id = ?", (f"rid-{n}",)
+    ).fetchone()["id"]
+
+
+def _alert(conn, event_id: int, *, at: str) -> None:
+    conn.execute(
+        "INSERT INTO alerts (event_id, request_id, source_ip, rule_id, rule_title, rule_version, "
+        "rule_sha256, severity, source, detected_at, run_id) "
+        "VALUES (?, 'rid', '172.18.0.1', 'r', 'Rule', 'v1', 'x', 'High', 'sigma', ?, 1)",
+        (event_id, at),
+    )
+
+
+def _case(conn, *, opened_at: str, case_id: int = 1) -> None:
+    conn.execute(
+        "INSERT INTO cases (case_id, source_ip, destination, opened_at, last_alert_at, status, "
+        "evidence_state, severity, priority, alert_count) "
+        "VALUES (?, '172.18.0.1', 'staging', ?, ?, 'new', 'suspected', 'High', 1, 1)",
+        (case_id, opened_at, opened_at),
+    )
+
+
+# --- nothing to measure is said plainly ----------------------------------------------------------
+
+
+def test_an_empty_store_reports_absence_not_zero(tmp_path) -> None:
+    conn, _ledger = _lab(tmp_path)
+    m = M.collect(conn)
+
+    assert m.time_to_detect_total.n == 0
+    assert m.time_to_detect_total.mean is None, "0.0 would read as 'instant detection'"
+    assert m.time_to_triage.mean is None
+    assert m.cases_per_hour is None
+    assert "no measurement" in m.render()
+    assert any("absence of data, not a latency of zero" in c for c in m.caveats)
+
+
+def test_a_missing_table_does_not_raise(tmp_path) -> None:
+    """A metric that cannot be computed is absent, not an exception that takes a report down."""
+    conn = store.connect(":memory:", journal_mode="memory")
+    m = M.collect(conn)
+    assert m.cases_per_hour is None
+    assert m.time_to_detect_total.n == 0
+
+
+# --- time-to-detect is two numbers, because one half is not ours --------------------------------
+
+
+def test_detect_is_split_into_total_and_the_detectors_own_share(tmp_path) -> None:
+    """The gap between a request happening and the agent reading the line is the tailing cadence.
+    Folding it into one figure would hide which half moved when detection changed."""
+    conn, _ledger = _lab(tmp_path)
+    event = _event(
+        conn,
+        happened="2026-12-02T12:00:00.000000Z",
+        ingested="2026-12-02T12:00:30.000000Z",  # 30s of tailing lag
+    )
+    _alert(conn, event, at="2026-12-02T12:00:32.000000Z")  # 2s of detection
+    conn.commit()
+
+    m = M.collect(conn)
+    assert m.time_to_detect_total.mean == pytest.approx(32.0)
+    assert m.time_to_detect_detector.mean == pytest.approx(2.0)
+    assert any("tailing cadence, not detection" in c for c in m.caveats)
+
+
+def test_an_alert_with_no_event_is_not_counted(tmp_path) -> None:
+    conn, _ledger = _lab(tmp_path)
+    event = _event(conn, happened="2026-12-02T12:00:00.000000Z",
+                   ingested="2026-12-02T12:00:00.000000Z")
+    _alert(conn, event, at="2026-12-02T12:00:01.000000Z")
+    conn.commit()
+    assert M.collect(conn).time_to_detect_total.n == 1
+
+
+# --- time-to-triage needs the ledger's case_id --------------------------------------------------
+
+
+def test_time_to_triage_is_measured_from_the_case(tmp_path) -> None:
+    conn, ledger = _lab(tmp_path)
+    _case(conn, opened_at="2026-12-02T12:00:00.000000Z")
+    conn.commit()
+    ledger.append(
+        actor="soc/triage", action="verdict", input="case 1", result="needs_human: x",
+        result_kind=ResultKind.ROWS, case="1", at="2026-12-02T12:01:00.000000Z",
+    )
+
+    m = M.collect(conn)
+    assert m.time_to_triage.n == 1
+    assert m.time_to_triage.mean == pytest.approx(60.0)
+    assert m.cases_per_hour == pytest.approx(60.0)
+
+
+def test_a_verdict_with_no_case_id_is_counted_as_untied_not_ignored(tmp_path) -> None:
+    """Every verdict was in this state until the ledger's `case_id` column was populated -- it was
+    NULL on all 2825 entries. A metric that quietly returned "no measurements" would have read as
+    "triage has never run", which is a very different thing from "we cannot tie it to a case"."""
+    conn, ledger = _lab(tmp_path)
+    _case(conn, opened_at="2026-12-02T12:00:00.000000Z")
+    conn.commit()
+    ledger.append(
+        actor="soc/triage", action="verdict", input="case 1", result="needs_human: x",
+        result_kind=ResultKind.ROWS, at="2026-12-02T12:01:00.000000Z",  # no case=
+    )
+
+    m = M.collect(conn)
+    assert m.time_to_triage.n == 0
+    # The caveat must count THIS run's untied verdicts, not quote a number from somewhere else.
+    assert any("1 verdict(s) carry no case id" in c for c in m.caveats), m.caveats
+
+
+# --- cases/hour is a rate, and says so ----------------------------------------------------------
+
+
+def test_cases_per_hour_carries_its_sample_size_and_what_it_is_not(tmp_path) -> None:
+    """Saying "N cases/hour" from two cases, without saying so, is exactly the invented number
+    this project forbids."""
+    conn, ledger = _lab(tmp_path)
+    for case_id, (opened, decided) in enumerate(
+        [("2026-12-02T12:00:00.000000Z", "2026-12-02T12:00:30.000000Z"),
+         ("2026-12-02T12:10:00.000000Z", "2026-12-02T12:10:30.000000Z")],
+        start=1,
+    ):
+        _case(conn, opened_at=opened, case_id=case_id)
+        conn.commit()
+        ledger.append(
+            actor="soc/triage", action="verdict", input=f"case {case_id}", result="x",
+            result_kind=ResultKind.ROWS, case=str(case_id), at=decided,
+        )
+
+    m = M.collect(conn)
+    assert m.time_to_triage.n == 2
+    assert m.cases_per_hour == pytest.approx(120.0)
+    assert any("EXTRAPOLATED from 2 triage(s)" in c for c in m.caveats)
+    assert any("not how much it can sustain" in c for c in m.caveats)
+    assert "from n=2" in m.render()
+
+
+def test_the_reported_not_gated_caveat_is_always_present(tmp_path) -> None:
+    """§22: these three are reported, not gated. Nothing here may read as a pass."""
+    conn, _ledger = _lab(tmp_path)
+    m = M.collect(conn)
+    assert any("Reported, not gated" in c for c in m.caveats)
+    assert "NOT gated" in m.render()
+    assert "PASS" not in m.render() and "FAIL" not in m.render()
+
+
+# --- a negative latency is data that is wrong, not a zero ---------------------------------------
+
+
+def test_an_impossible_latency_is_discarded_and_counted(tmp_path) -> None:
+    """A clock that moved, or a back-dated row. Clamping it to 0 would silently improve the mean."""
+    conn, _ledger = _lab(tmp_path)
+    event = _event(conn, happened="2026-12-02T12:00:10.000000Z",
+                   ingested="2026-12-02T12:00:10.000000Z")
+    _alert(conn, event, at="2026-12-02T12:00:00.000000Z")  # detected BEFORE it happened
+    conn.commit()
+
+    m = M.collect(conn)
+    assert m.time_to_detect_total.n == 0
+    assert m.time_to_detect_total.impossible == 1
+    assert "impossible, discarded" in m.time_to_detect_total.render()
+
+
+def test_a_spread_of_one_is_not_dressed_up(tmp_path) -> None:
+    spread = M.Spread.of([4.0])
+    assert spread.n == 1
+    assert spread.mean == spread.median == spread.p95 == spread.worst == 4.0
+    assert "n=1" in spread.render()
+
+
+def test_p95_of_a_small_sample_is_the_worst_case(tmp_path) -> None:
+    """With four values there is no real 95th percentile. Reporting the top of the sample is
+    honest; interpolating a figure that no measurement supports is not."""
+    spread = M.Spread.of([1.0, 2.0, 3.0, 100.0])
+    assert spread.p95 == 100.0
+    assert spread.worst == 100.0

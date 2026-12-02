@@ -249,6 +249,10 @@ def record_decision(
         actor=f"human/{user}",
         action=f"ui_{action}",
         input=f"case {case_id}",
+        # The ledger has a `case_id` column for exactly this, and it was NULL on all 2825
+        # entries: nothing but retention ever passed it. "What did we do about case 3?" was
+        # unanswerable from the record of everything the agent did.
+        case=str(case_id),
         result=(reason or f"{action} by {user}"),
         result_kind=ResultKind.OK,
         at=at,

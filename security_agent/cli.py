@@ -519,6 +519,39 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
 
 
+def _cmd_metrics(args: argparse.Namespace) -> int:
+    """§22's three reported metrics. Reported, NEVER gated: this command cannot fail on a number.
+
+    §24 P2 lists "Measure cases/hour" as a build item and nothing implemented it, so the three
+    figures §22 asks to be reported had no code behind them at all.
+    """
+    from security_agent.capabilities.soc import metrics as soc_metrics
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    try:
+        result = soc_metrics.collect(conn)
+    finally:
+        conn.close()
+
+    if args.json:
+        print(json.dumps(result.as_dict(), indent=2))
+    else:
+        print(result.render())
+    # Always 0. A reported metric that set an exit code would be a gate by the back door.
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="security-agent",
@@ -611,6 +644,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report.add_argument("--out", type=Path, default=None, help="output folder (default: ./reports)")
     report.set_defaults(func=_cmd_report)
+
+    metrics = add(
+        "metrics",
+        "print §22's reported metrics: time-to-detect (total and the detector's own share), "
+        "time-to-triage and cases/hour. Reported, never gated — it always exits 0",
+    )
+    metrics.add_argument("--json", action="store_true", help="machine-readable output")
+    metrics.set_defaults(func=_cmd_metrics)
 
     hunt = add(
         "hunt",
