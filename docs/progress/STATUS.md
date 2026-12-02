@@ -17,7 +17,7 @@ needs P3's output:**
 | S0 | ✅ | ✅ passed, signed off | — |
 | [P0](PHASE-P0-REPORT.md) | ✅ | **9 of 11 clauses** | CSIC dataset; Boleka's pentest scan |
 | [P1](PHASE-P1-REPORT.md) | ✅ | bars met on **half** their data | CSIC dataset (both halves) |
-| [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅ · Ask panel **83–87%** · triage bar **unmeasurable here** | the triage bar needs P3's purple-team truth; the Ask bar needs you to set it |
+| [P2](PHASE-P2-REPORT.md) | ✅ | integrity bars ✅ · Ask panel **77%** (original grader; 83–87% on the corrected one) · triage bar **unmeasurable here** | the triage bar needs P3's purple-team truth; the Ask bar needs you to set it |
 | [P3](PHASE-P3-REPORT.md) | task contract, playbooks, hunts, ATT&CK map, report tiers, scoring | ≥80% clause **unrun** | the purple-team run needs your go-ahead (§8 below) |
 | [P4](PHASE-P4-REPORT.md) | ✅ | **its own 3 clauses met** | the PDPL answer; nothing else |
 | SAST/DAST | **plan only, no code** | — | your approval of [the plan](../plans/SAST-DAST-PLAN.md) |
@@ -313,7 +313,7 @@ templates (B10).
 ## What I did NOT do, from P1–P3
 
 - Dataset loaders (CSIC, BOTS) — blocked, above.
-- ~~The Ask panel's 30-question accuracy set~~ — **done and measured since**: 83–87%, all three
+- ~~The Ask panel's 30-question accuracy set~~ — **done and measured since**: 77%, all three
   integrity bars passing. Still needs your approval of the questions and the method (§18), and a
   bar set against the baseline. See the last section of this file.
 - MCP drawers — **the drawers are built** (three for the SOC, two for the Ask panel, and
@@ -423,10 +423,10 @@ and I did not rename tools further to make it pass, because that would be fittin
 ## The Ask panel, measured properly (2026-12-02, later still)
 
 Full account in [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md). **§18's three integrity bars
-pass. Accuracy is 83–87%**, two runs of the same code, and that is the baseline §22 wants before a
-bar is set.
+pass. Accuracy is 77% on the original grader and 83–87% on the corrected one**, and that is the
+baseline §22 wants before a bar is set.
 
-**The number went 30% → 57% → 87%, and all eleven bugs it uncovered were mine.** Midway I wrote in
+**The number went 30% → 57% → 77% on an unchanged grader, and all thirteen bugs it uncovered were mine.** Midway I wrote in
 the P2 report that *"what would actually move the accuracy number is a stronger model"*. That was
 wrong, and it is corrected there: the 8B model was not the ceiling, my tools were.
 
@@ -440,7 +440,14 @@ Two steps made the number **worse** and one changed nothing, which is the part w
 | + `scalar_field` | 67% | a count was rendered as its row count |
 | + empty stays empty | 83% | a search finding nothing reported one row |
 | + two capability gaps | **73%** | closing them **cost** three `no_record` |
-| + the asymmetric rule | 83–87% | a false "no record" is the worst answer here |
+| + the asymmetric rule | 73% | **no change to the number** — it fixed a false absence |
+| + shape check, guard fix | 83–87% | three runs: 83, 87, 83 |
+
+**Two numbers, because two things changed.** Rows 4–8 include two changes to the *grader*, which
+inflate the figure without improving the agent. The current system re-run against the **original**
+grader scores **77%**, so **+20 points are the system** (57% → 77% on one unchanged grader) and the
+rest is the grader learning to recognise answers it had been marking wrong. **Set the bar against
+the 77%.**
 
 The three largest findings, each a rule this project already held and did not enforce:
 
@@ -479,13 +486,42 @@ The three largest findings, each a rule this project already held and did not en
 ### Still yours, and now one more
 
 1. **Approve §18's 30 questions and the method** (unchanged — still required).
-2. **Set the accuracy bar** against the 83–87% baseline.
+2. **Set the accuracy bar** — my recommendation is **against the 77%**, the one figure no
+   grader change touched. See the report for why.
 3. **New: should `check_language` forbid claims about attack success and vulnerability status?**
    ("did not succeed", "not vulnerable".) It would probably convert the three remaining
    `cannot_say` misses. It also changes what the **incident reports** may say, and that shared
    guard has broken its own integrity bar twice in one session. My recommendation: yes, but as its
    own change with the report tests run against it — not folded into the Ask panel's work.
-4. The model decision (§15) — a **much smaller** claim than when I first wrote it: eleven bugs, not
-   the model, account for 30% → 87%. What is left is narrow and genuine: three questions where the
+4. The model decision (§15) — a **much smaller** claim than when I first wrote it: thirteen
+   bugs, not the model, account for 30% → 77%. What is left is narrow and genuine: three questions where the
    model answers about the world from records of observation, including one whose exact case
    ("are we vulnerable") is already in the prompt as an example of what to decline.
+
+### Two holes review found in today's own work (2026-12-02, last)
+
+Neither came out of the measurement; both came out of reading the code I had just written, and both
+are the **same mistake** — a condition written as *"every call returned empty"* when it had to mean
+*"no call returned rows"*.
+
+1. **The repeat guard switched off the asymmetric rule.** A refused repeat is recorded as an
+   `error`, so `all(result_kind == "empty")` turns False the moment one appears. The sequence
+   **[empty search, refused repeat, dismiss]** found nothing at all and read as "not all empty". In
+   the loop that skipped the push-back; in `enforce_asymmetric_rule` the same condition guards a
+   **pass/fail bar — "0 cases dismissed on an empty search" — and that dismissal would have
+   stood.** It switched itself off in exactly the runs where the model is flailing. **One of my own
+   tests asserted the hole**, with a docstring explaining why; it now states the rule and records
+   what it used to claim.
+2. **The safety rewrite could still deliver a false "no record."** It fired on *nothing was
+   cited*, which is not *nothing was found*: on question 17 the model searched, got **21 rows**,
+   cited none, claimed safety — and the panel replaced that with "No record of that in what the
+   agent has stored." Defensible on that question (masking leaves the parameter name, removes the
+   value); a flat falsehood on the honeytoken one, by the identical path. It also means
+   `no_record 10/10` was partly the panel grading its own rewrite. Rows found with nothing cited is
+   now refused, keyed on `id_kind != "none"` — "did a tool return rows" would be true for every run,
+   because `count_rows`, `top` and `lookup` always return exactly one.
+
+**Still outstanding from this round:** `scripts/measure_injection.py` is being re-run, because
+`run_react_loop` changed three times today (push-back, all-empty push-back, repeat refusal) and
+P2's injection result was measured on the old loop with only fakes re-run since. Until that
+finishes, **treat P2-INJECTION-RESULT.md as not re-verified against the current loop.**
