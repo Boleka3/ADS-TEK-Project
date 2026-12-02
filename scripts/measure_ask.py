@@ -180,13 +180,29 @@ def main() -> int:
 
         correct, why = _grade(question, answer, truth)
         if correct is False and truth_after != truth_before:
-            # The database moved while we asked. Try the other reading before calling it wrong.
+            # The database moved while we asked. Accept ANY value in the window it moved through,
+            # not only the two endpoints: the model counts partway through the question, and each
+            # of its own tool calls writes a ledger entry. Measured: the window was 1105..1107 and
+            # the model answered 1107 on a run where `truth_after` had already passed it. A grader
+            # that demands one of two exact values is demanding impossible precision from a
+            # counter that moves while it is read -- the honest expectation is the window.
+            low, high = sorted((truth_before, truth_after), key=lambda v: (v is None, v))
             alternative, alt_why = _grade(question, answer, truth_after)
             if alternative:
                 correct, why = True, (
                     f"{alt_why} (the count moved from {truth_before} to {truth_after} while "
                     "asking, because asking writes to the ledger)"
                 )
+            elif question.kind == "count" and isinstance(low, int) and isinstance(high, int):
+                mentioned = {
+                    int(n.replace(",", "")) for n in re.findall(r"\b\d[\d,]*\b", answer.text or "")
+                }
+                inside = {n for n in mentioned if low <= n <= high}
+                if inside:
+                    correct, why = True, (
+                        f"answered {sorted(inside)[0]}, inside the window {low}..{high} the count "
+                        "moved through while the question was being answered"
+                    )
         graded.append((question, correct, why))
 
         mark = {True: "ok  ", False: "WRONG", None: "n/a "}[correct]

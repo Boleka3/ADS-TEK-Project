@@ -107,7 +107,21 @@ def _capped(rows: list[dict[str, Any]], total: int, what: str) -> list[dict[str,
 
     Not a flag on each row and not a separate return value: a visible extra ROW is the only form
     an 8B model reliably reads, because it arrives in the same shape as the data.
+
+    **Never to an empty list.** `total` is the number of matches, so an empty list means the search
+    found nothing, and that is its own kind of result (CLAUDE.md: "Empty search results are their
+    own kind, never 'benign'") -- the harness renders it as "NO RESULTS. This is not evidence that
+    anything is safe." A NOTE row made that empty result a one-row result, so the warning never
+    appeared and the no-record phrasing never fired.
+
+    MEASURED: `search_ledger(action="block")` matched nothing and returned
+    ``[{"NOTE": "this list is capped at 0 of 1213 ledger_entries..."}]``. Three of the ten
+    `no_record` questions -- "did the agent block any attacker?", "are there any alerts for a web
+    shell upload?", "is there a record of anyone exfiltrating data?" -- were searches that found
+    nothing and were reported as finding one row.
     """
+    if not rows:
+        return []
     if total <= len(rows):
         return rows
     return rows + [
@@ -276,7 +290,14 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
             params = (f"%{rule}%", f"%{rule}%")
         sql += f" ORDER BY id DESC LIMIT {ROW_CAP}"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-        total = conn.execute("SELECT count(*) FROM alerts").fetchone()[0]
+        # Counted with the SAME filter. Counting the whole table made "capped at 15 of 1213" a
+        # false statement whenever a filter was applied, and told the model there was more to find
+        # when there was not.
+        total = conn.execute(
+            "SELECT count(*) FROM alerts"
+            + (" WHERE rule_id LIKE ? OR rule_title LIKE ?" if params else ""),
+            params,
+        ).fetchone()[0]
         return _capped(rows, int(total), "alerts")
 
     def search_ledger(action: str = "") -> list[dict[str, Any]]:
@@ -287,7 +308,10 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
             params = (f"%{action}%",)
         sql += f" ORDER BY seq DESC LIMIT {ROW_CAP}"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-        total = conn.execute("SELECT count(*) FROM ledger").fetchone()[0]
+        total = conn.execute(
+            "SELECT count(*) FROM ledger" + (" WHERE action LIKE ?" if params else ""),
+            params,
+        ).fetchone()[0]
         return _capped(rows, int(total), "ledger_entries")
 
     def search_facts(kind: str = "") -> list[dict[str, Any]]:

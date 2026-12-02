@@ -459,3 +459,4 @@ def test_one_forbidden_language_list_is_shared() -> None:
     assert "re.compile" not in source, (
         "the Ask panel must not define its own safety-claim pattern; it imports check_language"
     )
+
