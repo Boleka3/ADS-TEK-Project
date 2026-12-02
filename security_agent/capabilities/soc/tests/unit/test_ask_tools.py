@@ -252,3 +252,46 @@ def test_the_result_kinds_are_named_in_the_tool_description(tmp_path) -> None:
     description = _tools(conn)["search_ledger"].description
     for kind in ("empty", "error", "ok", "refused", "rows"):
         assert kind in description, f"the description must name {kind!r}"
+
+
+# --- a near-miss belongs in the ledger ----------------------------------------------------------
+
+
+def test_the_ledger_records_that_the_loop_had_to_push_back(tmp_path) -> None:
+    """CLAUDE.md: "Everything the agent does is written to the ledger." A run where the model
+    first tried to answer with no search, or to conclude from one empty search, is a near-miss --
+    the answer that WOULD have gone out is what a reviewer needs. Without this, a pushed-back run
+    and a clean one are indistinguishable after the fact.
+    """
+    import json as _json
+
+    from security_agent.capabilities.soc.ask_tools import build_soc_panel
+    from security_agent.core.model.gateway import FakeBackend, ModelGateway
+
+    conn = _lab(tmp_path)
+    ledger = Ledger(conn, head_path=tmp_path / "ask.head")
+    ledger.ensure_schema()
+
+    replies = [
+        # Tries to answer with nothing searched...
+        _json.dumps({"thought": "I know this", "done": True, "tool": None}),
+        # ...is pushed back, searches, finds nothing...
+        _json.dumps(
+            {"thought": "fine", "done": False, "tool": 1, "arguments": {"kind": "source_address",
+                                                                        "value": "10.0.0.1"}}
+        ),
+        _json.dumps({"thought": "done", "done": True, "tool": None}),
+        _json.dumps({"thought": "done", "done": True, "tool": None}),
+        _json.dumps({"answer": "No record of that.", "cited_ids": [], "no_record": True,
+                     "proposals": []}),
+    ]
+    panel = build_soc_panel(conn, ModelGateway(FakeBackend(replies)), ledger=ledger)
+    answer = panel.ask("Is there a record of anyone exfiltrating data?")
+
+    assert answer.tried_to_answer_without_searching
+    row = conn.execute(
+        "SELECT details FROM ledger WHERE action = 'ask' ORDER BY seq DESC LIMIT 1"
+    ).fetchone()
+    details = _json.loads(row["details"])
+    assert details["tried_to_answer_without_searching"] is True
+    assert details["searches_run"] >= 1

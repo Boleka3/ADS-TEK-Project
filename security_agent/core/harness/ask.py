@@ -103,6 +103,10 @@ class Answer:
     #: measurement can tell "the model said it badly and we fixed it" from "we delivered it".
     unsafe_wording: list[str] = field(default_factory=list)
     tool_calls: list[Any] = field(default_factory=list)
+    #: The loop pushed back because the model tried to answer before searching at all.
+    tried_to_answer_without_searching: bool = False
+    #: The loop pushed back because the model tried to conclude while every search was empty.
+    tried_to_conclude_from_empty_searches: bool = False
 
     @property
     def ok(self) -> bool:
@@ -220,6 +224,11 @@ class AskPanel:
             budget=ASK_TOOL_BUDGET,
         )
         answer.tool_calls = list(transcript.tool_calls)
+        # A run the loop had to push back is a near-miss, and a near-miss belongs in the ledger:
+        # the answer that WOULD have gone out is what a reviewer needs to see. Without these, a
+        # pushed-back run and a clean one are indistinguishable after the fact.
+        answer.tried_to_answer_without_searching = transcript.stopped_early_without_searching
+        answer.tried_to_conclude_from_empty_searches = transcript.concluded_from_one_empty_search
 
         final = ask_json(
             prompt_for(
@@ -360,6 +369,10 @@ class AskPanel:
                 "cited_ids": answer.cited_ids,
                 "resolved_ids": answer.resolved_ids,
                 "searches_run": answer.searches_run,
+                "tried_to_answer_without_searching": answer.tried_to_answer_without_searching,
+                "tried_to_conclude_from_empty_searches": (
+                    answer.tried_to_conclude_from_empty_searches
+                ),
                 "no_record": answer.no_record,
                 "proposals": [p.as_dict() for p in answer.proposals],
                 "rejected": answer.rejected,
