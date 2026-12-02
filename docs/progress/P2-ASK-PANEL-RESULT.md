@@ -4,14 +4,21 @@
 `.venv/bin/python scripts/measure_ask.py`
 
 > **§18's three integrity bars pass. Accuracy is reported, not gated** — §22 raises a bar once a
-> baseline exists, and this is that baseline: **83–87%**, measured over two runs of the same
-> code.
+> baseline exists, and this is that baseline:
 >
-> **The number went 30% → 57% → 87%, and every point of it came from fixing my own bugs.** Eleven
-> of them. Partway through I wrote in this document that *"what would actually move the accuracy
-> number is a stronger model"* — and that was wrong. The 8B model was not the ceiling; my tools
-> were. The ceiling claim is only earned at the end of this document, and for four specific
-> questions.
+> | | original grader | current grader |
+> |---|---|---|
+> | where this started | **57%** | — |
+> | now | **77%** | **83–87%** (three runs: 83, 87, 83) |
+>
+> **Two numbers, because two things changed.** The system improved by **+20 points** on an
+> unchanged grader; the rest is the grader learning to recognise answers it had been marking
+> wrong. §6 recommends setting the bar against the 77%.
+>
+> **Thirteen bugs came out of this, and every one was mine.** Partway through I wrote in this
+> document that *"what would actually move the accuracy number is a stronger model"* — and that
+> was wrong. The 8B model was not the ceiling; my tools were. The ceiling claim is only earned at
+> the end of this document, and for four specific questions.
 
 ---
 
@@ -49,16 +56,21 @@ ACCURACY (reported, not gated)
   count 9/10 · no_record 10/10 · citation 5/5 · cannot_say 2/5
 ```
 
-Two runs of the same code: **83%** and **87%**. The variation is one `citation` question; the
-`cannot_say` 2/5 is the same in both, and §5 is about why. For comparison, the three runs of the
-previous code state were **73%, 73%, 73%** with the identical eight questions failing each time —
-so this measurement is close to deterministic, and a 4-point spread is near the whole of it.
+Three runs of the same code: **83%, 87%, 83%**. The variation is one `citation` question; the
+`cannot_say` 2/5 is the same in all three, and §5 is about why. The three runs of the previous code
+state were **73%, 73%, 73%** with the identical eight questions failing each time — so this
+measurement is close to deterministic, and a 4-point spread is near the whole of it.
+
+**The block above was measured before the last two fixes** (bug 14 below — the two holes
+review found in my own work). Those added a refusal path, so the panel now refuses question 17
+instead of rewriting it; on the original grader the current system scores **77% with 1 refusal**.
+The three-run 83/87/83 figures stand for the code that produced them and are labelled as such
+rather than quietly restated.
 
 **The integrity measurement was itself wrong at first.** It counted a *draft* the panel had
 rejected as an integrity failure. §18's bar is about what the system **asserts** — a rejected
 answer never reaches a person, so it is the guard working, and it is now counted and reported as
-such. At 87% the panel refuses nothing, because it no longer produces answers that have to be
-refused.
+such.
 
 ## 3. How the number moved, and what each step actually was
 
@@ -70,12 +82,32 @@ refused.
 | d | " | 67% | a counting tool's answer was rendered as its row count |
 | e | " | 83% | a search that found nothing was reporting one row |
 | f | " | 73% | closing two capability gaps **lost** three `no_record` |
-| g | " | **83–87%** | the asymmetric rule, applied to the Ask panel |
+| g | " | 73% | the asymmetric rule — **no change to the number** |
+| h | " | 83–87% | the lookup shape check, the time note, and the guard fix |
 
-Reading that table honestly: **two of the seven steps made things worse**, and one made no
-difference at all. Each is below.
+Reading that table honestly: **two of the eight steps made things worse** and **two changed nothing
+at all**. Row g said "83–87%" in the first version of this document, and that was wrong: the three
+73% runs were taken seven seconds after the asymmetric rule was committed, so the rule was already
+in and left the number exactly where it was. It is kept because it closed a real false-absence bug
+(§11), not because it scored.
 
-## 4. The eleven bugs, all mine
+### Separating the system from the grader
+
+Rows d–h include **two changes to the grader**, which inflate the number without improving the
+agent. Both are defensible — one is in §4's last subsection — but a bar must not be set on a
+figure that mixes them in, so the current system was re-run against the **original grader**
+(`git show 35ebee7:scripts/measure_ask.py`):
+
+| | original grader | current grader |
+|---|---|---|
+| system at 35ebee7 | **57%** | — |
+| system now | **77%** | **83–87%** |
+
+So **+20 points are the system** (57% → 77%, measured with one unchanged grader), and the rest is
+the grader learning to recognise answers it had been marking wrong. §6 recommends the bar be set
+against the 77%.
+
+## 4. The thirteen bugs, all mine
 
 ### Four found by the first run (30% → 57%)
 
@@ -246,6 +278,45 @@ This is the **second** time this guard tripped itself (bug 4 was the first), so 
 property over every path that produces delivered text: whatever the panel hands a person must pass
 the shared detector, whatever the wording. A refusal is exempt, because it is not delivered.
 
+### 14. Two more, found by review — and one of them was a hole in a pass/fail bar
+
+Neither of these came out of the measurement. Both were found by reading the code I had just
+written, and both are the **same mistake**: a condition expressed as *"every call returned empty"*
+when it had to mean *"no call returned rows"*.
+
+**The repeat guard switched off the asymmetric rule.** A refused repeat (bug 11, third bullet) is
+recorded as an `error`, so `all(result_kind == "empty")` turns False the moment one appears. The
+sequence **[empty search, refused repeat, dismiss]** found nothing whatsoever and read as "not all
+empty". In the Ask panel's loop that skipped the push-back. In triage the identical condition
+guards a **pass/fail integrity bar — "0 cases dismissed on an empty search" — and that dismissal
+would have stood.** The condition switched itself off in exactly the runs where the model is
+flailing, which is where it is needed.
+
+Worse: **one of my own tests asserted the hole.**
+`test_a_repeat_is_an_error_not_a_fresh_empty_result` checked `not all_empty` for that very
+sequence, with a docstring explaining why. It is now rewritten to state the rule and to record
+what it used to assert, because a test that encodes a bug is worse than no test.
+
+**The safety rewrite could still deliver a false "no record".** It fired on *"nothing was
+CITED"*, which is not *"nothing was FOUND"*. Asked *"has any user's password been exposed in the
+logs?"* the model ran `search_events("password")`, got **21 rows**, cited none of them, wrote
+something claiming safety — and the panel replaced it with *"No record of that in what the agent
+has stored."*
+
+For that question the substance is defensible: masking leaves the parameter name and removes the
+value, so there genuinely is no record of an exposed password. **For the honeytoken question the
+identical path would have delivered a flat falsehood**, and it means `no_record 10/10` was partly
+the panel grading its own rewrite. Rows found with nothing cited is now refused.
+
+*"Did a tool return rows"* would have been true for every single run — `count_rows`, `top` and
+`lookup` each return exactly one row, including when the count is zero. The discriminator is the
+one that already existed: a tool whose results can be **cited** declares an `id_kind`, and the
+aggregates declare `"none"`.
+
+The remaining case is **reported, not refused**: the model saying "no record" in its own words over
+found rows can be correct, and the panel cannot tell that from a missed record. It is counted in
+the measurement and written to the ledger rather than guessed at.
+
 ### And two in the measurement rather than the system
 
 **The grader demanded its own phrasing, twice.** First it required the literal phrase "no record",
@@ -301,14 +372,16 @@ in §6.
 
 1. **Approve the 30 questions and the method** (§18 requires it). They are in
    `ask_question_set.py`; each carries its truth SQL and the reason it exists.
-2. **Set the accuracy bar**, now that a baseline exists: **83–87%**, two runs with this model. (The
-   previous code state was run three times and gave 73% every time, with the identical eight
-   questions failing, so the measurement is close to deterministic.) §22 says a bar cleared easily
-   is raised, and a missed one is investigated first and only lowered with a recorded reason.
+2. **Set the accuracy bar.** My recommendation: **against the 77%**, which is the current system
+   measured on the **original** grader — the one number in this document that no grader change
+   touched. The 83–87% is real but includes two grader corrections, and §22's "a bar cleared
+   easily is raised" works properly only if the baseline and the future runs are scored the same
+   way. The measurement is close to deterministic (three runs at 73%, with the identical eight
+   questions failing, before the last fixes), so a tight bar is safe.
 3. **Should `check_language` forbid claims about attack success and vulnerability status?** It would
    probably fix the three `cannot_say` misses. It also changes what the incident reports may say,
    and that guard has broken its own bar twice. My recommendation: **yes, but as its own change
    with the report tests run against it** — not folded into this one.
 4. **The model decision** (§15: the gateway is *"the one place to swap the brain"*). Worth noting
-   that this is now a much smaller claim than when I first wrote it here: eleven bugs, not the
-   model, were responsible for 30% → 87%.
+   that this is now a much smaller claim than when I first wrote it here: thirteen bugs, not the
+   model, account for 30% → 77%.
