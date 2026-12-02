@@ -27,3 +27,4 @@ level: high
 tags:
     - attack.discovery
     - attack.t1083
+    - verify.lfi-path-traversal

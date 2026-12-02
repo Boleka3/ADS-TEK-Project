@@ -228,6 +228,73 @@ def validate_action(action: str, *, reason: str | None, evidence: str | None) ->
     return None
 
 
+@dataclass(frozen=True)
+class Applied:
+    """What an action actually did to the agent's own state, beyond being recorded."""
+
+    note: str | None = None
+    refused: str | None = None
+
+
+def _apply_effect(
+    conn: sqlite3.Connection,
+    *,
+    action: str,
+    case_id: int,
+    user: str,
+    at: str,
+    question: str | None,
+) -> Applied:
+    """§16's "Effect" column, carried out.
+
+    Every one of these changes the AGENT'S OWN state -- a case status, a task row, a memory
+    promotion. None of them touches the world: the agent still never blocks, bans or fixes
+    anything, and an approved verification waits for the pentest capability, which does not exist
+    until Combine.
+
+    The reason this exists: five of the six buttons recorded a ledger entry and applied nothing.
+    §19's whole task contract was reachable only from tests, so "Approve pentest check" had
+    nothing to approve.
+    """
+    from security_agent.capabilities.soc.cases.builder import CaseBuilder
+
+    if action == "dismiss":
+        CaseBuilder(conn).set_status(case_id, "closed", at=at)
+        return Applied(note="case closed")
+
+    if action == "one_more_round":
+        # §16: "Sends the case back to the AI with a question." `triaging` is the status §13's
+        # pipeline already maps a `one_more_round` verdict to, so the case re-enters triage by the
+        # same door rather than through a second mechanism.
+        CaseBuilder(conn).set_status(case_id, "triaging", at=at)
+        return Applied(note="back to triage with the question on the ledger")
+
+    if action == "approve_pentest_check":
+        from security_agent.capabilities.soc.verification import (
+            NotVerifiable,
+            approve_verification,
+        )
+        from security_agent.core.orchestrator.tasks import TaskQueue, TaskRefused
+
+        try:
+            task_id, plan = approve_verification(
+                conn, TaskQueue(conn), case_id=case_id, approved_by=user, at=at
+            )
+        except NotVerifiable as exc:
+            # Not an error: most findings cannot be settled by a reproduction, and saying which
+            # and why is the honest answer. Refusing with the reason beats creating a task that
+            # would test nothing.
+            return Applied(refused=f"no verification to approve for case {case_id}: {exc}")
+        except TaskRefused as exc:
+            return Applied(refused=f"the task contract refused this: {exc}")
+        return Applied(note=f"{task_id} approved — {plan.describe()}")
+
+    # approve_recommendation and decline: §16's effect for both is that the recommendation's
+    # state is recorded against the case, which the ledger entry IS. There is nothing further to
+    # apply, and inventing an action-plan table the spec does not describe would be worse.
+    return Applied()
+
+
 def record_decision(
     ledger,
     *,
@@ -395,10 +462,18 @@ def build_app(
                 reason=reason or None,
                 evidence=evidence or None,
             )
-            if action == "dismiss":
-                from security_agent.capabilities.soc.cases.builder import CaseBuilder
-
-                CaseBuilder(conn).set_status(case_id, "closed", at=clock())
+            # §16's table gives four of the six actions an EFFECT. Recording the decision and
+            # applying nothing would make the buttons theater, which is the one thing CLAUDE.md
+            # forbids outright. `dismiss` already closed the case; these are the other two the
+            # SOC can carry out on its own state. (Recommend-only is about the WORLD -- the agent
+            # never blocks, bans or fixes anything -- not about its own queue.)
+            applied = _apply_effect(conn, action=action, case_id=case_id, user=session.user,
+                                    at=clock(), question=reason)
+            if applied.refused:
+                return HTMLResponse(
+                    _page("Refused", f'<p class="bad">{esc(applied.refused)}</p>'),
+                    status_code=400,
+                )
             return RedirectResponse("/", status_code=303)
         finally:
             conn.close()

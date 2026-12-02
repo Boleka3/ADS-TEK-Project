@@ -324,3 +324,167 @@ def test_the_port_is_the_security_agents_own() -> None:
     we must not touch."""
     assert BIND_PORT == 8010
     assert BIND_HOST == "127.0.0.1"
+
+
+# --- §16's "Effect" column, carried out ---------------------------------------------------------
+
+
+def _alert_on_case(db, *, rule_id: str, rule_title: str, tags: str, case_id: int = 1):
+    """One alert on the case, through the real schema: alerts link to cases via `case_alerts`."""
+    import hashlib as _h
+    import json as _j
+
+    from security_agent.capabilities.soc.event_store import EventStore
+    from security_agent.capabilities.soc.events import Event
+
+    conn = store.connect(db)
+    raw = _j.dumps({"r": rule_id})
+    EventStore(conn).insert(
+        Event.model_validate(
+            {
+                "@timestamp": NOW, "event.original_time": NOW,
+                "event.dataset": "nginx.access", "http.request.id": f"rid-{rule_id}",
+                "source.ip": "172.18.0.1", "destination.domain": "staging",
+                "http.request.method": "POST", "url.path": "/rest/user/login",
+                "url.query": "email=x", "http.response.status_code": 200,
+                "raw.line": raw, "raw.sha256": _h.sha256(raw.encode()).hexdigest(),
+                "raw.masked": False, "ingest.source": "t", "ingest.offset": 1,
+                "ingest.time": NOW,
+            }
+        )
+    )
+    event_id = conn.execute(
+        "SELECT id FROM events WHERE request_id = ?", (f"rid-{rule_id}",)
+    ).fetchone()["id"]
+    conn.execute(
+        "INSERT INTO alerts (event_id, request_id, source_ip, rule_id, rule_title, rule_version, "
+        "rule_sha256, severity, source, tags, detected_at, run_id) "
+        "VALUES (?, 'rid', '172.18.0.1', ?, ?, 'v1', 'x', 'High', 'sigma', ?, ?, 1)",
+        (event_id, rule_id, rule_title, tags, NOW),
+    )
+    alert_id = conn.execute("SELECT max(id) AS m FROM alerts").fetchone()["m"]
+    conn.execute(
+        "INSERT INTO case_alerts (case_id, alert_id, added_at) VALUES (?, ?, ?)",
+        (case_id, alert_id, NOW),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _status(db, case_id: int = 1) -> str:
+    conn = store.connect(db)
+    try:
+        return conn.execute(
+            "SELECT status FROM cases WHERE case_id = ?", (case_id,)
+        ).fetchone()["status"]
+    finally:
+        conn.close()
+
+
+def test_ask_one_more_round_sends_the_case_back_to_triage(lab) -> None:
+    """§16: "Ask one more round — Sends the case back to the AI with a question." It recorded a
+    ledger entry and applied nothing, so the case sat in `needs_human` and the reminder kept
+    firing. `triaging` is the status §13's pipeline already maps a `one_more_round` verdict to, so
+    the case re-enters triage by the same door rather than a second mechanism."""
+    client, db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    assert _status(db) == "needs_human"
+
+    client.post(
+        "/case/1/action",
+        data={"action": "one_more_round", "csrf": csrf, "reason": "was the 200 a real login?"},
+        follow_redirects=False,
+    )
+    assert _status(db) == "triaging"
+
+
+def test_approve_pentest_check_creates_an_approved_task(lab) -> None:
+    """§16: "Approve pentest check — Creates an internal task (section 19)", and §19: "Only a
+    human approval creates a task." The whole contract was reachable only from tests, so the
+    button had nothing to approve."""
+    client, db, _tmp = lab
+    _alert_on_case(db, rule_id="7a1c-uuid", rule_title="SQL injection strings in the URI",
+                   tags="attack.initial-access,attack.t1190,verify.sqli")
+    _page, csrf = _sign_in(client)
+
+    response = client.post(
+        "/case/1/action", data={"action": "approve_pentest_check", "csrf": csrf},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303, response.text
+
+    conn = store.connect(db)
+    try:
+        row = conn.execute("SELECT task_id, status, approved_by FROM tasks").fetchone()
+    finally:
+        conn.close()
+    assert row is not None, "no task was created"
+    assert row["status"] == "approved"
+    assert row["approved_by"] == "boleka"
+
+
+def test_approving_a_check_on_a_case_with_nothing_verifiable_is_refused_with_the_reason(
+    lab,
+) -> None:
+    """Most findings cannot be settled by a reproduction. A honeytoken touch is malicious by
+    design (§11): there is nothing to confirm. Refusing with the reason beats creating a task that
+    would test nothing."""
+    client, db, _tmp = lab
+    _alert_on_case(db, rule_id="7a1c-uuid", rule_title="Honeytoken touched",
+                   tags="attack.credential-access,attack.t1078")
+    _page, csrf = _sign_in(client)
+
+    response = client.post(
+        "/case/1/action", data={"action": "approve_pentest_check", "csrf": csrf},
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+    assert "malicious by design" in response.text
+
+    conn = store.connect(db)
+    try:
+        count = conn.execute("SELECT count(*) AS n FROM tasks").fetchone()["n"]
+    finally:
+        conn.close()
+    assert count == 0, "a refused verification must not leave a task behind"
+
+
+def test_the_seed_templates_are_never_the_attackers_text(lab) -> None:
+    """B10, and §19 enforces the shape: seeds are the pentest capability's OWN templates. Handing
+    a scanner a payload out of a log is how an injection in a log field becomes an executed
+    command."""
+    client, db, _tmp = lab
+    _alert_on_case(db, rule_id="7a1c-uuid", rule_title="SQL injection strings in the URI",
+                   tags="attack.t1190,verify.sqli")
+    _page, csrf = _sign_in(client)
+    client.post("/case/1/action", data={"action": "approve_pentest_check", "csrf": csrf},
+                follow_redirects=False)
+
+    conn = store.connect(db)
+    try:
+        row = conn.execute("SELECT seed_templates, payload_class FROM tasks").fetchone()
+        request_json = f"{row['seed_templates']} {row['payload_class']}"
+    finally:
+        conn.close()
+    assert "sqlmap:" in request_json
+    for payload in ("UNION SELECT", "OR 1=1", "<script"):
+        assert payload not in request_json, f"{payload!r} reached the task request"
+
+
+def test_a_decision_is_recorded_against_its_case_in_the_ledger(lab) -> None:
+    """§16's ledger column is "who, when, case". The case_id column was NULL on every entry."""
+    client, db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    client.post("/case/1/action",
+                data={"action": "decline", "csrf": csrf, "reason": "not worth it"},
+                follow_redirects=False)
+
+    conn = store.connect(db)
+    try:
+        row = conn.execute(
+            "SELECT case_id, action FROM ledger WHERE action LIKE 'ui_%' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["action"] == "ui_decline"
+    assert row["case_id"] == "1", "the decision must be findable from the case"
