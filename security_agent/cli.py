@@ -401,6 +401,101 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _cmd_report(args: argparse.Namespace) -> int:
+    """Write the three report tiers plus a postmortem for one case (§24 P3)."""
+    from security_agent.capabilities.soc.reporting.incident import BUILDERS, postmortem, write_all
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    try:
+        if args.tier:
+            builder = BUILDERS.get(args.tier) if args.tier != "postmortem" else postmortem
+            if builder is None:
+                print(f"unknown tier {args.tier!r}", file=sys.stderr)
+                return 1
+            print(builder(conn, args.case).render())
+            return 0
+
+        out_dir = args.out or (config.root / "reports")
+        for path in write_all(conn, args.case, out_dir):
+            print(path)
+        return 0
+    except ValueError as exc:
+        print(f"{exc}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as exc:
+        print(f"database error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
+def _cmd_hunt(args: argparse.Namespace) -> int:
+    """Run the hunt library, or one named hunt (§24 P3)."""
+    from security_agent.capabilities.soc.playbooks.library import HUNTS, run_all_hunts, run_hunt
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    rules_dir = config.root / "rules" / "sigma"
+    try:
+        if args.name:
+            hunt = next((h for h in HUNTS if h.name == args.name), None)
+            if hunt is None:
+                print(
+                    f"no hunt named {args.name!r}; the hunts are "
+                    + ", ".join(h.name for h in HUNTS),
+                    file=sys.stderr,
+                )
+                return 1
+            results = [run_hunt(hunt, conn, rules_dir=rules_dir)]
+        else:
+            results = run_all_hunts(conn, rules_dir=rules_dir)
+
+        unavailable = 0
+        for result in results:
+            print(f"\n== {result.hunt.name} ==")
+            print(f"   {result.hunt.question}")
+            if result.unavailable:
+                unavailable += 1
+                print(f"   COULD NOT RUN: {result.unavailable}")
+                print("   This is not a result.")
+                continue
+            if not result.rows:
+                print(f"   no rows. {result.hunt.empty_means}")
+                continue
+            print(f"   {len(result.rows)} row(s):")
+            for row in result.rows[: args.limit]:
+                print(f"     {row}")
+        if unavailable:
+            print(
+                f"\n{unavailable} hunt(s) could not run. A hunt that could not run has NOT "
+                "found nothing."
+            )
+        return 0
+    finally:
+        conn.close()
+
+
 def _cmd_dashboard(args: argparse.Namespace) -> int:
     """§16's dashboard on 127.0.0.1:8010."""
     from security_agent.ui.app import BIND_PORT, login_configured, run
@@ -501,6 +596,30 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard = add("dashboard", "serve the review queue on 127.0.0.1:8010 (§16)")
     dashboard.add_argument("--port", type=int, default=None, help="override the port")
     dashboard.set_defaults(func=_cmd_dashboard)
+
+    report = add(
+        "report",
+        "write the three report tiers (engineer, summary, remediation) plus a postmortem for "
+        "one case; every report says what it does NOT cover",
+    )
+    report.add_argument("case", type=int, help="the case id")
+    report.add_argument(
+        "--tier",
+        choices=["engineer", "summary", "remediation", "postmortem"],
+        default=None,
+        help="print one tier to stdout instead of writing all four",
+    )
+    report.add_argument("--out", type=Path, default=None, help="output folder (default: ./reports)")
+    report.set_defaults(func=_cmd_report)
+
+    hunt = add(
+        "hunt",
+        "run the hunt library; a hunt that could not run is reported as such, never as a hunt "
+        "that found nothing",
+    )
+    hunt.add_argument("--name", default=None, help="run one named hunt")
+    hunt.add_argument("--limit", type=int, default=10, help="rows to print per hunt")
+    hunt.set_defaults(func=_cmd_hunt)
 
     add(
         "verify-ledger",

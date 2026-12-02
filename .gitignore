@@ -40,3 +40,4 @@ config/local.yaml
 staging/answers/
 staging/.env
 backups/
+reports/

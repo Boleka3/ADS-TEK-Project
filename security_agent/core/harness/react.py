@@ -136,6 +136,12 @@ class ToolMenu:
     def __len__(self) -> int:
         return len(self._tools)
 
+    @property
+    def tools(self) -> tuple[Tool, ...]:
+        """The tools, in menu order. A drawer wraps a menu, so it needs this without reaching
+        into a private attribute."""
+        return tuple(self._tools)
+
     def render(self) -> str:
         lines = ["TOOLS (read-only; call ONE per step, by its number)"]
         for index, tool in enumerate(self._tools, 1):

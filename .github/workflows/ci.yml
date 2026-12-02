@@ -1,0 +1,75 @@
+# Model-free CI (BUILD-SPEC §24 P4, I7).
+#
+# I7 splits the suite on purpose: this workflow runs ONLY the tests that need no model. The model
+# tests need an 8 GB local model, take about twenty minutes, and their results are not
+# bit-for-bit repeatable — in hosted CI they would become a flaky gate that people learn to
+# re-run until it passes, which is worse than not having it. They run locally, via
+# `./scripts/ci.sh` with no flags.
+#
+# Nothing here reaches the staging lab, Ollama, or any network service: `--quick` skips the Docker
+# checks as well, because a GitHub runner has no lab and "skipped" would look like "passed".
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  model-free:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          # CLAUDE.md pins 3.12.x. A newer minor would silently change tokenisation-adjacent
+          # behaviour and the pydantic version resolution.
+          python-version: '3.12'
+
+      - name: Install the Security Agent only
+        run: |
+          python -m pip install --upgrade pip
+          # The SOC's own requirements. The pentest code's requirements.txt is deliberately NOT
+          # installed: that capability is untouched until Combine, and installing its tools here
+          # would also pull GPL software into the runner (see docs/LICENCES.md).
+          pip install -r security_agent/requirements.txt
+          pip install -e .
+
+      - name: Unit tests (model-free)
+        run: python -m pytest -m unit -q
+
+      - name: Capability boundaries
+        # The check that stops the SOC importing the pentest capability, and stops anything
+        # naming agent_memory/. It is cheap and it is the one that matters most.
+        run: python -m pytest security_agent/core/tests/unit/test_capability_boundaries.py -q
+
+      - name: Rule tests (must-match / must-not-match)
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from security_agent.capabilities.soc.detection.rule_tests import (
+              run_rule_tests, untested_rules, rules_without_both_kinds,
+          )
+          rules, tests = Path("rules/sigma"), Path("rules/tests")
+          problems = [f"untested rule: {r}" for r in untested_rules(rules, tests)]
+          problems += rules_without_both_kinds(tests)
+          results = run_rule_tests(rules, tests)
+          problems += [r.message for r in results if not r.passed]
+          print(f"{len(results)} rule-test cases")
+          for p in problems:
+              print(f"PROBLEM {p}")
+          raise SystemExit(1 if problems else 0)
+          PY
+
+      - name: The local suite's own model-free subset
+        # Runs the same script a developer runs, so the two cannot drift apart. `--quick` also
+        # skips the Docker checks: a runner has no staging lab, and "skipped" must not read as
+        # "passed".
+        run: ./scripts/ci.sh --quick
