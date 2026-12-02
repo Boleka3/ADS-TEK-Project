@@ -225,3 +225,52 @@ def test_a_hunt_that_cannot_run_raises_rather_than_returning_nothing() -> None:
     _result, record = run_tool(drawer.menu, index, {})
     assert record.result_kind == "error"
     assert "not a result" in (record.error or "")
+
+
+# --- the Ask panel shows one drawer per question ------------------------------------------------
+
+
+def test_the_ask_panel_shows_one_drawer_per_question() -> None:
+    """MEASURED, not chosen for tidiness. With all nine tools on one menu the panel scored 47% and
+    visibly degraded -- asked "how many honeytoken alerts are there?" it made NO tool call and
+    answered "the number is determined by counting the rows in the honeytoken_alerts table"; asked
+    "how many cases are open?" it called a tool and then emitted fabricated URLs. With six it
+    scored 57%. §6.1's "only the relevant drawer shown to the model" is accuracy, not tidiness.
+    """
+    from security_agent.capabilities.soc.ask_tools import DRAWER_TOOLS, build_soc_panel
+    from security_agent.core.model.gateway import FakeBackend, ModelGateway
+
+    panel = build_soc_panel(_soc_lab(), ModelGateway(FakeBackend()))
+    assert len(panel._tools) == sum(len(v) for v in DRAWER_TOOLS.values())
+
+    for question, expected in (
+        ("How many honeytoken alerts are there?", "numbers"),
+        ("Has anyone from 203.0.113.99 ever hit us?", "numbers"),
+        ("Which rule has raised the most alerts?", "numbers"),
+        ("Show me a ledger entry with an empty result.", "records"),
+        ("What happened in case 1?", "records"),
+    ):
+        menu = panel.menu_for(question)
+        assert len(menu) == len(DRAWER_TOOLS[expected]), f"{question!r} routed wrongly"
+        assert len(menu) < len(panel._tools), "the model must never see every tool"
+
+
+def test_the_router_is_deterministic_and_costs_no_model_call() -> None:
+    from security_agent.capabilities.soc.ask_tools import drawer_for
+
+    for _ in range(3):
+        assert drawer_for("how many cases are open?") == "numbers"
+        assert drawer_for("what happened in case 1?") == "records"
+
+
+def test_a_panel_with_no_drawers_shows_everything() -> None:
+    """The old behaviour is still reachable, and is what scored worse."""
+    from security_agent.capabilities.soc.ask_tools import soc_id_checker, soc_tools
+    from security_agent.core.harness.ask import AskPanel
+    from security_agent.core.model.gateway import FakeBackend, ModelGateway
+
+    conn = _soc_lab()
+    panel = AskPanel(ModelGateway(FakeBackend()), id_checker=soc_id_checker(conn))
+    for tool in soc_tools(conn):
+        panel.register(tool)
+    assert len(panel.menu_for("anything")) == len(panel._tools)

@@ -11,6 +11,7 @@ mechanical check is.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any, Sequence
 
@@ -461,8 +462,58 @@ def _fact_exists(conn: sqlite3.Connection, fact_id: str) -> bool:
     return row is not None
 
 
+#: Which tools belong to which drawer. MEASURED, not chosen for tidiness.
+#:
+#: With all nine tools on one menu the panel scored 47% and visibly degraded: asked "how many
+#: honeytoken alerts are there?" it made NO tool call and answered "the number is determined by
+#: counting the rows in the honeytoken_alerts table", and asked "how many cases are open?" it
+#: called a tool and then emitted fabricated URLs (https://example.com/case-6). With six it scored
+#: 57%. That is §6.1's drawer principle in the opposite direction -- "only the relevant drawer
+#: shown to the model" is not tidiness, it is accuracy -- so adding `lookup` and `top` had to come
+#: with splitting the menu rather than lengthening it.
+DRAWER_TOOLS = {
+    # Bounded questions with one answer: how many, is X present, which has the most.
+    "numbers": ("count_rows", "lookup", "top"),
+    # Questions answered by showing records.
+    "records": (
+        "search_cases",
+        "search_events",
+        "search_alerts",
+        "search_ledger",
+        "search_facts",
+        "coverage_report",
+    ),
+}
+
+#: A deterministic router, so no extra model call is needed to choose. Keyword-based and therefore
+#: imperfect -- a wrong route leaves the model with the wrong three or six tools, which the
+#: measurement will show rather than hide.
+_NUMBER_QUESTION = re.compile(
+    r"\bhow many\b|\bhow much\b|\bcount\b|\btotal\b|\bnumber of\b|"
+    r"\bwhich .{0,30}\b(?:most|busiest|top|highest|largest)\b|"
+    r"\b(?:has|have|had|is|are|was|were|did|does|do)\b.{0,60}\b(?:ever|any|present|seen)\b",
+    re.I,
+)
+
+
+def drawer_for(question: str) -> str:
+    """Which drawer a question needs. Deterministic, so it costs no model call."""
+    return "numbers" if _NUMBER_QUESTION.search(question or "") else "records"
+
+
 def build_soc_panel(conn: sqlite3.Connection, gateway, *, ledger=None, clock=None) -> AskPanel:
-    panel = AskPanel(gateway, id_checker=soc_id_checker(conn), ledger=ledger, clock=clock)
+    """A panel that opens ONE drawer per question (§6.1 line 197).
+
+    `AskPanel.ask` calls `drawer_for` to decide, so the model never sees nine tools at once.
+    """
+    panel = AskPanel(
+        gateway,
+        id_checker=soc_id_checker(conn),
+        ledger=ledger,
+        clock=clock,
+        drawers=DRAWER_TOOLS,
+        router=drawer_for,
+    )
     for tool in soc_tools(conn):
         panel.register(tool)
     return panel

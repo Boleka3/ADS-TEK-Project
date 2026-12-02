@@ -135,12 +135,18 @@ class AskPanel:
         id_checker: Callable[[Sequence[str]], tuple[list[str], list[str]]],
         ledger=None,
         clock=None,
+        drawers: dict[str, Sequence[str]] | None = None,
+        router: Callable[[str], str] | None = None,
     ) -> None:
         self.gateway = gateway
         self.id_checker = id_checker
         self.ledger = ledger
         self.clock = clock
         self._tools: list[AskTool] = []
+        #: drawer name -> the tool names in it. With no drawers every tool is shown, which is the
+        #: behaviour that scored worse: see DRAWER_TOOLS in the SOC's ask_tools.
+        self._drawers = dict(drawers or {})
+        self._router = router
 
     def register(self, tool: AskTool) -> None:
         """§18: read-only tools only. A writing tool is refused, not quietly allowed."""
@@ -153,18 +159,31 @@ class AskPanel:
 
     @property
     def menu(self) -> ToolMenu:
+        """Every registered tool. Used only when no drawers are configured."""
+        return self.menu_for("")
+
+    def menu_for(self, question: str) -> ToolMenu:
+        """The ONE drawer this question needs (§6.1 line 197).
+
+        Measured: nine tools on one menu scored 47% and the model began skipping tool calls and
+        inventing URLs; six scored 57%. "Only the relevant drawer shown to the model" is not
+        tidiness, it is accuracy.
+        """
+        tools = self._tools
+        if self._drawers and self._router:
+            wanted = set(self._drawers.get(self._router(question), ()))
+            chosen = [t for t in self._tools if t.name in wanted]
+            if chosen:
+                tools = chosen
         return ToolMenu(
-            [
-                Tool(t.name, t.description, t.run, t.arguments)
-                for t in self._tools
-            ]
+            [Tool(t.name, t.description, t.run, t.arguments) for t in tools]
         )
 
     def ask(self, question: str) -> Answer:
         from security_agent.core.harness.react import EvidenceBook
 
         answer = Answer(question=question, text="")
-        menu = self.menu
+        menu = self.menu_for(question)
         if not self._tools:
             answer.rejected = "no read-only tools are registered, so nothing can be answered"
             return answer
