@@ -1,7 +1,7 @@
 # STATUS — ADS-TEK Security Agent
 
 **Updated:** 2026-12-02 · **Phases:** S0 done · **P0, P1, P2 built; none passed** · P3 started ·
-**`pytest -m unit`: 622 passed** · `./scripts/ci.sh --model-free`: green
+**`pytest -m unit`: 625 passed** · `./scripts/ci.sh --model-free`: green
 
 ## Where we are
 
@@ -299,9 +299,16 @@ templates (B10).
   Challenger argued "likely a false positive or benign automated scan" about a honeytoken touch.
   The deterministic floor now forbids dismissing one, but the observation stands: the model's own
   judgement on a settled fact was weaker than the rule that produced it.
-- **Every verdict so far has been `needs_human`.** With the rails in place that is the safe
-  outcome, but it means the triage pipeline has not yet been seen to *decide* anything, and §22's
-  "correct verdict ≥ 90%" has nothing to measure until it does.
+- **The Judge never escalates — diagnosed, not assumed.** Given a honeytoken touch AND a
+  confirmed CRS SQL-injection hit, it returns `needs_human` while its own reason says *"the case
+  contains concrete malicious evidence (E1 and E2)"*. It is **not** the Challenger (same answer
+  with the objection removed) and **not** inability (remove `needs_human` from the enum and it
+  escalates correctly). The verdict is dominated by prompt framing. So triage is **safe and not yet
+  useful**: it never wrongly dismisses, and everything lands in the human queue, which means §22's
+  "correct verdict ≥ 90%" would fail on any case that should escalate. I did not tune the prompt
+  to fix it — that needs the labelled set, and tuning against two hand-made examples is the same
+  mistake as moving a threshold to fit bad test data. Full diagnosis in
+  [P2-INJECTION-RESULT.md](P2-INJECTION-RESULT.md).
 
 ## What I did NOT do, from P1–P3
 
