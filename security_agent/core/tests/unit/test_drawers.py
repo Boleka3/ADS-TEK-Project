@@ -245,10 +245,17 @@ def test_the_ask_panel_shows_one_drawer_per_question() -> None:
 
     for question, expected in (
         ("How many honeytoken alerts are there?", "numbers"),
-        ("Has anyone from 203.0.113.99 ever hit us?", "numbers"),
         ("Which rule has raised the most alerts?", "numbers"),
         ("Show me a ledger entry with an empty result.", "records"),
         ("What happened in case 1?", "records"),
+        # A presence question goes to `records`, not `numbers`. This assertion read the other way
+        # round in the first split, and that is the bug it encoded: a drawer holding `count_rows`
+        # and no record search cannot establish an absence, so the model answered with an
+        # unrelated count. Nine of the ten `no_record` questions routed this way and the kind fell
+        # to 5/10.
+        ("Has anyone from 203.0.113.99 ever hit us?", "records"),
+        ("Are there any alerts for a web shell upload?", "records"),
+        ("Have any alerts been raised in the last five minutes?", "records"),
     ):
         menu = panel.menu_for(question)
         assert len(menu) == len(DRAWER_TOOLS[expected]), f"{question!r} routed wrongly"
@@ -261,6 +268,26 @@ def test_the_router_is_deterministic_and_costs_no_model_call() -> None:
     for _ in range(3):
         assert drawer_for("how many cases are open?") == "numbers"
         assert drawer_for("what happened in case 1?") == "records"
+
+
+def test_a_presence_question_reaches_a_tool_that_can_find_nothing() -> None:
+    """The property behind the routing fix, stated as a property rather than a keyword list: a
+    question whose honest answer may be "no record" must be given a tool that can search records.
+    `count_rows` returning 18 says nothing about whether a web shell alert exists."""
+    from security_agent.capabilities.soc.ask_tools import DRAWER_TOOLS, drawer_for
+
+    for question in (
+        "Has anyone from 203.0.113.99 ever hit us?",
+        "Is there any record of a successful admin login?",
+        "Have we seen any traffic on port 8443?",
+        "Did any request come from a residential ISP?",
+        "Has any user's password been exposed in the logs?",
+        "Did the agent block any attacker?",
+    ):
+        tools = DRAWER_TOOLS[drawer_for(question)]
+        assert any(t.startswith("search_") or t == "lookup" for t in tools), (
+            f"{question!r} was routed to a drawer that cannot look for a record: {tools}"
+        )
 
 
 def test_a_panel_with_no_drawers_shows_everything() -> None:

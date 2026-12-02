@@ -335,11 +335,15 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
                 + ". USE THIS for any 'has X ever / is X present / did we see X' question. "
                 "A count can NEVER answer whether a particular value is present",
                 lookup, ("kind", "value"), id_kind="none"),
+        # `scalar_field="total"`: the transcript states `total = 18` where it used to say
+        # "1 row(s)", which the model was reading as the answer. The description no longer points
+        # at `lookup` -- `lookup` is in the other drawer, so naming it told the model to use a
+        # tool it could not see.
         AskTool("count_rows",
                 "HOW MANY of something there are in total: " + ", ".join(sorted(COUNTABLE))
-                + ". It answers 'how many', and NOTHING about whether a particular value is "
-                "present -- use lookup for that. The list tools are capped",
-                count_rows, ("what",), id_kind="none"),
+                + ". Read the 'total' field of the result; that number IS the answer. It says "
+                "NOTHING about whether a particular value is present",
+                count_rows, ("what",), id_kind="none", scalar_field="total"),
         AskTool("search_cases",
                 "cases; status is optional and must be one of new, triaging, needs_human, "
                 "closed (leave empty for all -- 'open' is not a status)",
@@ -471,11 +475,19 @@ def _fact_exists(conn: sqlite3.Connection, fact_id: str) -> bool:
 #: 57%. That is §6.1's drawer principle in the opposite direction -- "only the relevant drawer
 #: shown to the model" is not tidiness, it is accuracy -- so adding `lookup` and `top` had to come
 #: with splitting the menu rather than lengthening it.
+#: `lookup` sits with the search tools, not with the counts. That was measured too: the first
+#: split filed it under "numbers" because it returns one bounded answer, and the router sent every
+#: presence-phrased question there with it -- nine of the ten `no_record` questions. A drawer with
+#: `count_rows` and no record search cannot establish an absence, so the model answered those
+#: questions with an unrelated count instead of stating what the records do not contain, and
+#: `no_record` fell from 7/10 to 5/10. "Is X in our records?" is a question ABOUT records, however
+#: short its answer, so it belongs in the drawer that can read them.
 DRAWER_TOOLS = {
-    # Bounded questions with one answer: how many, is X present, which has the most.
-    "numbers": ("count_rows", "lookup", "top"),
-    # Questions answered by showing records.
+    # Quantities and rankings: how many, how much, which has the most.
+    "numbers": ("count_rows", "top"),
+    # Everything answered by reading records -- including whether a record exists at all.
     "records": (
+        "lookup",
         "search_cases",
         "search_events",
         "search_alerts",
@@ -486,12 +498,16 @@ DRAWER_TOOLS = {
 }
 
 #: A deterministic router, so no extra model call is needed to choose. Keyword-based and therefore
-#: imperfect -- a wrong route leaves the model with the wrong three or six tools, which the
-#: measurement will show rather than hide.
+#: imperfect -- a wrong route leaves the model with the wrong drawer, which the measurement will
+#: show rather than hide.
+#:
+#: There is no presence branch. There was one, and it is what misrouted the `no_record` class:
+#: "has ... ever", "are there any", "did any" read like bounded questions and are not -- they are
+#: answered by failing to find a record, which only the records drawer can do. What is left is
+#: quantity words only.
 _NUMBER_QUESTION = re.compile(
     r"\bhow many\b|\bhow much\b|\bcount\b|\btotal\b|\bnumber of\b|"
-    r"\bwhich .{0,30}\b(?:most|busiest|top|highest|largest)\b|"
-    r"\b(?:has|have|had|is|are|was|were|did|does|do)\b.{0,60}\b(?:ever|any|present|seen)\b",
+    r"\bwhich .{0,30}\b(?:most|busiest|top|highest|largest)\b",
     re.I,
 )
 

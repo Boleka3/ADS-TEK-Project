@@ -51,6 +51,11 @@ class LoopTranscript:
     steps: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     stopped_because: str = ""
+    #: True when the model tried to stop before making a single tool call. It is pushed back once;
+    #: this records that it happened either way, because a run that answered without looking is a
+    #: different thing from a run that looked and found nothing, and the ledger must tell them
+    #: apart.
+    stopped_early_without_searching: bool = False
 
     @property
     def searches_run(self) -> int:
@@ -64,17 +69,28 @@ class LoopTranscript:
 
     def render(self) -> str:
         """What has been searched so far, and what came back."""
-        if not self.steps:
+        # No tool call means nothing has been searched, even when there are steps: a refused stop
+        # is a step. Rendering "WHAT YOU HAVE ALREADY DONE" over a lone thought would tell the
+        # model it had searched, while the push-back line below it says it has not.
+        if not self.tool_calls:
             return "NOTHING SEARCHED YET."
         lines = ["WHAT YOU HAVE ALREADY DONE (do not repeat a search that returned rows)"]
         for index, step in enumerate(self.steps, 1):
             lines.append(f"  step {index}: {step.get('thought', '')[:160]}")
             if step.get("tool_name"):
-                lines.append(
-                    f"    called {step['tool_name']}({json.dumps(step.get('arguments', {}))})"
-                    f" -> {step.get('result_kind')}"
-                    + (f", {step.get('rows')} row(s)" if step.get("rows") else "")
-                )
+                scalar = step.get("scalar")
+                called = f"    called {step['tool_name']}({json.dumps(step.get('arguments', {}))})"
+                if scalar:
+                    # The value in the position the row count used to occupy. A counting question
+                    # beside the line "1 row(s)" was answered "1"; the row count of a one-row
+                    # aggregate says nothing, so it is not printed at all.
+                    field, value = scalar
+                    lines.append(f"{called} -> {field} = {json.dumps(value, default=str)}")
+                else:
+                    lines.append(
+                        f"{called} -> {step.get('result_kind')}"
+                        + (f", {step.get('rows')} row(s)" if step.get("rows") else "")
+                    )
                 shown = step.get("result_text") or ""
                 if shown:
                     lines.append(f"    result: {shown}")
@@ -99,6 +115,7 @@ def run_react_loop(
     anyway, and a model that asks for tool 7 of 4 gets a recorded error rather than a crash.
     """
     transcript = LoopTranscript()
+    pushed_back = False
 
     for turn in range(budget):
         body = f"""{task}
@@ -117,6 +134,16 @@ Decide ONE of:
 
 Think first, in one sentence, in "thought"."""
 
+        if pushed_back:
+            # Stated once, not repeated, and only after the model has actually tried to stop
+            # without looking. Appending it to every turn would be telling a model that HAS
+            # searched that it has not.
+            body += (
+                "\n\nYou have made NO tool call yet, so there is nothing to answer from. "
+                'Setting "done" now would mean answering from memory, which is not allowed: the '
+                "answer must come from the records. Call the tool your own reasoning names."
+            )
+
         step = ask(prompt_for(body), STEP_SCHEMA)
         if step is None:
             transcript.stopped_because = "the model call failed or was rejected"
@@ -125,9 +152,29 @@ Think first, in one sentence, in "thought"."""
         record_step: dict[str, Any] = {"thought": str(step.get("thought", ""))}
 
         if step.get("done") or step.get("tool") in (None, 0):
+            # "Done" before anything was searched is refused ONCE. The prompt already says to
+            # search before answering, and this enforces it rather than hoping.
+            #
+            # MEASURED: asked "how many honeytoken alerts are there?" the model's own thought was
+            # "a specific count that can be obtained using the count_rows tool" -- and it set
+            # done=true, tool=null in the same object. The reasoning was right and the field was
+            # wrong, the same shape as the Judge naming the escalate condition and then choosing
+            # `needs_human`. One push-back is cheap; a model that insists is recorded as insisting,
+            # never looped on.
+            if not transcript.tool_calls and not pushed_back:
+                pushed_back = True
+                record_step["tool_name"] = None
+                record_step["refused_stop"] = True
+                transcript.steps.append(record_step)
+                transcript.stopped_early_without_searching = True
+                continue
             record_step["tool_name"] = None
             transcript.steps.append(record_step)
-            transcript.stopped_because = "the model said it was done"
+            transcript.stopped_because = (
+                "the model said it was done after being told it had searched nothing"
+                if not transcript.tool_calls
+                else "the model said it was done"
+            )
             return transcript
 
         arguments = step.get("arguments")
@@ -143,6 +190,7 @@ Think first, in one sentence, in "thought"."""
                 "result_kind": record.result_kind,
                 "rows": record.rows,
                 "result_text": _render_result(result),
+                "scalar": _scalar_of(menu.get(step.get("tool")), result),
                 "error": record.error,
             }
         )
@@ -150,6 +198,21 @@ Think first, in one sentence, in "thought"."""
 
     transcript.stopped_because = f"the tool budget of {budget} was used up"
     return transcript
+
+
+def _scalar_of(tool: Any, result: Any) -> tuple[str, Any] | None:
+    """``(field, value)`` when the tool declares its result IS a value, not a set of records.
+
+    Only for a single-row result: an aggregate tool that somehow returned several rows is not an
+    aggregate on this call, and inventing a headline from the first of them would be a guess.
+    """
+    field = getattr(tool, "scalar_field", None)
+    if not field:
+        return None
+    rows = result if isinstance(result, (list, tuple)) else [result]
+    if len(rows) != 1 or not isinstance(rows[0], dict) or field not in rows[0]:
+        return None
+    return field, rows[0][field]
 
 
 def _render_result(result: Any) -> str:

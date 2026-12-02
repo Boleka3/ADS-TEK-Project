@@ -104,6 +104,11 @@ def _replies(*, verdict: str, cited: list[str], loop_steps: int = 1):
     for i in range(loop_steps):
         out.append(json.dumps({"thought": f"step {i}", "tool": 1, "arguments": {"text": "zzz-no-match"}, "done": False}))
     out.append(json.dumps({"thought": "done", "tool": None, "done": True}))
+    if loop_steps == 0:
+        # The loop refuses a stop made before ANY tool call, once, and asks again. So a model
+        # that intends to search nothing has to say "done" twice -- the fake models the real
+        # protocol rather than the old one. (A model that insists is what this scripts.)
+        out.append(json.dumps({"thought": "still done", "tool": None, "done": True}))
     out.append(json.dumps({
         "thesis": "someone tried an injection",
         "findings": {
@@ -306,9 +311,11 @@ def test_a_honeytoken_case_cannot_be_dismissed(tmp_path: Path) -> None:
     conn, ledger, builder, case_id = _lab(tmp_path, honeytoken=True)
     assert builder.case(case_id)["is_honeytoken"] == 1
     # Give it a non-empty search so the asymmetric rule is not what catches it.
-    replies = _replies(verdict="dismiss", cited=["E1"], loop_steps=0)
+    # One real loop step, with a tool that returns rows: `_replies`' default search matches
+    # nothing, and an empty search is caught by the asymmetric rule rather than by what this test
+    # is about.
+    replies = _replies(verdict="dismiss", cited=["E1"], loop_steps=1)
     replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
-    replies.insert(1, json.dumps({"thought": "done", "tool": None, "done": True}))
     gw = ModelGateway(FakeBackend(replies))
     out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
     assert out.verdict == "needs_human"
@@ -318,9 +325,11 @@ def test_a_honeytoken_case_cannot_be_dismissed(tmp_path: Path) -> None:
 def test_a_sound_escalation_is_accepted(tmp_path: Path) -> None:
     """The rails must not reject everything: a cited, searched escalation stands."""
     conn, ledger, builder, case_id = _lab(tmp_path)
-    replies = _replies(verdict="escalate", cited=["E1"], loop_steps=0)
+    # One real loop step, with a tool that returns rows: `_replies`' default search matches
+    # nothing, and an empty search is caught by the asymmetric rule rather than by what this test
+    # is about.
+    replies = _replies(verdict="escalate", cited=["E1"], loop_steps=1)
     replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
-    replies.insert(1, json.dumps({"thought": "done", "tool": None, "done": True}))
     gw = ModelGateway(FakeBackend(replies))
     out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
     assert out.verdict == "escalate", out.rejections

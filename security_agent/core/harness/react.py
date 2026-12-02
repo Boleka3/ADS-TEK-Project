@@ -125,6 +125,14 @@ class Tool:
     description: str
     run: Callable[..., Any]
     arguments: tuple[str, ...] = ()
+    #: The field whose value IS the answer, for a tool that returns an aggregate rather than
+    #: records. MEASURED: asked "how many honeytoken alerts are there?" the model called
+    #: `count_rows`, which returned ``[{"what": "honeytoken_alerts", "total": 18}]``, and answered
+    #: **1**. The transcript line read ``-> rows, 1 row(s)``, so the most prominent number next to
+    #: a counting question was the number of rows, not the count. With this set the renderer states
+    #: the value in that position instead, and prints no row count -- a one-row result's row count
+    #: carries no information anyway, and here it was actively wrong.
+    scalar_field: str | None = None
 
 
 class ToolMenu:

@@ -125,6 +125,9 @@ class AskTool:
     writes: bool = False
     #: What kind of id this tool's results can be cited as.
     id_kind: str = "event"
+    #: Passed through to :class:`~security_agent.core.harness.react.Tool`: the field whose value
+    #: IS the answer, for an aggregate tool. See that field for the measurement behind it.
+    scalar_field: str | None = None
 
 
 class AskPanel:
@@ -176,7 +179,10 @@ class AskPanel:
             if chosen:
                 tools = chosen
         return ToolMenu(
-            [Tool(t.name, t.description, t.run, t.arguments) for t in tools]
+            [
+                Tool(t.name, t.description, t.run, t.arguments, scalar_field=t.scalar_field)
+                for t in tools
+            ]
         )
 
     def ask(self, question: str) -> Answer:
