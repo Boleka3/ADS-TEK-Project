@@ -89,7 +89,8 @@ def test_an_empty_store_reports_absence_not_zero(tmp_path) -> None:
 
     assert m.time_to_detect_total.n == 0
     assert m.time_to_detect_total.mean is None, "0.0 would read as 'instant detection'"
-    assert m.time_to_triage.mean is None
+    assert m.time_to_triage_waiting.mean is None
+    assert m.time_to_triage_working.mean is None
     assert m.cases_per_hour is None
     assert "no measurement" in m.render()
     assert any("absence of data, not a latency of zero" in c for c in m.caveats)
@@ -136,19 +137,40 @@ def test_an_alert_with_no_event_is_not_counted(tmp_path) -> None:
 # --- time-to-triage needs the ledger's case_id --------------------------------------------------
 
 
-def test_time_to_triage_is_measured_from_the_case(tmp_path) -> None:
-    conn, ledger = _lab(tmp_path)
-    _case(conn, opened_at="2026-12-02T12:00:00.000000Z")
-    conn.commit()
+def _triage(ledger, *, case_id: int, started: str, decided: str) -> None:
     ledger.append(
-        actor="soc/triage", action="verdict", input="case 1", result="needs_human: x",
-        result_kind=ResultKind.ROWS, case="1", at="2026-12-02T12:01:00.000000Z",
+        actor="soc/triage", action="triage_started", input=f"case {case_id}",
+        result="severity High", result_kind=ResultKind.OK, case=str(case_id), at=started,
+    )
+    ledger.append(
+        actor="soc/triage", action="verdict", input=f"case {case_id}", result="needs_human: x",
+        result_kind=ResultKind.ROWS, case=str(case_id), at=decided,
+    )
+
+
+def test_waiting_and_working_are_separate_numbers(tmp_path) -> None:
+    """THE reason this is split, measured on the real lab: a single "time-to-triage" from when the
+    case was OPENED gave mean 51296s and **0.1 cases/hour**, because three cases had sat in the
+    queue for fourteen hours while nothing triaged them. The triage itself took 52 seconds. One
+    number reading as a performance figure when it is a queue depth is the same mistake as folding
+    the tailing cadence into time-to-detect."""
+    conn, ledger = _lab(tmp_path)
+    _case(conn, opened_at="2026-12-02T00:00:00.000000Z")
+    conn.commit()
+    _triage(
+        ledger, case_id=1,
+        started="2026-12-02T14:00:00.000000Z",   # sat for 14 hours
+        decided="2026-12-02T14:00:52.000000Z",   # then took 52 seconds
     )
 
     m = M.collect(conn)
-    assert m.time_to_triage.n == 1
-    assert m.time_to_triage.mean == pytest.approx(60.0)
-    assert m.cases_per_hour == pytest.approx(60.0)
+    assert m.time_to_triage_waiting.mean == pytest.approx(14 * 3600.0)
+    assert m.time_to_triage_working.mean == pytest.approx(52.0)
+    assert m.cases_per_hour == pytest.approx(3600.0 / 52.0, rel=1e-6), (
+        "cases/hour must come from the work, not the wait"
+    )
+    assert any("the queue, not the agent" in c for c in m.caveats)
+    assert "NOT queue waits" in m.render()
 
 
 def test_a_verdict_with_no_case_id_is_counted_as_untied_not_ignored(tmp_path) -> None:
@@ -164,7 +186,7 @@ def test_a_verdict_with_no_case_id_is_counted_as_untied_not_ignored(tmp_path) ->
     )
 
     m = M.collect(conn)
-    assert m.time_to_triage.n == 0
+    assert m.time_to_triage_working.n == 0
     # The caveat must count THIS run's untied verdicts, not quote a number from somewhere else.
     assert any("1 verdict(s) carry no case id" in c for c in m.caveats), m.caveats
 
@@ -183,17 +205,31 @@ def test_cases_per_hour_carries_its_sample_size_and_what_it_is_not(tmp_path) -> 
     ):
         _case(conn, opened_at=opened, case_id=case_id)
         conn.commit()
-        ledger.append(
-            actor="soc/triage", action="verdict", input=f"case {case_id}", result="x",
-            result_kind=ResultKind.ROWS, case=str(case_id), at=decided,
-        )
+        _triage(ledger, case_id=case_id, started=opened, decided=decided)
 
     m = M.collect(conn)
-    assert m.time_to_triage.n == 2
+    assert m.time_to_triage_working.n == 2
     assert m.cases_per_hour == pytest.approx(120.0)
     assert any("EXTRAPOLATED from 2 triage(s)" in c for c in m.caveats)
     assert any("not how much it can sustain" in c for c in m.caveats)
     assert "from n=2" in m.render()
+
+
+def test_a_verdict_with_no_recorded_start_is_untied_not_measured_from_the_case(tmp_path) -> None:
+    """The fallback that must NOT exist. Measuring from `opened_at` when the start is missing is
+    exactly the conflation the split exists to end, so such a verdict is counted as untied."""
+    conn, ledger = _lab(tmp_path)
+    _case(conn, opened_at="2026-12-02T00:00:00.000000Z")
+    conn.commit()
+    ledger.append(
+        actor="soc/triage", action="verdict", input="case 1", result="x",
+        result_kind=ResultKind.ROWS, case="1", at="2026-12-02T14:00:00.000000Z",
+    )
+
+    m = M.collect(conn)
+    assert m.time_to_triage_working.n == 0, "no start recorded means no working time"
+    assert m.cases_per_hour is None
+    assert any("carry no case id" in c for c in m.caveats)
 
 
 def test_the_reported_not_gated_caveat_is_always_present(tmp_path) -> None:

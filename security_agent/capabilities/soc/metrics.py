@@ -171,7 +171,8 @@ class Metrics:
 
     time_to_detect_total: Spread
     time_to_detect_detector: Spread
-    time_to_triage: Spread
+    time_to_triage_waiting: Spread
+    time_to_triage_working: Spread
     cases_per_hour: float | None
     volume: Volume | None = None
     caveats: list[str] = field(default_factory=list)
@@ -189,15 +190,18 @@ class Metrics:
             "      request -> alert. What an operator experiences; includes the tailing cadence.",
             f"  time-to-detect, detector  : {self.time_to_detect_detector.render()}",
             "      ingest -> alert. The agent's own share, and the only half detection can move.",
-            f"  time-to-triage            : {self.time_to_triage.render()}",
-            "      case opened -> verdict in the ledger.",
+            f"  time-to-triage, waiting   : {self.time_to_triage_waiting.render()}",
+            "      case opened -> triage started. How long it SAT; an operations number.",
+            f"  time-to-triage, working   : {self.time_to_triage_working.render()}",
+            "      triage started -> verdict. The agent's own speed, and the only input to "
+            "cases/hour.",
         ]
         if self.cases_per_hour is None:
             lines.append("  cases/hour                : no measurement")
         else:
             lines.append(
                 f"  cases/hour                : {self.cases_per_hour:.1f} "
-                f"(from n={self.time_to_triage.n})"
+                f"(from n={self.time_to_triage_working.n} working times, NOT queue waits)"
             )
         if self.caveats:
             lines.extend(["", "  Read with these:"])
@@ -225,7 +229,8 @@ class Metrics:
             ),
             "time_to_detect_total": spread(self.time_to_detect_total),
             "time_to_detect_detector": spread(self.time_to_detect_detector),
-            "time_to_triage": spread(self.time_to_triage),
+            "time_to_triage_waiting": spread(self.time_to_triage_waiting),
+            "time_to_triage_working": spread(self.time_to_triage_working),
             "cases_per_hour": self.cases_per_hour,
             "caveats": list(self.caveats),
         }
@@ -253,33 +258,67 @@ def _detect_latencies(conn: sqlite3.Connection) -> tuple[list[float], list[float
     return total, detector
 
 
-def _triage_latencies(conn: sqlite3.Connection) -> tuple[list[float], int]:
-    """(seconds per case, verdicts that could not be tied to a case).
+def _triage_latencies(
+    conn: sqlite3.Connection,
+) -> tuple[list[float], list[float], int]:
+    """(waiting seconds, working seconds, verdicts that could not be tied to a case).
 
-    A verdict with no `case_id` is counted, not dropped silently: until the column was populated
-    every verdict was in that state, and a metric that quietly returned "no measurements" would
-    have looked like "triage has never run".
+    **Two numbers, for the same reason time-to-detect is two.** A single "time-to-triage" measured
+    from when the case was OPENED is queue waiting time, not the work, and it reads as a
+    performance figure. Measured exactly that way on the real lab: mean 51296s and **0.1
+    cases/hour**, because three cases had sat in the queue for fourteen hours while nothing
+    triaged them. The triage itself took 52 seconds.
+
+    - **waiting** = case opened -> triage started. An operations number: how long a case sat.
+    - **working** = triage started -> verdict. The agent's own speed, and the only input to
+      cases/hour.
+
+    A verdict with no `case_id` is counted, not dropped: until that column was populated every
+    verdict was in that state, and quietly returning "no measurements" would have read as "triage
+    has never run".
     """
     try:
         rows = conn.execute(
-            "SELECT l.case_id AS case_id, l.at AS at, c.opened_at AS opened_at "
+            "SELECT l.case_id AS case_id, l.at AS at, l.action AS action, "
+            "       c.opened_at AS opened_at "
             "FROM ledger l LEFT JOIN cases c ON CAST(c.case_id AS TEXT) = l.case_id "
-            "WHERE l.action = 'verdict'"
+            "WHERE l.action IN ('verdict', 'triage_started') ORDER BY l.seq"
         ).fetchall()
     except sqlite3.Error:
-        return [], 0
+        return [], [], 0
 
-    seconds, untied = [], 0
+    started: dict[str, str] = {}
+    waiting: list[float] = []
+    working: list[float] = []
+    untied = 0
+
     for row in rows:
-        if row["case_id"] is None or row["opened_at"] is None:
+        case_id = row["case_id"]
+        if case_id is None:
+            if row["action"] == "verdict":
+                untied += 1
+            continue
+        if row["action"] == "triage_started":
+            started[case_id] = row["at"]
+            if row["opened_at"] is not None:
+                value = _seconds(row["opened_at"], row["at"])
+                if value is not None:
+                    waiting.append(value)
+            continue
+
+        # A verdict. Prefer the recorded start; fall back to nothing rather than to `opened_at`,
+        # because that fallback is exactly the conflation this split exists to end.
+        begin = started.pop(case_id, None)
+        if begin is None:
             untied += 1
             continue
-        value = _seconds(row["opened_at"], row["at"])
+        value = _seconds(begin, row["at"])
         if value is None:
             untied += 1
             continue
-        seconds.append(value)
-    return seconds, untied
+        working.append(value)
+
+    return waiting, working, untied
 
 
 #: Datasets that are the agent's own heartbeat, not visitor traffic. A canary counted as a request
@@ -336,13 +375,16 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
     """Read the three metrics out of the store. Never raises on a missing table: a metric that
     cannot be computed is reported as absent, which is not the same as zero."""
     total, detector = _detect_latencies(conn)
-    triage, untied = _triage_latencies(conn)
+    waiting, working, untied = _triage_latencies(conn)
     volume = _volume(conn)
 
-    triage_spread = Spread.of(triage)
+    waiting_spread = Spread.of(waiting)
+    working_spread = Spread.of(working)
+    # From the WORKING time only. Derived from the queue wait it came out as 0.1 cases/hour on a
+    # lab whose triage takes under a minute.
     cases_per_hour = (
-        3600.0 / triage_spread.mean
-        if triage_spread.mean and triage_spread.mean > 0
+        3600.0 / working_spread.mean
+        if working_spread.mean and working_spread.mean > 0
         else None
     )
 
@@ -352,9 +394,15 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
     ]
     if cases_per_hour is not None:
         caveats.append(
-            f"cases/hour is EXTRAPOLATED from {triage_spread.n} triage(s) at "
-            f"{triage_spread.mean:.1f}s each, not observed over an hour. It says how fast triage "
-            "ran, not how much it can sustain."
+            f"cases/hour is EXTRAPOLATED from {working_spread.n} triage(s) at "
+            f"{working_spread.mean:.1f}s of WORK each, not observed over an hour. It says how "
+            "fast triage ran, not how much it can sustain."
+        )
+    if waiting_spread.mean and working_spread.mean and waiting_spread.mean > working_spread.mean:
+        caveats.append(
+            f"Cases waited {waiting_spread.mean / 60:.0f} minutes on average before triage "
+            f"started, against {working_spread.mean:.0f}s of actual work. The waiting is the "
+            "queue, not the agent -- nothing is triaging automatically yet."
         )
     if untied:
         caveats.append(
@@ -384,7 +432,8 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
         volume=volume,
         time_to_detect_total=Spread.of(total),
         time_to_detect_detector=Spread.of(detector),
-        time_to_triage=triage_spread,
+        time_to_triage_waiting=waiting_spread,
+        time_to_triage_working=working_spread,
         cases_per_hour=cases_per_hour,
         caveats=caveats,
     )

@@ -20,6 +20,12 @@ from security_agent.core.harness.react import (
 )
 from security_agent.core.ledger import ResultKind
 
+
+def _utc_now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
+
 #: How many events of a case are shown as evidence. The flood cap means a case can hold 500
 #: alerts; the model gets the most severe handful, and the rest stay reachable through the tools.
 #: 12 is chosen so a prompt of nginx log lines -- the worst-tokenising content we have, measured
@@ -137,6 +143,23 @@ def triage_case(
     alerts = builder.alerts_of(case_id, limit=20)
     book = evidence_for(conn, case_id)
     menu = query_drawer(conn, case_id=case_id)
+
+    # When triage BEGAN, recorded with the case id. Two reasons, and the second is the one that
+    # forced it: it is audit information in its own right ("when did the agent start on case 3?"),
+    # and without it "time-to-triage" could only be measured from when the case was OPENED -- which
+    # is queue waiting time, not the work. Measured once that way: 51296s mean and 0.1 cases/hour,
+    # because three cases had sat in the queue for fourteen hours. The triage itself took 52s.
+    started_at = (clock() if clock else None) or _utc_now()
+    if ledger is not None:
+        ledger.append(
+            actor="soc/triage",
+            action="triage_started",
+            input=f"case {case_id}",
+            case=str(case_id),
+            result=f"severity {severity}",
+            result_kind=ResultKind.OK,
+            at=started_at,
+        )
 
     pipeline = TriagePipeline(gateway, conn, ledger=ledger, clock=clock)
     outcome = TriageOutcome(case_id=case_id, rounds=1)
