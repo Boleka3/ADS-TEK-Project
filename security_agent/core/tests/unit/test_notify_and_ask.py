@@ -1,0 +1,239 @@
+"""Notifications (§17) and the Ask panel (§18)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from security_agent.core import store
+from security_agent.core.harness.ask import (
+    ASK_PRIORITY,
+    AskPanel,
+    AskTool,
+    NO_RECORD_PHRASE,
+    NotReadOnly,
+    no_record_phrasing,
+)
+from security_agent.core.ledger import Ledger, ResultKind
+from security_agent.core.model.gateway import FakeBackend, ModelGateway, Priority
+from security_agent.core.notify import (
+    PING_REASONS,
+    DailyBrief,
+    Ping,
+    UnsafeNotification,
+    assert_safe,
+    enabled,
+    send,
+)
+
+pytestmark = pytest.mark.unit
+
+NOW = "2026-12-02T12:00:00.000000Z"
+
+
+# --- §17: counts only, and the rule is structural ---------------------------------------------
+
+
+def test_notifications_are_off_without_a_topic(monkeypatch) -> None:
+    """§17: unset topic = notifications off. Off is the default and never an error."""
+    monkeypatch.delenv("NTFY_TOPIC", raising=False)
+    assert enabled() is False
+    assert send("SOC 24h: 0 new cases") is False
+
+
+@pytest.mark.parametrize(
+    "leak,what",
+    [
+        ("A honeytoken was touched from 172.18.0.1", "an IP"),
+        ("SQL injection on /rest/products/search", "a path"),
+        ("Case 4: payload <script>alert(1)</script>", "a script payload"),
+        ("Login attempt for db_backup_admin@juice-sh.op", "an email"),
+        ("request 0402288c46240463cfe8f86b6e79fc97 flagged", "an identifier"),
+        ("User agent sqlmap/1.8 seen", "a user agent"),
+        ("Query ?q=1 UNION SELECT NULL", "a query string and a SQL payload"),
+        ("Traversal ../../etc/passwd", "a traversal payload"),
+        ("Visit https://evil.example.com for details", "a URL"),
+    ],
+)
+def test_a_message_carrying_a_detail_is_refused(leak: str, what: str) -> None:
+    """§17: "Never on the phone: IPs, URLs, payloads, usernames or log text." The free topic is
+    effectively a password, so this is enforced on the FINAL text, including text this module
+    built itself -- a careless edit here is the only realistic way a payload would ever leak."""
+    with pytest.raises(UnsafeNotification):
+        assert_safe(leak)
+
+
+def test_a_counts_only_ping_passes_its_own_check() -> None:
+    for reason in PING_REASONS:
+        text = Ping(reason=reason, case_id=41, severity="Critical").render()
+        assert_safe(text)
+        assert "dashboard" in text, "the details must be pointed to, not included"
+
+
+def test_the_daily_brief_is_counts_only() -> None:
+    text = DailyBrief(
+        new_cases=7,
+        by_severity={"High": 1, "Low": 6},
+        waiting_for_you=2,
+        oldest_waiting_hours=20,
+        handoffs=1,
+        coverage_gaps=0,
+        ai_backlog=0,
+    ).render()
+    assert_safe(text)
+    assert "7 new cases" in text and "coverage: no gaps" in text
+
+
+def test_a_late_brief_says_it_is_late_and_reports_the_gap() -> None:
+    """§17: if the Mac was asleep, send it on wake, marked late, with the gap reported."""
+    text = DailyBrief(
+        new_cases=1, by_severity={}, waiting_for_you=0, oldest_waiting_hours=None,
+        handoffs=0, coverage_gaps=2, ai_backlog=4, late=True, gap_hours=9,
+    ).render()
+    assert text.startswith("[late (gap 9h)]")
+    assert "coverage: 2 gap(s)" in text
+    assert_safe(text)
+
+
+def test_an_unknown_ping_reason_is_refused() -> None:
+    with pytest.raises(ValueError):
+        Ping(reason="just_checking", case_id=1, severity="Low").render()
+
+
+def test_a_ping_is_recorded_locally_with_its_full_message(tmp_path: Path, monkeypatch) -> None:
+    """The ledger never leaves the Mac, so it may hold the message the phone got."""
+    monkeypatch.delenv("NTFY_TOPIC", raising=False)
+    conn = store.connect(":memory:", journal_mode="memory")
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.ensure_schema()
+    from security_agent.core.notify import ping
+
+    assert ping(41, reason="honeytoken", severity="Critical", ledger=ledger, at=NOW) is False
+    row = conn.execute("SELECT * FROM ledger WHERE action = 'ntfy_ping'").fetchone()
+    assert row["result_kind"] == ResultKind.EMPTY
+    assert "notifications are off" in row["result"]
+    assert "honeytoken" in json.loads(row["details"])["message"].lower()
+
+
+# --- §18: the Ask panel ------------------------------------------------------------------------
+
+
+def _panel(replies, *, ledger=None, ids=("event-1",)):
+    def checker(cited):
+        good = [c for c in cited if c in ids]
+        bad = [c for c in cited if c not in ids]
+        return good, bad
+
+    panel = AskPanel(
+        ModelGateway(FakeBackend(replies)), id_checker=checker, ledger=ledger, clock=lambda: NOW
+    )
+    panel.register(
+        AskTool("search_events", "find events", lambda text="": [{"id": "event-1"}], ("text",))
+    )
+    return panel
+
+
+def _script(answer: dict, *, searched_rows=True):
+    step = {"thought": "look", "tool": 1, "arguments": {"text": "x"}, "done": False}
+    return [json.dumps(step), json.dumps({"thought": "done", "tool": None, "done": True}),
+            json.dumps(answer)]
+
+
+def test_a_writing_tool_cannot_be_registered() -> None:
+    """§18: read-only tools only. The chat cannot start scans, block anything or write memory --
+    because no tool that could is allowed in."""
+    panel = AskPanel(ModelGateway(FakeBackend()), id_checker=lambda ids: (list(ids), []))
+    with pytest.raises(NotReadOnly, match="read-only"):
+        panel.register(AskTool("block_ip", "block an address", lambda: None, writes=True))
+
+
+def test_an_answer_citing_a_nonexistent_id_is_rejected() -> None:
+    """§18: the same mechanical check rejects non-existent IDs. An answer whose citations cannot
+    be checked is not an answer with a caveat -- it is not an answer."""
+    panel = _panel(_script({"answer": "it was event 9999", "cited_ids": ["event-9999"],
+                            "no_record": False}))
+    answer = panel.ask("what happened?")
+    assert not answer.ok
+    assert "do not exist" in answer.rejected
+
+
+def test_a_cited_answer_is_accepted() -> None:
+    panel = _panel(_script({"answer": "one event matched", "cited_ids": ["event-1"],
+                            "no_record": False}))
+    answer = panel.ask("what matched?")
+    assert answer.ok, answer.rejected
+    assert answer.resolved_ids == ["event-1"]
+
+
+def test_no_record_is_said_as_no_record_never_as_safe() -> None:
+    """§18's wording rule, and the reason for it: "we have no record" is a statement about our
+    logs; "that is safe" is a statement about the world, which no log search can support."""
+    panel = _panel(_script({"answer": "nothing found", "cited_ids": [], "no_record": True}))
+    answer = panel.ask("is 203.0.113.99 safe?")
+    assert answer.no_record
+    assert NO_RECORD_PHRASE in answer.text
+    assert "not a statement that anything is safe" in answer.text
+    for forbidden in ("is safe", "no threat", "benign"):
+        assert forbidden not in answer.text.lower().replace("not a statement that anything is safe", "")
+
+
+def test_the_phrasing_names_the_records_not_the_world() -> None:
+    text = no_record_phrasing("has 1.2.3.4 attacked us")
+    assert "the agent's own records" in text
+    assert "not a statement that anything is safe" in text
+
+
+def test_a_proposal_is_a_button_not_a_command() -> None:
+    panel = _panel(
+        _script({"answer": "found it", "cited_ids": ["event-1"], "no_record": False,
+                 "proposals": [{"action": "block the address at the WAF", "why": "repeat attacker"}]})
+    )
+    answer = panel.ask("what should we do?")
+    assert len(answer.proposals) == 1
+    assert answer.proposals[0].as_dict()["executed"] == "false"
+
+
+def test_the_panel_runs_at_priority_two() -> None:
+    """§15/§18: a person is waiting, so it sits above routine triage and below Critical."""
+    assert ASK_PRIORITY == Priority.HUMAN
+    assert Priority.CRITICAL < ASK_PRIORITY < Priority.TRIAGE
+
+
+def test_every_question_reaches_the_ledger(tmp_path: Path) -> None:
+    conn = store.connect(":memory:", journal_mode="memory")
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.ensure_schema()
+    panel = _panel(
+        _script({"answer": "one event", "cited_ids": ["event-1"], "no_record": False}),
+        ledger=ledger,
+    )
+    panel.ask("what matched?")
+    row = conn.execute("SELECT * FROM ledger WHERE action = 'ask'").fetchone()
+    assert row is not None
+    details = json.loads(row["details"])
+    assert details["nothing_executed"] is True
+    assert details["tier2_requires_a_door"] is True, (
+        "§18: nothing said in chat becomes Tier 2 without a promotion door"
+    )
+
+
+def test_a_no_record_answer_is_logged_as_empty_not_as_an_answer(tmp_path: Path) -> None:
+    conn = store.connect(":memory:", journal_mode="memory")
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.ensure_schema()
+    panel = _panel(
+        _script({"answer": "", "cited_ids": [], "no_record": True}), ledger=ledger
+    )
+    panel.ask("anything from 203.0.113.99?")
+    row = conn.execute("SELECT * FROM ledger WHERE action = 'ask'").fetchone()
+    assert row["result_kind"] == ResultKind.EMPTY
+    assert "NOT 'safe'" in row["result"]
+
+
+def test_a_panel_with_no_tools_refuses_rather_than_guessing() -> None:
+    panel = AskPanel(ModelGateway(FakeBackend()), id_checker=lambda ids: (list(ids), []))
+    answer = panel.ask("anything?")
+    assert not answer.ok
+    assert "no read-only tools" in answer.rejected
