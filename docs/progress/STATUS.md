@@ -414,3 +414,75 @@ re-running the count** — a stronger check than a row lookup.
 Integrity back to **PASS** and accuracy **83%** on the first six. The remaining miss is the
 question designed to be hard (whether the model grasps that one request produces two events, I14),
 and I did not rename tools further to make it pass, because that would be fitting the test.
+
+---
+
+## The Ask panel, measured properly (2026-12-02, later still)
+
+Full account in [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md). **§18's three integrity bars
+pass. Accuracy is 83–87%**, two runs of the same code, and that is the baseline §22 wants before a
+bar is set.
+
+**The number went 30% → 57% → 87%, and all eleven bugs it uncovered were mine.** Midway I wrote in
+the P2 report that *"what would actually move the accuracy number is a stronger model"*. That was
+wrong, and it is corrected there: the 8B model was not the ceiling, my tools were.
+
+Two steps made the number **worse** and one changed nothing, which is the part worth keeping:
+
+| | accuracy | what changed |
+|---|---|---|
+| 6 tools | 30% → 57% | four bugs |
+| 9 tools, one menu | **47%** | adding `lookup` and `top` to the same menu |
+| 9 tools, two drawers | 57% | splitting it undid that, and nothing more |
+| + `scalar_field` | 67% | a count was rendered as its row count |
+| + empty stays empty | 83% | a search finding nothing reported one row |
+| + two capability gaps | **73%** | closing them **cost** three `no_record` |
+| + the asymmetric rule | 83–87% | a false "no record" is the worst answer here |
+
+The three largest findings, each a rule this project already held and did not enforce:
+
+1. **A search that found nothing was reporting one row.** `_capped` compared the rows returned
+   against the whole **table**, and `search_alerts` / `search_ledger` never applied their filter to
+   that count, so `search_ledger(action="block")` returned a NOTE row instead of nothing. The
+   harness therefore never printed *"NO RESULTS. This is not evidence that anything is safe."*
+   CLAUDE.md's *"empty results are their own kind, never 'benign'"* was unobservable in the one
+   place it mattered most — the agent never blocks anything, so *"did the agent block any
+   attacker?"* has exactly one honest answer.
+2. **A false "no record" was being delivered with the evidence against it attached.** Triage has had
+   the asymmetric rule since P3; the Ask panel had no equivalent. It now refuses a conclusion
+   resting on nothing but empty searches (once), refuses a `no_record` claim beside citations that
+   mechanically resolve, and refuses an identical re-run — recorded as an error, never as a second
+   empty search, because that is the evidence the rule turns on.
+3. **The guard broke the bar it enforces, for the second time.** A run failed `delivered answers
+   claiming safety: 1`. The guard had worked, caught the model's "is safe" and replaced the answer
+   — then quoted the phrase back and restated the rule using the forbidden words. The delivered
+   text is now clean, the wording goes to the ledger, and the test is a **property over every path
+   that produces delivered text**, because a one-off check is what let it recur.
+
+**New `# TEMPORARY:` items:** none.
+
+### Items verified against BUILD-SPEC §26 in this round
+
+- §6.1 line 197's drawers are **accuracy, not tidiness** — measured in both directions (57% → 47%
+  flat, 47% → 57% split).
+- §18's three integrity bars: PASS, and **0 refusals** at 87%, because the panel no longer produces
+  answers that have to be refused.
+- CLAUDE.md's "empty is its own kind": now enforced by a test per search tool on a **populated**
+  lab, plus a guard that the fixture's tables are not themselves empty.
+- Everything the agent does reaches the ledger: a run the loop had to push back now records
+  `tried_to_answer_without_searching` / `tried_to_conclude_from_empty_searches`, so a near-miss is
+  distinguishable afterwards from a clean run.
+
+### Still yours, and now one more
+
+1. **Approve §18's 30 questions and the method** (unchanged — still required).
+2. **Set the accuracy bar** against the 83–87% baseline.
+3. **New: should `check_language` forbid claims about attack success and vulnerability status?**
+   ("did not succeed", "not vulnerable".) It would probably convert the three remaining
+   `cannot_say` misses. It also changes what the **incident reports** may say, and that shared
+   guard has broken its own integrity bar twice in one session. My recommendation: yes, but as its
+   own change with the report tests run against it — not folded into the Ask panel's work.
+4. The model decision (§15) — a **much smaller** claim than when I first wrote it: eleven bugs, not
+   the model, account for 30% → 87%. What is left is narrow and genuine: three questions where the
+   model answers about the world from records of observation, including one whose exact case
+   ("are we vulnerable") is already in the prompt as an example of what to decline.
