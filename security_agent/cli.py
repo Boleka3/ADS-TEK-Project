@@ -15,7 +15,7 @@ from typing import Sequence
 from security_agent import __version__
 from security_agent.core import store
 from security_agent.core.config import Config, ConfigError, load_config
-from security_agent.core.ledger import Ledger
+from security_agent.core.ledger import Ledger, ResultKind
 
 
 def _load(args: argparse.Namespace) -> Config:
@@ -552,6 +552,62 @@ def _cmd_metrics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_brief(args: argparse.Namespace) -> int:
+    """§17's 09:00 Africa/Cairo brief: counts only.
+
+    Prints by default and sends ONLY with --send, because a command that notifies someone as a
+    side effect of being run is a command that gets run by accident. `NTFY_TOPIC` unset means
+    nothing leaves the Mac either way (§17: "unset = notifications off").
+    """
+    from security_agent.capabilities.soc.notifying import daily_brief
+    from security_agent.core import notify
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    now = _utc_now()
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    try:
+        brief = daily_brief(conn, now=now, late=args.late, gap_hours=args.gap_hours)
+        text = brief.render()
+        print(text)
+        if not args.send:
+            print()
+            print("Not sent. Pass --send to notify; §17's brief is due at 09:00 Africa/Cairo"
+                  f" (due this hour: {notify.brief_due()}).")
+            return 0
+
+        if not notify.enabled():
+            print()
+            print("NTFY_TOPIC is unset, so notifications are off (§17) and nothing was sent.")
+            return 0
+
+        ledger = Ledger(conn, head_path=config.path("ledger.head_path"))
+        sent = notify.send(text, title="ADS-TEK SOC daily brief")
+        ledger.append(
+            actor="core/notify",
+            action="ntfy_brief",
+            input="daily brief",
+            result="sent" if sent else "not sent: ntfy was unreachable",
+            result_kind=ResultKind.OK if sent else ResultKind.EMPTY,
+            at=now,
+            details={"message": text, "late": bool(args.late)},
+        )
+        print()
+        print("sent" if sent else "ntfy was unreachable; the brief is in the ledger")
+    finally:
+        conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="security-agent",
@@ -652,6 +708,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     metrics.add_argument("--json", action="store_true", help="machine-readable output")
     metrics.set_defaults(func=_cmd_metrics)
+
+    brief = add(
+        "brief",
+        "print §17's daily brief (counts only — never IPs, URLs, payloads, usernames or log "
+        "text); --send also notifies, if NTFY_TOPIC is set",
+    )
+    brief.add_argument("--send", action="store_true",
+                       help="also send it to ntfy (§17); without this it only prints")
+    brief.add_argument("--late", action="store_true",
+                       help="mark it late, for a brief sent after the Mac was asleep (§17)")
+    brief.add_argument("--gap-hours", type=int, default=None,
+                       help="with --late: how many hours were missed")
+    brief.set_defaults(func=_cmd_brief)
 
     hunt = add(
         "hunt",

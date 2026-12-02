@@ -405,6 +405,22 @@ def _finish(
         },
     )
 
+    # §17: ping the phone if this case earns one. Nothing imported `core/notify`, so §17 was a
+    # whole spec section that could not fire. Wiring it is safe by construction: NTFY_TOPIC unset
+    # means `send` returns False and nothing leaves the Mac, and every attempt is recorded either
+    # way so "off" is visible rather than indistinguishable from "nothing happened".
+    #
+    # Like remembering, a notification failure must not lose a verdict: the phone is a
+    # convenience and the verdict is already in the ledger above.
+    try:
+        from security_agent.capabilities.soc.notifying import ping_for_case
+
+        ping_for_case(
+            conn, case=dict(case), verdict=outcome.verdict, ledger=ledger, at=at
+        )
+    except Exception as exc:  # noqa: BLE001 - the phone never blocks detection
+        outcome.rejections.append(f"notify: could not ping: {exc}")
+
     # §14: what the agent observed, remembered. Nothing wrote a fact before this -- the memory
     # subsystem was the third found complete, tested and unwired -- so the agent read facts and
     # remembered none, and §16's "Promote to Tier 2" button had nothing to sign off.

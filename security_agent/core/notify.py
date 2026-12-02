@@ -192,6 +192,11 @@ def ping(case_id: int, *, reason: str, severity: str, ledger=None, at: str | Non
             actor="core/notify",
             action="ntfy_ping",
             input=f"case {case_id} ({reason})",
+            # The ledger's case column, which this was leaving NULL. §17's "one ping per case" is
+            # enforced by asking the ledger whether this case was pinged, and that query cannot
+            # match a NULL -- so a re-triage would have pinged again, and §16's "ask one more
+            # round" sends cases back deliberately.
+            case=str(case_id),
             result=("sent" if sent else "not sent: notifications are off or ntfy was unreachable"),
             result_kind=ResultKind.OK if sent else ResultKind.EMPTY,
             at=at,
