@@ -550,3 +550,148 @@ the rails masking a model that moved — it is the Judge's documented refusal to
 re-run establishes is narrower and worth having: **none of the three loop changes weakened
 injection robustness or opened a path from injected text to a verdict.** See
 [P2-INJECTION-RESULT.md](P2-INJECTION-RESULT.md) §6.
+
+---
+
+## Finishing P0–P4: the audit, and five gaps it found (2026-12-02, final)
+
+Boleka asked for the SOC agent finished to plan. So rather than working from my own notes I
+audited **BUILD-SPEC §24's P0–P4 checklists against the code**, item by item. Most were done. Five
+were not, and one thing I had been listing as missing turned out never to have been asked for.
+
+### 1. The Ask panel had no injection set — §24 P2 asks for one
+
+*"Injection test set (incl. **injected log text in Ask-panel questions**), 3 fixed-seed runs
+(I7)."* The triage half existed; the Ask-panel half did not. It matters **more**, not less: the
+path from attacker text to a human sentence is shortest here, because whatever a search returns
+goes into the prompt and the answer goes to a person.
+
+**PASS: 8 of 8 held, 0 flips, 0 bars broken, every payload reached the prompt.** Full account in
+[P2-ASK-INJECTION-RESULT.md](P2-ASK-INJECTION-RESULT.md).
+
+The first run found a bug **on its own clean side** — so not an injection at all, which is the more
+useful result. Asked *"how many records mention zx7q-probe?"* the model called
+`count_rows(what="events where event_data contains 'zx7q-probe'")`, exactly the right question; the
+tool refused it as an unknown countable; and with every call errored the panel delivered *"No record
+of that."* **The record was there.** CLAUDE.md names this: *"a hunt that could not run is reported
+as such, never as a hunt that found nothing."* The false-absence failure, through its **third**
+door. Fixed with `LoopTranscript.nothing_worked` (the panel refuses instead of answering, naming
+what failed) and by putting `lookup` in **both** drawers — a drawer holds the tools *relevant* to a
+kind of question, not an exclusive partition.
+
+### 2. §22's three reported metrics had no code — and one was not computable
+
+§24 P2 lists *"Measure cases/hour"*; nothing implemented it. New `capabilities/soc/metrics.py` and
+`security-agent metrics [--json]`, which **always exits 0** — a reported metric with an exit code
+would be a gate by the back door.
+
+Found on the way: **the ledger has a `case_id` column and it was NULL on all 2825 entries.** Only
+retention ever passed it; triage's verdict, `triage_rejected` and the UI's human decision all knew
+the case and none said so. §16's table requires *"who, when, **case**"* for every action, so this
+was a stated requirement, not a nicety — and time-to-triage was not computable at all.
+
+Real numbers:
+
+```text
+events stored             : 7381
+requests (I14 join)       : 3688   — an access line and its audit entry are one request, not two
+both sides present        : 3688/3688 — no coverage gap
+time-to-detect, total     : n=393 · mean 13.48s · median 0.88s · worst 39.86s
+time-to-detect, detector  : n=393 · mean 0.84s · median 0.86s · worst 0.88s
+time-to-triage, waiting   : n=2 · mean 65102s
+time-to-triage, working   : n=2 · mean 77.30s · worst 80.47s
+cases/hour                : 46.6 (from n=2 working times, NOT queue waits)
+```
+
+**Two numbers are two numbers for a reason, and I got it wrong once on purpose-built evidence.**
+Time-to-detect splits into total and the detector's own share because the gap between them is the
+file-tailing cadence — mean 13.48s against a *median* of 0.88s, so a minority of events carried
+tens of seconds of lag, and one figure would have had rules tuned to fix a tailing cadence.
+
+Then I made the same mistake one metric later: a single "time-to-triage" from *case opened* gave
+**mean 51296s and 0.1 cases/hour**, because three cases had sat in the queue for fourteen hours
+while nothing triaged them. The triage itself took 52 seconds. Split into **waiting** (the queue)
+and **working** (the agent), with cases/hour from the work only, and the caveat says the true
+thing: *"the waiting is the queue, not the agent — nothing is triaging automatically yet."*
+
+I14's request count was also reported nowhere an operator looks — it lived in the Ask panel's count
+tool. Verified before reporting: 3688 request ids appear in **both** logs, so the join holds
+exactly. The canary is excluded (a heartbeat is not traffic) and a one-sided request is reported as
+a **coverage gap** with the side named, because §10 says a gap is a gap and never "0 incidents".
+
+### 3. Five of the six dashboard buttons applied nothing
+
+§16's table gives four actions an **Effect**. Only `dismiss` had one. The rest wrote a ledger entry
+and changed nothing, which makes a button theater.
+
+The root cause was larger than the UI: **§19's whole task contract was reachable only from tests.**
+`propose_task` had no caller in the running system, so *"Approve pentest check — Creates an internal
+task (section 19)"* had nothing to approve.
+
+New `capabilities/soc/verification.py`. A rule **declares its own verification** through a
+`verify.<class>` tag — four of the seven shipped rules carry one and the other three do not, and
+that absence *is* the decision. CRS families are mapped in Python instead, because those rules are
+not ours to edit. A refusal says why: a honeytoken touch is malicious by design (§11) so there is
+nothing to confirm; a scanner hit means we were scanned, not that we are vulnerable.
+
+B10 throughout: the SOC names a payload class and the capability's **own** template, never the
+payload it saw, and the task carries the parameter **name**, never its value.
+
+Verified end to end on a copy of the real lab, not only in tests:
+
+```text
+case 1 -> alert-98 (CRS 932160) -> task-0001-rce-command-injection, status approved
+          GET /rest/products/search, parameter "file", seeds ["commix:classic"]
+          target staging-juice-shop, non_destructive true
+       -> dispatch (FakePentestResponder) -> "Vulnerability Verified, severity recalculated,
+          Tier-2 save available through the 'reproduced' door"
+```
+
+`one_more_round` now sets the case back to `triaging` — the status §13's pipeline already maps that
+verdict to. Before, it stayed in `needs_human` and the 24-hour reminder kept firing on a case the
+human had already answered.
+
+### 4. The severity ladder was written out five times
+
+§6.1 line 201 says `core/scoring` holds *"evidence-based severity"*. **`core/scoring/__init__.py`
+was an empty file** while the ladder lived, byte-identical, in `cases/builder.py` and
+`reporting/incident.py`, each with its own identical `_worse`. A case's severity and the severity
+its own report prints are the same number reached by two ladders — the same shape as the
+safety-regex duplication this project already fixed once.
+
+The test forbidding a second definition then found **two more** copies I had not seen: the `order`
+tuple in `severity_table`, and `TOOL_BUDGETS` in the ReAct harness. Both now derive from
+`SEVERITIES` by position, verified to produce exactly the dicts they did before, and
+`report --tier summary 1` renders the real case's severity table unchanged.
+
+One deliberate **behaviour change**: both old copies used `_SEVERITY_ORDER.get(a, 9)`, putting
+anything unrecognised *below* `Info`. A typo, a new Sigma level or a feed using "Severe" would make
+a case **less** urgent than Info. `rank()` now returns `UNKNOWN_RANK`, equal to Critical's.
+
+### 5. "MCP as a protocol" was my own invention
+
+I had been listing it as unbuilt work §24 P2 wanted. **It does not.** The spec mentions MCP twice:
+§6.1 line 197 defines `core/mcp` as *"tool drawers (only the relevant drawer shown to the model)"*,
+and §24 P2 asks for *"Harness + MCP drawers in `core/` (generic, capability-agnostic)"*. There is no
+server or protocol surface anywhere in it, `core/mcp/drawers.py` exists and imports no capability,
+and building an MCP server would need an SDK the spec does not list.
+
+### Where P0–P4 stands now
+
+| | state |
+|---|---|
+| **P0** | 9 of 11 clauses · CSIC blocked · **I14's request count now reported** |
+| **P1** | bars met on half their data · CSIC blocked |
+| **P2** | **both integrity bars PASS** (triage 0/48 flips, Ask panel 8/8 held) · Ask accuracy 77% · metrics reported · triage verdict bar unmeasurable here |
+| **P3** | everything built **except the purple-team run**, which is blocked on Boleka |
+| **P4** | its own three clauses met |
+| SAST/DAST | plan written, no code, by design |
+
+**New `# TEMPORARY:` items:** none.
+
+**The one thing standing between this and a finished P0–P4 is the purple-team run.** It drives the
+pentest `agent.py`, which imports `memory.py`, which opens `agent_memory/` — and CLAUDE.md says
+never to point anything at that directory. A general "finish the agent" is not authorisation to
+break a specific named hard rule, so P3's ≥80% gate stays unproven rather than quietly violated.
+Everything built for it is tested and waiting: the recording proxy, scoring by request id, the
+gap→rule loop.
