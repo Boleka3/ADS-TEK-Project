@@ -184,3 +184,71 @@ def test_the_count_tool_does_not_name_a_tool_from_another_drawer(tmp_path) -> No
         for tool in (t for t in soc_tools(conn) if t.name in names):
             named = {o for o in others if o in tool.description}
             assert not named, f"{tool.name} ({drawer}) points at {named}, in another drawer"
+
+
+# --- two capability gaps the measurement found --------------------------------------------------
+
+
+def test_an_alert_carries_the_event_it_fired_on(tmp_path) -> None:
+    """MEASURED: asked "give me the id of one event where a honeytoken was touched", the panel
+    cited nothing that resolved -- `search_alerts` returned only alert ids, and the honeytoken's
+    value is not the word "honeytoken", so `search_events` matched nothing either. The honest
+    answer was in the database and no tool could reach it. Pointing at an event is what an alert
+    is for.
+    """
+    conn = _lab(tmp_path)
+    row = _tools(conn)["search_alerts"].run(rule="Honeytoken")[0]
+    assert row["event_id"].startswith("event-"), "and in the citable form, not a bare integer"
+    assert row["id"].startswith("alert-")
+
+
+def test_the_event_id_from_an_alert_resolves_as_a_citation(tmp_path) -> None:
+    """A citable form is only useful if the checker accepts it; otherwise the panel would reject
+    its own correct answer."""
+    from security_agent.capabilities.soc.ask_tools import soc_id_checker
+
+    conn = _lab(tmp_path)
+    row = _tools(conn)["search_alerts"].run(rule="Honeytoken")[0]
+    resolved, unknown = soc_id_checker(conn)([row["event_id"], row["id"]])
+    assert not unknown, unknown
+    assert len(resolved) == 2
+
+
+def test_the_ledger_can_be_searched_for_an_empty_result(tmp_path) -> None:
+    """CLAUDE.md: "Everything the agent does is written to the ledger. Empty search results are
+    their own kind, never 'benign'." The ledger held 118 such entries and the only filter was on
+    `action`, so asked to show one the agent could not. A rule the system is built on was
+    unobservable through its own Ask panel.
+    """
+    conn = _lab(tmp_path)
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.append(
+        actor="t", action="search_events", input='{"text": "zzz"}',
+        result_kind="empty", result="no rows",
+    )
+    conn.commit()
+
+    rows = _tools(conn)["search_ledger"].run(result_kind="empty")
+    assert len(rows) == 1
+    assert rows[0]["result_kind"] == "empty"
+    assert rows[0]["id"].startswith("ledger-")
+
+
+def test_an_invalid_result_kind_is_an_error_not_an_empty_list(tmp_path) -> None:
+    """The same rule as the case status: a typo must not read as "the agent never recorded one"."""
+    conn = _lab(tmp_path)
+    tools = _tools(conn)
+    menu = ToolMenu([Tool(t.name, t.description, t.run, t.arguments) for t in tools.values()])
+    index = list(tools).index("search_ledger") + 1
+
+    _result, record = run_tool(menu, index, {"result_kind": "benign"})
+    assert record.result_kind == "error"
+    assert "not a result kind" in record.error
+    assert "no 'benign'" in record.error, "the error must say which word it refuses"
+
+
+def test_the_result_kinds_are_named_in_the_tool_description(tmp_path) -> None:
+    conn = _lab(tmp_path)
+    description = _tools(conn)["search_ledger"].description
+    for kind in ("empty", "error", "ok", "refused", "rows"):
+        assert kind in description, f"the description must name {kind!r}"

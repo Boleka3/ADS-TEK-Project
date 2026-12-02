@@ -16,6 +16,7 @@ import sqlite3
 from typing import Any, Sequence
 
 from security_agent.core.harness.ask import AskPanel, AskTool
+from security_agent.core.ledger import ResultKind
 
 #: Prefixes the SOC's ids carry, so a checker knows which table to look in and a reader knows
 #: what kind of thing was cited.
@@ -280,9 +281,14 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         return _capped(rows, int(total), "matching events")
 
     def search_alerts(rule: str = "") -> list[dict[str, Any]]:
+        # `event_id` is returned, as a citable `event-N`. Without it no tool could get from an
+        # alert to the event it fired on, so "give me the id of one event where a honeytoken was
+        # touched" was unanswerable: `search_alerts` gave only alert ids and the honeytoken's
+        # value is not the word "honeytoken", so `search_events` matched nothing. Pointing at an
+        # event is the whole purpose of an alert.
         sql = (
-            "SELECT 'alert-' || id AS id, rule_id, rule_title, severity, source, detected_at "
-            "FROM alerts"
+            "SELECT 'alert-' || id AS id, 'event-' || event_id AS event_id, rule_id, rule_title, "
+            "severity, source, detected_at FROM alerts"
         )
         params: tuple[Any, ...] = ()
         if str(rule).strip():
@@ -300,17 +306,42 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         ).fetchone()[0]
         return _capped(rows, int(total), "alerts")
 
-    def search_ledger(action: str = "") -> list[dict[str, Any]]:
-        sql = "SELECT 'ledger-' || seq AS id, actor, action, result_kind, result FROM ledger"
-        params: tuple[Any, ...] = ()
+    def search_ledger(action: str = "", result_kind: str = "") -> list[dict[str, Any]]:
+        """`result_kind` exists because of CLAUDE.md's rule, and was missing in spite of it.
+
+        "Empty search results are their own kind, never 'benign'" -- and the ledger held 118
+        entries with `result_kind = 'empty'` that no tool could reach, because the only filter was
+        on `action`. Asked to show one, the agent could not. An invalid kind is an error, not an
+        empty list: a typo must not read as "the agent never recorded one".
+        """
+        where: list[str] = []
+        params: list[Any] = []
         if str(action).strip():
-            sql += " WHERE action LIKE ?"
-            params = (f"%{action}%",)
-        sql += f" ORDER BY seq DESC LIMIT {ROW_CAP}"
-        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            where.append("action LIKE ?")
+            params.append(f"%{action}%")
+        wanted = str(result_kind).strip().lower()
+        if wanted:
+            if wanted not in ResultKind.ALL:
+                raise ValueError(
+                    f"{result_kind!r} is not a result kind. The kinds are: "
+                    + ", ".join(sorted(ResultKind.ALL))
+                    + ". There is no 'benign' and no 'clean'."
+                )
+            where.append("result_kind = ?")
+            params.append(wanted)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT 'ledger-' || seq AS id, actor, action, result_kind, result FROM ledger"
+                + clause
+                + f" ORDER BY seq DESC LIMIT {ROW_CAP}",
+                tuple(params),
+            ).fetchall()
+        ]
         total = conn.execute(
-            "SELECT count(*) FROM ledger" + (" WHERE action LIKE ?" if params else ""),
-            params,
+            "SELECT count(*) FROM ledger" + clause, tuple(params)
         ).fetchone()[0]
         return _capped(rows, int(total), "ledger_entries")
 
@@ -374,10 +405,16 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
                 search_cases, ("status",), id_kind="case"),
         AskTool("search_events", "events whose stored text contains a string", search_events,
                 ("text",), id_kind="event"),
-        AskTool("search_alerts", "alerts, optionally filtered by rule", search_alerts,
-                ("rule",), id_kind="alert"),
-        AskTool("search_ledger", "what the agent did, optionally filtered by action",
-                search_ledger, ("action",), id_kind="ledger"),
+        AskTool("search_alerts",
+                "alerts, optionally filtered by rule. Each row carries the event_id of the "
+                "event it fired on, which is what to cite when asked for an EVENT",
+                search_alerts, ("rule",), id_kind="alert"),
+        AskTool("search_ledger",
+                "what the agent did. Filter by action, or by result_kind -- one of "
+                + ", ".join(sorted(ResultKind.ALL))
+                + ". USE result_kind='empty' for any question about searches that found "
+                "nothing; there is no 'benign' kind",
+                search_ledger, ("action", "result_kind"), id_kind="ledger"),
         AskTool("search_facts", "remembered facts (Tier 1 and Tier 2)", search_facts,
                 ("kind",), id_kind="fact"),
         AskTool("coverage_report", "which sources are being read and which baselines are unusable",
