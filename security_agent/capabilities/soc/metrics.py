@@ -165,6 +165,61 @@ class Volume:
         return lines
 
 
+@dataclass(frozen=True)
+class Queue:
+    """§24 P2's gate asks for the **unsure rate** and the **queue load** reported beside
+    cases/hour. Only cases/hour existed.
+
+    `unsure_rate` is the share of verdicts that came back `needs_human` -- the agent saying it
+    could not settle the case. It is the number that tells you whether triage is useful, as
+    distinct from whether it is safe: a pipeline that answers `needs_human` to everything never
+    wrongly dismisses anything and never saves anyone any work. The Judge's documented refusal to
+    escalate means this is expected to read 100%, and reporting it is how that stays visible
+    instead of being buried in a verdict count.
+    """
+
+    verdicts: int
+    needs_human: int
+    dismissed: int
+    escalated: int
+    waiting_for_a_person: int
+    oldest_waiting_hours: int | None
+    #: Cases the agent has not reached a verdict on. Work queued for the AGENT, which is not the
+    #: same as work queued for a person.
+    agent_backlog: int
+
+    @property
+    def unsure_rate(self) -> float | None:
+        """None, not 0.0, when nothing has been triaged: "never unsure" and "never asked" differ."""
+        if not self.verdicts:
+            return None
+        return self.needs_human / self.verdicts
+
+    def render(self) -> list[str]:
+        lines = []
+        if self.unsure_rate is None:
+            lines.append("  unsure rate               : no verdicts yet — not 0%, just unasked")
+        else:
+            lines.append(
+                f"  unsure rate               : {self.unsure_rate:.0%} "
+                f"({self.needs_human} of {self.verdicts} verdicts were needs_human)"
+            )
+            lines.append(
+                f"      escalated {self.escalated} · dismissed {self.dismissed}. A pipeline that "
+                "answers needs_human to everything is SAFE and not yet USEFUL."
+            )
+        oldest = (
+            f", oldest {self.oldest_waiting_hours}h"
+            if self.oldest_waiting_hours is not None
+            else ""
+        )
+        lines.append(
+            f"  queue load                : {self.waiting_for_a_person} case(s) waiting for a "
+            f"person{oldest} · {self.agent_backlog} waiting for the agent"
+        )
+        return lines
+
+
 @dataclass
 class Metrics:
     """§22's three, plus I14's request count, with what each is measured over."""
@@ -175,6 +230,7 @@ class Metrics:
     time_to_triage_working: Spread
     cases_per_hour: float | None
     volume: Volume | None = None
+    queue: Queue | None = None
     caveats: list[str] = field(default_factory=list)
 
     def render(self) -> str:
@@ -203,6 +259,9 @@ class Metrics:
                 f"  cases/hour                : {self.cases_per_hour:.1f} "
                 f"(from n={self.time_to_triage_working.n} working times, NOT queue waits)"
             )
+        if self.queue is not None:
+            lines.append("")
+            lines.extend(self.queue.render())
         if self.caveats:
             lines.extend(["", "  Read with these:"])
             lines.extend(f"    - {c}" for c in self.caveats)
@@ -232,6 +291,20 @@ class Metrics:
             "time_to_triage_waiting": spread(self.time_to_triage_waiting),
             "time_to_triage_working": spread(self.time_to_triage_working),
             "cases_per_hour": self.cases_per_hour,
+            "queue": (
+                None
+                if self.queue is None
+                else {
+                    "verdicts": self.queue.verdicts,
+                    "needs_human": self.queue.needs_human,
+                    "escalated": self.queue.escalated,
+                    "dismissed": self.queue.dismissed,
+                    "unsure_rate": self.queue.unsure_rate,
+                    "waiting_for_a_person": self.queue.waiting_for_a_person,
+                    "oldest_waiting_hours": self.queue.oldest_waiting_hours,
+                    "agent_backlog": self.queue.agent_backlog,
+                }
+            ),
             "caveats": list(self.caveats),
         }
 
@@ -384,12 +457,67 @@ def _volume(conn: sqlite3.Connection) -> Volume | None:
     )
 
 
+def _queue(conn: sqlite3.Connection) -> Queue | None:
+    """§24 P2's unsure rate and queue load, read from the ledger and the cases."""
+    try:
+        verdicts = conn.execute(
+            "SELECT result FROM ledger WHERE action = 'verdict'"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+
+    counted = {"needs_human": 0, "dismiss": 0, "escalate": 0, "one_more_round": 0}
+    for row in verdicts:
+        # The ledger's verdict entry reads "<verdict>: <reason>".
+        head = str(row["result"] or "").split(":", 1)[0].strip()
+        if head in counted:
+            counted[head] += 1
+    total = sum(counted.values())
+
+    waiting = _count_or_zero(
+        conn, "SELECT count(*) FROM cases WHERE status IN ('new', 'needs_human', 'triaging')"
+    )
+    backlog = _count_or_zero(conn, "SELECT count(*) FROM cases WHERE status = 'new'")
+
+    oldest = None
+    try:
+        row = conn.execute(
+            "SELECT min(opened_at) AS o FROM cases "
+            "WHERE status IN ('new', 'needs_human', 'triaging')"
+        ).fetchone()
+        if row and row["o"]:
+            now = datetime.now(timezone.utc)
+            opened = _parse(str(row["o"]))
+            if opened is not None:
+                oldest = max(0, int((now - opened).total_seconds() // 3600))
+    except sqlite3.Error:
+        oldest = None
+
+    return Queue(
+        verdicts=total,
+        needs_human=counted["needs_human"],
+        dismissed=counted["dismiss"],
+        escalated=counted["escalate"],
+        waiting_for_a_person=waiting,
+        oldest_waiting_hours=oldest,
+        agent_backlog=backlog,
+    )
+
+
+def _count_or_zero(conn: sqlite3.Connection, sql: str) -> int:
+    try:
+        return int(conn.execute(sql).fetchone()[0] or 0)
+    except sqlite3.Error:
+        return 0
+
+
 def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> Metrics:
     """Read the three metrics out of the store. Never raises on a missing table: a metric that
     cannot be computed is reported as absent, which is not the same as zero."""
     total, detector = _detect_latencies(conn)
     waiting, working, untied = _triage_latencies(conn)
     volume = _volume(conn)
+    queue = _queue(conn)
 
     waiting_spread = Spread.of(waiting)
     working_spread = Spread.of(working)
@@ -443,6 +571,13 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
         )
     caveats.extend(extra_caveats)
 
+    if queue is not None and queue.unsure_rate == 1.0 and queue.verdicts:
+        caveats.append(
+            f"EVERY one of the {queue.verdicts} verdicts was `needs_human`. Triage is safe and "
+            "not yet useful: it has never wrongly dismissed anything, and it has never saved "
+            "anyone any work either. Diagnosed in P2-INJECTION-RESULT.md -- the Judge states the "
+            "escalate condition and then picks needs_human."
+        )
     if volume is not None and volume.one_sided:
         caveats.append(
             "Some requests appear in only one of the two logs. That is a coverage gap in the "
@@ -451,6 +586,7 @@ def collect(conn: sqlite3.Connection, *, extra_caveats: Iterable[str] = ()) -> M
 
     return Metrics(
         volume=volume,
+        queue=queue,
         time_to_detect_total=Spread.of(total),
         time_to_detect_detector=Spread.of(detector),
         time_to_triage_waiting=waiting_spread,

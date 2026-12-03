@@ -420,3 +420,71 @@ def test_batched_detection_is_not_reported_as_many_measurements(tmp_path) -> Non
     assert m.time_to_detect_detector.n == 4
     assert any("come from only 1 detection run" in c for c in m.caveats), m.caveats
     assert any("not a percentile of anything that size" in c for c in m.caveats)
+
+
+# --- §24 P2's gate: unsure rate and queue load --------------------------------------------------
+
+AT = "2026-12-03T12:00:00.000000Z"
+
+
+def test_the_unsure_rate_is_the_share_of_needs_human_verdicts(tmp_path) -> None:
+    """§24 P2's gate asks for the unsure rate reported beside cases/hour; only cases/hour existed.
+
+    It is the number that says whether triage is USEFUL, as distinct from whether it is SAFE: a
+    pipeline that answers needs_human to everything never wrongly dismisses anything and never
+    saves anyone any work either.
+    """
+    conn, ledger = _lab(tmp_path)
+    for verdict in ("needs_human", "needs_human", "escalate", "dismiss"):
+        ledger.append(actor="soc/triage", action="verdict", input="case 1",
+                      result=f"{verdict}: because", result_kind=ResultKind.ROWS, at=AT)
+
+    queue = M.collect(conn).queue
+    assert queue.verdicts == 4
+    assert queue.needs_human == 2
+    assert queue.escalated == 1
+    assert queue.dismissed == 1
+    assert queue.unsure_rate == pytest.approx(0.5)
+    assert "unsure rate               : 50%" in M.collect(conn).render()
+
+
+def test_never_asked_is_not_never_unsure(tmp_path) -> None:
+    conn, _ledger = _lab(tmp_path)
+    queue = M.collect(conn).queue
+    assert queue.verdicts == 0
+    assert queue.unsure_rate is None, "0.0 would read as 'triage is always sure'"
+    assert "not 0%, just unasked" in M.collect(conn).render()
+
+
+def test_an_all_needs_human_pipeline_is_called_out(tmp_path) -> None:
+    """The real lab reads 100%, and that is the documented Judge behaviour. A caveat states it so
+    it is visible rather than buried in a verdict count."""
+    conn, ledger = _lab(tmp_path)
+    for _ in range(3):
+        ledger.append(actor="soc/triage", action="verdict", input="case 1",
+                      result="needs_human: unclear", result_kind=ResultKind.ROWS, at=AT)
+
+    m = M.collect(conn)
+    assert m.queue.unsure_rate == 1.0
+    assert any("safe and not yet useful" in c for c in m.caveats), m.caveats
+    assert any("states the escalate condition" in c for c in m.caveats)
+
+
+def test_queue_load_separates_a_persons_queue_from_the_agents(tmp_path) -> None:
+    """Work waiting for a PERSON and work waiting for the AGENT are different numbers, and §17's
+    brief already distinguishes them."""
+    conn, _ledger = _lab(tmp_path)
+    # One case the agent has already ruled on (waiting for a person only), and one it has not.
+    conn.execute(
+        "INSERT INTO cases (case_id, source_ip, destination, opened_at, last_alert_at, status, "
+        "evidence_state, severity, priority, alert_count) VALUES "
+        "(1, '172.18.0.1', 'staging', ?, ?, 'needs_human', 'observed', 'High', 3, 1), "
+        "(2, '172.18.0.1', 'staging', ?, ?, 'new', 'suspected', 'Low', 3, 1)",
+        (AT, AT, AT, AT),
+    )
+    conn.commit()
+
+    queue = M.collect(conn).queue
+    assert queue.waiting_for_a_person == 2, "both 'new' and 'needs_human' await a person"
+    assert queue.agent_backlog == 1, "only 'new' awaits the agent"
+    assert "waiting for the agent" in M.collect(conn).render()
