@@ -291,13 +291,29 @@ def _cmd_detect(args: argparse.Namespace) -> int:
         conn.close()
 
 
-def _gateway(config, conn, clock):
+def _gateway(config, conn, clock, *, via_service: bool = False):
+    """A gateway for a caller.
+
+    `via_service=True` routes through §15's one process on :8002 instead of calling Ollama
+    directly, with NO fallback: a caller that silently fell back is how one queue becomes four
+    again. The SOC loop uses it; one-off commands call Ollama directly, which is honest for a
+    single foreground call and says so in `--help`.
+    """
     from security_agent.core.model.gateway import ModelGateway, OllamaBackend
 
-    backend = OllamaBackend(
-        host=config.get("model.host", default="http://127.0.0.1:11434"),
-        model=config.get("model.name", default="qwen3:8b"),
-    )
+    if via_service:
+        from security_agent.core.model.remote import RemoteGatewayBackend
+
+        backend = RemoteGatewayBackend(
+            config.get("gateway.url", default="http://127.0.0.1:8002"),
+            model=config.get("model.name", default="qwen3:8b"),
+            ollama_fallback=False,
+        )
+    else:
+        backend = OllamaBackend(
+            host=config.get("model.host", default="http://127.0.0.1:11434"),
+            model=config.get("model.name", default="qwen3:8b"),
+        )
     ledger = Ledger(conn, head_path=config.path("ledger.head_hash_file"))
     return ModelGateway(backend, ledger=ledger, clock=clock), ledger, backend
 
@@ -722,6 +738,162 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_loop(args: argparse.Namespace) -> int:
+    """§3: the SOC running continuously. §7's order puts it after the model gateway.
+
+    There was no loop. Every step was a manual CLI call, and `security-agent metrics` measured the
+    cost: cases waiting EIGHTEEN HOURS while triage itself takes 55 seconds, §17's 09:00 brief
+    unable to fire because nothing fired it, and §16's 24-hour reminder never reaching anyone.
+    """
+    from security_agent.capabilities.soc.cases.builder import CaseBuilder
+    from security_agent.capabilities.soc.loop import SocLoop
+    from security_agent.capabilities.soc.triage.pipeline import triage_case
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    # `_open_soc` builds the store, ledger, ingestor and retention from the config, exactly as
+    # `ingest` does -- the loop must run the same stages the one-off commands run, not its own
+    # reimplementation of them.
+    try:
+        conn, _events, ledger, ingestor, _retention = _open_soc(config, create=True)
+    except FileNotFoundError as exc:
+        print(f"no database at {exc}; run `security-agent ingest` once first", file=sys.stderr)
+        return 1
+
+    gateway, _ledger, backend = _gateway(config, conn, _utc_now, via_service=not args.direct_model)
+    ledger.ensure_schema()
+    builder = CaseBuilder(conn)
+    builder.ensure_schema()
+
+    if not args.direct_model and not backend.available():
+        # Said once, up front, rather than once per pass. The loop still RUNS -- ingest and detect
+        # need no model and must keep storing evidence (§15: "alerts are stored instantly, AI
+        # review falls behind").
+        print(f"the model gateway at {config.get('gateway.url', default='')} is not answering, "
+              "so triage will fail each pass until it is up. Ingest and detection do not need a "
+              "model and will keep running.", file=sys.stderr)
+        print("Start it in another terminal: security-agent gateway", file=sys.stderr)
+
+    def ingest_once() -> str:
+        results = ingestor.run_once()
+        inserted = sum(r.inserted for r in results.values())
+        malformed = sum(r.malformed for r in results.values())
+        missing = [name for name, r in results.items() if not r.exists]
+        out = f"{inserted} new event(s)"
+        if malformed:
+            # §10: "reject and count malformed lines instead of guessing."
+            out += f", {malformed} malformed (counted, not guessed)"
+        if missing:
+            # §10: silence is a coverage gap, never "0 incidents".
+            out += f", COVERAGE GAP: {', '.join(missing)} not readable"
+        return out
+
+    def detect_once() -> str:
+        from security_agent.capabilities.soc.detection.engine import DetectionEngine
+
+        engine = DetectionEngine(
+            conn, ledger, rules_dir=config.path("detection.rules_dir"), clock=_utc_now
+        )
+        engine.ensure_schema()
+        outcome = engine.run_once()
+        with store.transaction(conn):
+            cases = builder.build(now=_utc_now())
+        opened = len(getattr(cases, "opened", []) or [])
+        joined = len(getattr(cases, "joined", []) or [])
+        out = f"{outcome.new_alerts} new alert(s), {opened} case(s) opened"
+        if joined:
+            out += f", {joined} joined"
+        if outcome.baseline_gaps:
+            # §10: a gap is reported as a gap, never as "0 incidents".
+            out += f", {len(outcome.baseline_gaps)} endpoint(s) with no usable baseline"
+        return out
+
+    def triage_one(case_id: int) -> str:
+        outcome = triage_case(
+            conn=conn, gateway=gateway, case_id=int(case_id), ledger=ledger, clock=_utc_now
+        )
+        return f"case {case_id}: {outcome.verdict}"
+
+    def pending() -> list[int]:
+        return [
+            int(c["case_id"])
+            for c in builder.open_cases()
+            if c["status"] in ("new", "triaging")
+        ]
+
+    def send_brief(late: bool, gap: int | None) -> str:
+        from security_agent.capabilities.soc.notifying import daily_brief
+        from security_agent.core import notify
+
+        brief = daily_brief(conn, now=_utc_now(), late=late, gap_hours=gap)
+        text = brief.render()
+        sent = notify.send(text, title="ADS-TEK SOC daily brief")
+        ledger.append(
+            actor="core/notify", action="ntfy_brief", input="daily brief",
+            result="sent" if sent else "not sent: notifications are off or ntfy was unreachable",
+            result_kind=ResultKind.OK if sent else ResultKind.EMPTY, at=_utc_now(),
+            details={"message": text, "late": late, "gap_hours": gap},
+        )
+        return text
+
+    def remind() -> str:
+        """§16: "a case waiting > 24 h triggers a reminder, repeating. Silence never closes a
+        case." The reminder is a ledger entry and an ntfy ping; nothing closes anything."""
+        from security_agent.core import notify
+        from security_agent.ui.app import overdue_cases
+
+        overdue = list(
+            overdue_cases(conn, now=_utc_now(),
+                          hours=int(config.get("review_queue.reminder_hours", default=24)))
+        )
+        if not overdue:
+            return "nothing overdue"
+        oldest = overdue[0]
+        notify.send(
+            f"{len(overdue)} case(s) have been waiting over "
+            f"{config.get('review_queue.reminder_hours', default=24)}h. "
+            "Details on the dashboard.",
+            title="ADS-TEK SOC reminder",
+        )
+        ledger.append(
+            actor="core/notify", action="ntfy_reminder",
+            input=f"{len(overdue)} overdue", case=str(oldest["case_id"]),
+            result=f"{len(overdue)} case(s) overdue; silence never closes a case (§16)",
+            result_kind=ResultKind.OK, at=_utc_now(),
+            details={"case_ids": [int(c["case_id"]) for c in overdue]},
+        )
+        return f"{len(overdue)} case(s) overdue"
+
+    from security_agent.core import notify
+
+    loop = SocLoop(
+        ingest=ingest_once,
+        detect=detect_once,
+        triage=triage_one,
+        pending_cases=pending,
+        brief=send_brief,
+        brief_due=notify.brief_due,
+        reminders=remind,
+        interval_seconds=float(config.get("detection.interval_seconds", default=60)),
+        triage_batch=args.triage_batch,
+        on_pass=lambda result: print(result.render(), flush=True),
+    )
+    loop.install_signal_handlers()
+
+    where = "§15's gateway on " + str(config.get("gateway.url", default="")) if not args.direct_model else "Ollama directly"
+    print(f"SOC loop: every {loop.interval_seconds:.0f}s, up to {loop.triage_batch} case(s) per "
+          f"pass, model calls via {where}. Ctrl-C finishes the pass and stops.")
+    try:
+        loop.run(max_passes=args.passes)
+    finally:
+        conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="security-agent",
@@ -855,6 +1027,20 @@ def build_parser() -> argparse.ArgumentParser:
     gateway.add_argument("--host", default="127.0.0.1", help="loopback only")
     gateway.add_argument("--port", type=int, default=8002, help="§7's port for the gateway")
     gateway.set_defaults(func=_cmd_gateway)
+
+    loop = add(
+        "loop",
+        "§3: run the SOC continuously — ingest, detect, triage a bounded batch, plus §17's 09:00 "
+        "brief and §16's 24h reminders. Ctrl-C finishes the pass and stops",
+    )
+    loop.add_argument("--passes", type=int, default=None,
+                      help="stop after this many passes (default: forever)")
+    loop.add_argument("--triage-batch", type=int, default=3,
+                      help="how many cases one pass may triage (default 3)")
+    loop.add_argument("--direct-model", action="store_true",
+                      help="call Ollama directly instead of §15's gateway service. Honest for a "
+                           "one-off, but it bypasses the one priority queue")
+    loop.set_defaults(func=_cmd_loop)
 
     hunt = add(
         "hunt",
