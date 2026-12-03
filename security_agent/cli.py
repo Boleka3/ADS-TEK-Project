@@ -590,7 +590,7 @@ def _cmd_brief(args: argparse.Namespace) -> int:
             print("NTFY_TOPIC is unset, so notifications are off (§17) and nothing was sent.")
             return 0
 
-        ledger = Ledger(conn, head_path=config.path("ledger.head_path"))
+        ledger = Ledger(conn, head_path=config.path("ledger.head_hash_file"))
         sent = notify.send(text, title="ADS-TEK SOC daily brief")
         ledger.append(
             actor="core/notify",
@@ -672,6 +672,53 @@ def _cmd_baselines(args: argparse.Namespace) -> int:
                   "comparing against a number it does not trust.")
     finally:
         conn.close()
+    return 0
+
+
+def _cmd_gateway(args: argparse.Namespace) -> int:
+    """§15: serve the model gateway as ONE process on 127.0.0.1:8002, owning the priority queue.
+
+    The gateway's per-call rules were always implemented; what was missing was the process. Every
+    caller built its own `ModelGateway`, so the priority queue was per-process and ordered
+    nothing between callers -- which is the one thing §15 asks of it.
+    """
+    from security_agent.core.model.gateway import ModelGateway, OllamaBackend
+    from security_agent.core.model.service import GatewayService, run as serve_gateway
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    backend = OllamaBackend(model=config.get("model.name", default="qwen3:8b"))
+    if not backend.available():
+        print("Ollama is not answering, so the gateway would queue calls it cannot serve.",
+              file=sys.stderr)
+        print("Start Ollama first: the gateway is a queue in front of it, not a replacement.",
+              file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    journal = config.get("store.journal_mode", default="wal")
+    head = config.path("ledger.head_hash_file")
+    if not db_path.is_file():
+        print(f"no database at {db_path}: serving, but model calls will not be recorded.",
+              file=sys.stderr)
+
+    def build_gateway():
+        """Built by the WORKER thread. SQLite connections are thread-bound, so a gateway (and the
+        ledger connection inside it) made here on the main thread would raise on the first call
+        that records anything."""
+        ledger = None
+        if db_path.is_file():
+            conn = store.connect(db_path, journal_mode=journal)
+            ledger = Ledger(conn, head_path=head)
+        return ModelGateway(OllamaBackend(model=config.get("model.name", default="qwen3:8b")),
+                            ledger=ledger, clock=_utc_now)
+
+    service = GatewayService(gateway_factory=build_gateway)
+    serve_gateway(host=args.host, port=args.port, service=service)
     return 0
 
 
@@ -799,6 +846,15 @@ def build_parser() -> argparse.ArgumentParser:
     baselines.add_argument("--window-days", type=int, default=7,
                            help="how many days of benign traffic to learn from (default 7)")
     baselines.set_defaults(func=_cmd_baselines)
+
+    gateway = add(
+        "gateway",
+        "§15: serve the model gateway as one process on 127.0.0.1:8002, owning the priority "
+        "queue (honeytoken/Critical → human questions → routine triage → pentest)",
+    )
+    gateway.add_argument("--host", default="127.0.0.1", help="loopback only")
+    gateway.add_argument("--port", type=int, default=8002, help="§7's port for the gateway")
+    gateway.set_defaults(func=_cmd_gateway)
 
     hunt = add(
         "hunt",
