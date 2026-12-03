@@ -854,3 +854,133 @@ panel its two — so the aggregator has no pre-Combine consumer. Noted here rath
 **Still blocked on you, unchanged:** the purple-team run (P3's ≥80% gate), the CSIC dataset, your
 pentest scan at 32k, the embedding-function decision (which is what keeps recall lexical), the
 SAST/DAST plan, the PDPL questions, approving §18's 30 questions, and starting Combine.
+
+---
+
+## The SOC now runs as a system, not a toolkit (2026-12-03)
+
+Boleka asked what was missing for the SOC agent to be complete and working. The capabilities were
+built and tested; **the running system was not assembled.** §7 defines a six-step startup order and
+four of its six steps reported "not built yet". Three of those are now real, and `start.sh` was
+lying about two of them.
+
+### §15: the model gateway is one process now, and the queue orders something
+
+§15: *"One process … gateway on 127.0.0.1:8002, **owns the priority queue**."* Every per-call rule
+was implemented and `ModelGateway` was instantiated **inside each process** — so the queue was
+per-process and ordered nothing. A triage run and the Ask panel each built their own and both went
+straight to Ollama.
+
+`security-agent gateway` is the process. One queue, one worker, in front of the existing
+`ModelGateway` — a queue in front of it, not a second gateway, because two truncation checks would
+drift and this project has already been bitten by one rule with two implementations.
+
+**Proven on real model calls, not only in tests:** four slow triage calls queued, a CRITICAL one
+1.5s later. Mid-burst health read `{'critical': 1, 'triage': 3}` at depth 4, and CRITICAL finished
+**second of five** — it could not preempt the in-flight call, which is correct, and jumped the
+three still queued, which is the point.
+
+Two bugs that only existed once it was a service:
+
+- **SQLite connections are thread-bound.** The gateway holds a ledger, the ledger holds a
+  connection, the worker runs in its own thread — so a gateway built on the main thread raised on
+  the first recorded call. A per-process gateway never crossed threads, so nothing caught it. The
+  worker now builds its own gateway and connection in the thread that uses them, rather than
+  loosening sqlite and leaving §21's "one serialized writer" resting on a lock.
+- **The same FastAPI bug as the dashboard, for the second time.** With
+  `from __future__ import annotations`, a Pydantic model defined inside the app factory is not
+  resolvable against module globals, so FastAPI treats the body as a **query** parameter and every
+  valid POST returns 422. Now pinned by a test rather than a comment.
+
+### §3: the SOC runs continuously
+
+§3: *"the SOC runs continuously."* There was no loop — every step was a manual CLI call, and
+`security-agent metrics` had already measured the cost: cases waiting **eighteen hours** while
+triage takes 55 seconds, §17's 09:00 brief unable to fire because nothing fired it, and §16's
+24-hour reminder never reaching anyone.
+
+`security-agent loop` is one pass of ingest → detect → triage a bounded batch, then the
+clock-driven work, forever. Each stage is independent: a parse error in one log must not stop
+detection on the other, and a model that is down must not stop ingest — ingest and detect store
+evidence and need no model at all. The triage batch is **bounded**, because a backlog of two
+hundred cases must not mean one pass that runs four hours; the remainder is reported as "N still
+waiting for AI review". Ctrl-C **finishes** the pass rather than killing it, so the ledger never
+holds a `triage_started` with no outcome.
+
+It goes through §15's gateway with **no fallback**: a loop that quietly bypassed the one queue
+would be four queues again the moment anything else ran.
+
+Live, on the real lab:
+
+```text
+pass 1 · ingest: 0 new event(s) · detect: 0 new alert(s), 0 case(s) opened
+       · triage: 1 case(s): case 3: needs_human · reminders: 4 case(s) overdue · brief: not due
+```
+
+**§16's reminder fired for the first time in this project's history** — four cases overdue,
+recorded with *"silence never closes a case (§16)"*. That pass's triage put **eight model calls
+through §15's one queue**: served 8, failed 0.
+
+### §23: levels 2 and 3 were empty directories
+
+`tests/component/` and `tests/staging/` held a `.gitkeep` and nothing else, so `pytest -m
+component` and `pytest -m staging` collected **zero** tests and all 941 were level 1 — while §23
+and CLAUDE.md both name the five markers.
+
+| level | tests | what it needs |
+|---|---|---|
+| 1 unit | **941** | nothing |
+| 2 component | **11** | the real model, no Docker |
+| 3 staging | **8** | the live lab |
+
+Level 2 asserts **integrity and never accuracy**: a test asserting "the verdict is escalate" would
+assert what an 8B model happens to do today, failing on a better model and passing on a lucky one.
+Level 3 is the only thing that can prove several §24 P0 gate clauses, because they are statements
+about the running lab — one attack in **both** logs under one request id, a POST JSON body in the
+audit log, port 3000 unreachable, a planted password in **no** column of `soc.db`.
+
+I doubted the level-3 timings (8 tests in 1.5s looked like tests that pass without doing the work)
+and measured instead of assuming: `ingest` really is 0.13s here and a local WAF call 0.02s, and the
+store holds the probes under one request id per pair across both datasets with 65 alerts on them.
+
+Both levels run from `ci.sh` now, so they are part of the suite rather than something I remember.
+
+### §7's startup order, as it actually reports now
+
+```text
+Ollama (qwen3:8b @ 32768)          OK
+Chroma recall index :8001          not built — the one genuinely missing service
+staging lab (Juice Shop + CRS)     OK
+model gateway :8002                OK  (queue 0, served 0)
+SOC loop                           OK  a SOC loop is running
+dashboard :8010                    OK  serving on 127.0.0.1:8010
+```
+
+`start.sh` used to call the dashboard and the gateway "not built yet". Those two false negatives
+are how I came to believe more of §7 was missing than really was — and how the loop's absence
+stayed invisible beside them. All three now **check** and name the command that starts one that is
+down. The script starts none of them: a long-running process launched by a setup script has no
+terminal to print to and no obvious way to stop.
+
+### What is left for the SOC to be complete
+
+**Mine, and nothing is blocking it:** nothing. Every unblocked item I can find in §24 P0–P4 is
+built, tested and verified on real output.
+
+**Yours:**
+
+| | blocks |
+|---|---|
+| the **purple-team run** | P3's ≥80% gate — the last unproven gate. Blocked by CLAUDE.md's `agent_memory/` rule, not by code |
+| the **CSIC dataset** (mirror + licence) | P0 clauses 1–2, half of P1's bar. You said these are downloading |
+| your **pentest scan at 32k** | §24 requires that *you* re-run it |
+| the **embedding function** | Chroma on :8001, and it is why recall is lexical |
+| the **PDPL questions** | P4's remaining clause |
+| approving **§18's 30 questions** + the accuracy bar | P2's gate being *called* met; the baseline is 77% on both graders |
+| should `check_language` forbid "did not succeed" / "not vulnerable"? | the 3 remaining `cannot_say` misses |
+
+**And one limit that is not missing code:** the unsure rate is **100% — 14 of 14 verdicts were
+`needs_human`**. Triage is safe and not yet useful. That is the 8B model, diagnosed in
+P2-INJECTION-RESULT.md, and §15's gateway is the one place to change it.
+
+**New `# TEMPORARY:` items:** none.
