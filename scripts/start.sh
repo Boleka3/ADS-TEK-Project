@@ -113,18 +113,47 @@ else
 fi
 
 # --- 4-6. the rest of §7's order --------------------------------------------------------------
+#
+# These three are SERVICES: this script CHECKS them and tells you how to start one that is down.
+# It does not start them itself, because a long-running process started by a setup script has no
+# terminal to print to and no obvious way to stop — and the SOC loop in particular should be
+# somewhere you can watch it and press Ctrl-C.
 step "model gateway (127.0.0.1:8002)"
-skip "not built yet — the gateway lands in P2. Nothing started."
+health="$(curl -fsS -m 5 http://127.0.0.1:8002/health 2>/dev/null || true)"
+if [[ -n "$health" ]]; then
+    # Pulled out with sed rather than a Python one-liner: this script must work before the venv
+    # is usable, and the numbers are the only part worth reading here.
+    depth="$(printf '%s' "$health" | sed -n 's/.*"queue_depth": *\([0-9]*\).*/\1/p')"
+    served="$(printf '%s' "$health" | sed -n 's/.*"served": *\([0-9]*\).*/\1/p')"
+    ok "the gateway is up (queue ${depth:-?}, served ${served:-?})"
+else
+    warn "not running. §15 wants ONE process owning the priority queue; without it every caller"
+    printf '            builds its own and the queue orders nothing. Start it with:\n'
+    printf '              security-agent gateway\n'
+fi
 
 step "SOC loop"
-skip "not built yet — detection lands in P1. Ingest runs on demand: security-agent ingest"
+if pgrep -f "security_agent.* loop" >/dev/null 2>&1; then
+    ok "a SOC loop is running"
+else
+    warn "not running. §3: \"the SOC runs continuously\". Without it nothing ingests, detects or"
+    printf '            triages on its own, §17'"'"'s 09:00 brief cannot fire and §16'"'"'s 24h reminders\n'
+    printf '            never reach anyone. Start it with:\n'
+    printf '              security-agent loop\n'
+fi
 
 step "dashboard (127.0.0.1:8010)"
-skip "not built yet — the dashboard lands in P2. Nothing started."
+if curl -fsS -m 5 -o /dev/null http://127.0.0.1:8010/login 2>/dev/null; then
+    ok "the dashboard is serving on 127.0.0.1:8010"
+else
+    warn "not running. Start it with:"
+    printf '              SECURITY_AGENT_UI_PASSWORD=<sha256 of your password> security-agent dashboard\n'
+fi
 
 printf '\n'
 if [[ "$failures" -eq 0 ]]; then
-    echo "start: all available steps OK. Pending steps are named above and were NOT started."
+    echo "start: every checked step is OK. Any service reported as not running is named above"
+    echo "       with the command that starts it — this script starts no long-running process."
     exit 0
 fi
 echo "start: $failures step(s) FAILED (see above)." >&2
