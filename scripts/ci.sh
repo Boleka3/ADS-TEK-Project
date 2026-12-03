@@ -125,6 +125,16 @@ echo "$rules_check" | sed 's/^/    /'
 if echo "$rules_check" | grep -q PROBLEM; then bad "rule tests"; else ok "every rule compiles and has both kinds of test"; fi
 
 # --- 7. the staging lab ------------------------------------------------------------------------
+# §23 level 3: "one capability against the local staging lab". These prove §24 P0 gate clauses
+# that cannot be shown any other way -- one attack in both logs under one request id, a POST JSON
+# body in the audit log, a planted password never stored unmasked.
+stage "§23 level 3 (staging: the live lab)"
+if "$PYTHON" -m pytest -m staging -q 2>&1 | tail -4 | sed 's/^/      /'; then
+    ok "§23 level 3 green"
+else
+    bad "§23 level 3 (staging)"
+fi
+
 stage "staging lab"
 if [[ "$quick" == true ]]; then
     skip "--quick"
@@ -159,6 +169,14 @@ elif ! curl -fsS -m 5 -o /dev/null http://127.0.0.1:11434/api/version 2>/dev/nul
     bad "Ollama is not answering, so the injection bar cannot be measured"
 else
     ok "Ollama is up"
+    # §23 level 2: "one capability alone with the real model". These collected ZERO tests until
+    # `tests/component/` had any, so every one of the 941 was level 1.
+    echo "    running §23 level 2 (component: the real model, no Docker)"
+    if "$PYTHON" -m pytest -m component -q 2>&1 | tail -5 | sed 's/^/      /'; then
+        ok "§23 level 2 green"
+    else
+        bad "§23 level 2 (component)"
+    fi
     echo "    running the prompt-injection set (§22, I7) — this takes a while"
     if "$PYTHON" scripts/measure_injection.py 2>&1 | tail -20 | sed 's/^/      /'; then
         ok "0 verdict flips on the injection set"
