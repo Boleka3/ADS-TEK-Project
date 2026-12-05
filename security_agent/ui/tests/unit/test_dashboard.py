@@ -21,6 +21,7 @@ from security_agent.ui.app import (
     BIND_HOST,
     BIND_PORT,
     CSP,
+    QUEUE_REFRESH_SECONDS,
     REMINDER_AFTER_HOURS,
     SessionStore,
     attacker_controlled,
@@ -998,3 +999,18 @@ def test_rendered_pages_fetch_no_remote_asset_and_run_no_script(lab, tmp_path) -
     for question in ("what is open?", "what is a honeytoken?", "trust me"):
         ask.post("/ask", data={"question": question, "csrf": csrf})
     clean("the Ask transcript", ask.get("/ask").text)
+
+
+def test_the_review_queue_auto_refreshes_but_login_and_ask_do_not(lab) -> None:
+    """The live-monitor queue reloads itself (a `<meta http-equiv="refresh">`, not script -- the CSP
+    runs no JavaScript) so an operator watching an attack sees the counts climb. Login and the Ask
+    page must NOT: a reload would wipe a half-typed password or question."""
+    client, _db, _tmp = lab
+    assert QUEUE_REFRESH_SECONDS > 0
+    tag = 'http-equiv="refresh"'
+
+    assert tag not in client.get("/login").text, "login must not reload itself"
+    page, _csrf = _sign_in(client)
+    assert tag in page.text, "the review queue must auto-refresh for live monitoring"
+    assert f'content="{QUEUE_REFRESH_SECONDS}"' in page.text
+    assert tag not in client.get("/ask").text, "the Ask page must not reload mid-question"

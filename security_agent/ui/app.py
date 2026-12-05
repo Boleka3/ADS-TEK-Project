@@ -51,6 +51,12 @@ BIND_PORT = 8010
 #: §16: a case waiting longer than this triggers a repeating reminder.
 REMINDER_AFTER_HOURS = 24
 
+#: The live-monitor review queue reloads itself this often so an operator watching an attack sees
+#: alert counts climb without a manual refresh. It is a `<meta http-equiv="refresh">`, NOT script:
+#: the CSP is `default-src 'none'` and would run no JavaScript. Only the queue auto-refreshes --
+#: login and the Ask page must not, or a reload would wipe a half-typed password or question.
+QUEUE_REFRESH_SECONDS = 10
+
 #: The environment variable holding the dashboard password hash. Secrets come from the
 #: environment only (CLAUDE.md); there is no default and no fallback account.
 PASSWORD_ENV = "SECURITY_AGENT_UI_PASSWORD"
@@ -543,7 +549,9 @@ def build_app(
             ).fetchall()
             body = [
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
-                '<small>read-only questions about what it has stored (§18)</small></p>',
+                '<small>read-only questions about what it has stored (§18)</small>'
+                f'<small class="meta" style="margin-left:.6rem">· live — this page reloads '
+                f'every {QUEUE_REFRESH_SECONDS}s</small></p>',
                 _queue_table(conn, rows, overdue, session),
             ]
             if overdue:
@@ -552,7 +560,7 @@ def build_app(
                     f'<p class="warn">{len(overdue)} case(s) have been waiting over '
                     f"{REMINDER_AFTER_HOURS} h. Silence never closes a case.</p>",
                 )
-            return _page("Review queue", "".join(body))
+            return _page("Review queue", "".join(body), refresh_seconds=QUEUE_REFRESH_SECONDS)
         finally:
             conn.close()
 
@@ -874,8 +882,12 @@ def _action_form(case_id: int, session: Session) -> str:
     )
 
 
-def _page(title: str, body: str) -> str:
+def _page(title: str, body: str, *, refresh_seconds: int | None = None) -> str:
     """The page chrome and the one stylesheet (§16/B10 dashboard; §18 Ask panel).
+
+    ``refresh_seconds`` adds a ``<meta http-equiv="refresh">`` so a page reloads itself. Only the
+    review queue passes it (live monitoring); login and Ask do not, since a reload mid-typing would
+    discard the field. It is a meta refresh, not script -- the CSP would run no JavaScript.
 
     DARK CONSOLE THEME (2026-12-05), restyled to match ``docs/purple-team-console.html``. This is a
     PRESENTATION change only -- every route, field name, action, security header and escaping path
@@ -895,7 +907,9 @@ def _page(title: str, body: str) -> str:
     return (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        f"<title>{esc(title)} — ADS-TEK Security Agent</title>"
+        + (f"<meta http-equiv=\"refresh\" content=\"{int(refresh_seconds)}\">"
+           if refresh_seconds else "")
+        + f"<title>{esc(title)} — ADS-TEK Security Agent</title>"
         "<style>"
         ":root{--bg:#0b0f16;--panel:#131a25;--panel2:#0e141e;--line:#1f2a3a;--ink:#e8edf4;"
         "--dim:#95a3ba;--faint:#5d6b82;--accent:#6ea8fe;--good:#39c07d;--warn:#f0b24a;--bad:#f06a74;"
