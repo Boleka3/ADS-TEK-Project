@@ -26,7 +26,7 @@ import hmac
 import os
 import secrets
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Any, Callable
@@ -38,6 +38,10 @@ from urllib.parse import parse_qsl
 # FastAPI treated `request` as a QUERY PARAMETER -- every page answered 422 "field required".
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+
+# Starlette ships with FastAPI, so this adds no dependency the spec does not already list (§20).
+# It is how a blocking call is kept off the event loop -- see `ask_do` for why that matters here.
+from starlette.concurrency import run_in_threadpool
 
 #: §7: the Security Agent's dashboard port during the build. 8000 is the pentest dashboard's until
 #: Combine, and taking it now would collide with code we must not touch.
@@ -61,8 +65,9 @@ CSP = (
     "frame-ancestors 'none'"
 )
 
-#: Hosts the dashboard will answer to. A request with any other Host header is refused, which is
-#: what stops a page on the internet from driving this one through the browser (DNS rebinding).
+#: Hosts the dashboard will answer to on its default port. A request with any other Host header is
+#: refused, which is what stops a page on the internet from driving this one through the browser
+#: (DNS rebinding).
 ALLOWED_HOSTS = frozenset(
     {
         f"{BIND_HOST}:{BIND_PORT}",
@@ -71,6 +76,27 @@ ALLOWED_HOSTS = frozenset(
         "localhost",
     }
 )
+
+#: The port actually bound, which `run()` sets. `--port` was BROKEN before this existed: the CLI
+#: accepted the flag, printed the port, bound to it -- and then every single request was refused
+#: with 421, because the Host header carried the real port and `ALLOWED_HOSTS` only ever contained
+#: 8010. Found on 2026-12-05 trying to start a second dashboard to verify the Ask panel against.
+#:
+#: The protection is unchanged in substance: only loopback NAMES are ever allowed, and only with
+#: the port this process is actually listening on. A rebinding page resolves an attacker-controlled
+#: name, which is still refused whatever the port.
+_bound_port: int = BIND_PORT
+
+
+def allowed_hosts_for(port: int) -> frozenset[str]:
+    """The acceptable Host headers for a dashboard listening on ``port``."""
+    return frozenset({
+        f"{BIND_HOST}:{port}",
+        f"localhost:{port}",
+        f"[::1]:{port}",
+        BIND_HOST,
+        "localhost",
+    })
 
 #: §16's review-queue actions. Each records a decision and executes nothing.
 ACTIONS = (
@@ -107,6 +133,12 @@ async def read_form(request: "Request") -> dict[str, str]:
     return {key: value for key, value in parse_qsl(body, keep_blank_values=True)}
 
 
+#: How many turns of the Ask conversation a session keeps. The panel only ever uses the last few
+#: to resolve a follow-up (`ask.HISTORY_TURNS`); this larger number is what the person sees
+#: scrolled back on the page.
+ASK_HISTORY_MAX = 40
+
+
 def esc(value: Any) -> str:
     """HTML-escape anything bound for the page.
 
@@ -133,6 +165,20 @@ class Session:
     user: str
     csrf: str
     created_at: str
+    #: The Ask panel's conversation, oldest first (§18 "a chat panel"; amendment 2026-12-05).
+    #: Server-side on purpose. The transcript holds answer text, which quotes stored log content
+    #: and is therefore attacker-controlled (B10); keeping it in a hidden form field would hand
+    #: that text back to the browser to resubmit, and a tampered transcript would then steer the
+    #: next search. In the session it is ours, and it dies with the login.
+    #:
+    #: Capped at ASK_HISTORY_MAX by `remember`: a conversation that grows without limit is a slow
+    #: memory leak in a process that is meant to run for weeks.
+    chat: list[Any] = field(default_factory=list)
+
+    def remember(self, answer: Any) -> None:
+        self.chat.append(answer)
+        if len(self.chat) > ASK_HISTORY_MAX:
+            del self.chat[: len(self.chat) - ASK_HISTORY_MAX]
 
 
 class SessionStore:
@@ -169,10 +215,16 @@ def check_csrf(session: Session, submitted: str | None) -> bool:
     return hmac.compare_digest(session.csrf, str(submitted))
 
 
-def host_allowed(host_header: str | None) -> bool:
+def host_allowed(host_header: str | None, *, port: int | None = None) -> bool:
+    """Whether to answer a request carrying this Host header.
+
+    ``port`` defaults to the port this process bound (``_bound_port``), so a dashboard started
+    with ``--port`` accepts its own address and nothing else new.
+    """
     if not host_header:
         return False
-    return str(host_header).split(",")[0].strip().lower() in ALLOWED_HOSTS
+    allowed = allowed_hosts_for(port if port is not None else _bound_port)
+    return str(host_header).split(",")[0].strip().lower() in allowed
 
 
 def password_matches(submitted: str) -> bool:
@@ -244,6 +296,7 @@ def _apply_effect(
     user: str,
     at: str,
     question: str | None,
+    allowed_targets: Any = None,
 ) -> Applied:
     """§16's "Effect" column, carried out.
 
@@ -319,7 +372,12 @@ def _apply_effect(
 
         try:
             task_id, plan = approve_verification(
-                conn, TaskQueue(conn), case_id=case_id, approved_by=user, at=at
+                conn,
+                # §19's declared staging list, from `handoff.allowed_targets`. None means the
+                # restrictive default in `tasks.py`, so a caller that does not pass it cannot
+                # widen what may be attacked.
+                TaskQueue(conn, allowed_targets=allowed_targets),
+                case_id=case_id, approved_by=user, at=at
             )
         except NotVerifiable as exc:
             # Not an error: most findings cannot be settled by a reproduction, and saying which
@@ -406,11 +464,19 @@ def build_app(
     ledger_factory: Callable[[sqlite3.Connection], Any],
     clock: Callable[[], str],
     sessions: SessionStore | None = None,
+    ask_panel_factory: Callable[[sqlite3.Connection, Any], Any] | None = None,
+    allowed_targets: Any = None,
 ):
     """The FastAPI app.
 
     Handlers use :func:`read_form`, not FastAPI's `Form(...)` nor Starlette's
     `request.form()`: both need `python-multipart`, which the spec does not list.
+
+    ``ask_panel_factory`` is §18's Ask panel, wired to the page. It is a seam, not a default:
+    ``run`` passes the real one (routed through §15's gateway on :8002); a test passes a fake so
+    the route can be exercised without a model. It returns an object with an ``ask(question)``
+    method, or ``None`` when the model is unreachable -- which the page reports honestly rather
+    than pretending an empty answer is "no record" (CLAUDE.md).
     """
     store_sessions = sessions or SessionStore()
     app = FastAPI(title="ADS-TEK Security Agent", docs_url=None, redoc_url=None)
@@ -475,7 +541,11 @@ def build_app(
                 "SELECT * FROM cases WHERE status != 'closed' ORDER BY priority, case_id DESC "
                 "LIMIT 100"
             ).fetchall()
-            body = [_queue_table(conn, rows, overdue, session)]
+            body = [
+                '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
+                '<small>read-only questions about what it has stored (§18)</small></p>',
+                _queue_table(conn, rows, overdue, session),
+            ]
             if overdue:
                 body.insert(
                     0,
@@ -520,7 +590,8 @@ def build_app(
             # A refusal is now recorded as a refusal, so the attempt is still in the record -- a
             # human pressing a button and being turned down is exactly the sort of thing the
             # ledger is for.
-            applied = _apply_effect(conn, action=action, case_id=case_id, user=session.user,
+            applied = _apply_effect(conn, allowed_targets=allowed_targets,
+                                    action=action, case_id=case_id, user=session.user,
                                     at=clock(), question=reason or None)
             record_decision(
                 ledger,
@@ -542,7 +613,227 @@ def build_app(
         finally:
             conn.close()
 
+    @app.get("/ask", response_class=HTMLResponse)
+    async def ask_form(request: Request):
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        return _page("Ask the agent", _ask_chat(session))
+
+    @app.post("/ask/clear", response_class=HTMLResponse)
+    async def ask_clear(request: Request):
+        """Start a fresh conversation. Clears only this session's transcript -- the ledger keeps
+        every Q&A regardless (§18), so clearing the screen is not erasing the record."""
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        form = await read_form(request)
+        if not check_csrf(session, str(form.get("csrf") or "")):
+            return HTMLResponse("bad csrf token", status_code=403)
+        session.chat.clear()
+        return RedirectResponse("/ask", status_code=303)
+
+    @app.post("/ask", response_class=HTMLResponse)
+    async def ask_do(request: Request):
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        form = await read_form(request)
+        if not check_csrf(session, str(form.get("csrf") or "")):
+            return HTMLResponse("bad csrf token", status_code=403)
+
+        question = str(form.get("question") or "").strip()
+        if not question:
+            return HTMLResponse(
+                _page("Ask the agent",
+                      '<p class="bad">Ask a question first.</p>' + _ask_chat(session)),
+                status_code=400,
+            )
+
+        # §18: the panel is READ-ONLY. It cannot start a scan, block anything or write memory --
+        # that is enforced in the panel (a writing tool is refused on registration), not here, so
+        # this route cannot widen it. It only reads what the agent has already stored.
+        if ask_panel_factory is None:
+            return HTMLResponse(
+                _page("Ask the agent",
+                      '<p class="warn">The Ask panel is not configured on this server.</p>'
+                      + _ask_chat(session, question)),
+                status_code=503,
+            )
+
+        # Run the panel in a WORKER THREAD, with its own connection.
+        #
+        # `panel.ask` is synchronous and takes tens of seconds: a ReAct loop of model calls plus
+        # the final answer. Awaiting it inline blocked the event loop, so for as long as one
+        # question was being answered the WHOLE dashboard was frozen -- the review queue would not
+        # load, a case could not be approved, and the operator had no way to tell the agent had
+        # not crashed. Starlette's threadpool is already there and needs no new dependency.
+        #
+        # The connection is opened INSIDE the thread because sqlite3 connections are bound to the
+        # thread that created them by default, and the alternative (check_same_thread=False) would
+        # share one connection across threads with no locking of our own.
+        def answer_in_thread() -> Any:
+            conn = conn_factory()
+            try:
+                ledger = ledger_factory(conn)
+                panel = ask_panel_factory(conn, ledger)
+                if panel is None:
+                    return None
+                return panel.ask(question, history=list(session.chat))
+            finally:
+                conn.close()
+
+        answer = await run_in_threadpool(answer_in_thread)
+        if answer is None:
+            # The model is unreachable. "Could not ask" is not "asked and found nothing":
+            # saying which is the honest answer (CLAUDE.md), and §7 says where to start it.
+            return HTMLResponse(
+                _page("Ask the agent",
+                      '<p class="warn">The model is unreachable, so no question can be '
+                      'answered right now. Start the gateway (<code>security-agent gateway</code>) '
+                      'and Ollama, then ask again. Nothing was searched — this is not a '
+                      '"no record" answer.</p>' + _ask_chat(session, question)),
+                status_code=503,
+            )
+        session.remember(answer)
+        return _page("Ask the agent", _ask_chat(session))
+
     return app
+
+
+def _ask_chat(session: Session, draft: str = "") -> str:
+    """The whole conversation, then the box (§18 "a chat panel"; amendment 2026-12-05).
+
+    This replaced a one-shot form that showed exactly one question and one answer and then forgot
+    both. The transcript is the visible half of the change; the half that makes follow-ups work is
+    that `session.chat` is also what the panel is given as history.
+    """
+    # NEWEST FIRST in the markup, oldest first on screen. The container is `flex-direction:
+    # column-reverse`, which flips the visual order back AND pins the scroll position to the
+    # newest turn -- so the latest answer is visible without scrolling and without a line of
+    # JavaScript, which the page's CSP would not run anyway.
+    turns = "".join(_ask_turn(a) for a in reversed(session.chat))
+    if not turns:
+        turns = (
+            '<div class="ans"><div class="atag">Nothing asked yet</div>'
+            '<div class="atext">Ask in your own words. Follow-ups work — once something has been '
+            'answered you can say "and that address?" and it will be read against what you just '
+            'asked.</div></div>'
+        )
+    clear = ""
+    if session.chat:
+        # Clearing is about this screen, not about the record: §18 sends every Q&A to the ledger
+        # and nothing here removes it. Said explicitly, because "clear" usually means "delete".
+        clear = (
+            '<form method="post" action="/ask/clear" class="inline">'
+            f'<input type="hidden" name="csrf" value="{esc(session.csrf)}">'
+            '<button type="submit" class="quiet" title="Clears this screen only. Every question '
+            'and answer stays in the ledger.">Start a new conversation</button>'
+            '</form>'
+        )
+    return (
+        '<p class="hint">Read-only. The agent searches what it has stored, cites the record '
+        'behind every claim, and never calls anything safe — a search says what we <em>have</em>, '
+        'not that the world is clear. Any action it suggests is a recommendation; nothing is '
+        'carried out.</p>'
+        f'<div class="chat">{turns}</div>'
+        '<form method="post" action="/ask">'
+        f'<input type="hidden" name="csrf" value="{esc(session.csrf)}">'
+        f'<textarea name="question" rows="3" autofocus '
+        f'placeholder="Ask anything about what the agent has stored — or just say hello.">'
+        f'{esc(draft)}</textarea>'
+        '<div><button type="submit">Send</button> '
+        f'{clear} '
+        '<a class="nav" href="/">← review queue</a></div>'
+        '</form>'
+    )
+
+
+def _ask_turn(answer: Any) -> str:
+    """One turn of the conversation: what was asked, and what came back.
+
+    EVERYTHING here goes inside ONE `div.turn`. That is load-bearing, not tidiness: `.chat` is
+    `flex-direction: column-reverse`, which reverses its DIRECT CHILDREN. Returning the question,
+    the rewrite note and the answer as three siblings therefore flipped them individually, and
+    each turn rendered **answer first, question last** -- the reply above the question that
+    prompted it. Checking the order of the question lines alone did not catch it, because the
+    questions were in the right order relative to each other.
+    """
+    out = [f'<div class="asked"><span class="qlabel">Q</span> {esc(answer.question)}</div>']
+
+    # A rewritten follow-up is SHOWN, never silently substituted. The person asked "and that one?"
+    # and the agent searched something else; if that is not on screen there is no way to tell a
+    # good answer to the wrong question from a good answer to theirs.
+    standalone = getattr(answer, "standalone_question", None)
+    if standalone:
+        out.append(
+            '<div class="rewritten"><span class="k">read as</span> '
+            f'{esc(standalone)}</div>'
+        )
+
+    if getattr(answer, "rejected", None):
+        # A refusal is the integrity guard working, not a failure to hide. §18 rejects an answer
+        # that cites a record which does not exist, or that claims safety from an absence; showing
+        # WHY it was refused is more useful to a person than a blank.
+        out.append(
+            '<div class="ans refused"><div class="atag">Refused — the answer did not pass the '
+            'integrity check</div>'
+            f'<p>{esc(answer.rejected)}</p></div>'
+        )
+        return '<div class="turn">' + "".join(out) + "</div>"
+
+    # A chat turn searched nothing, so it is labelled as what it is. Without this label a friendly
+    # reply with no citations is indistinguishable, on screen, from a records answer that found
+    # nothing worth citing -- and those two mean opposite things.
+    if not getattr(answer, "from_records", True):
+        # A general-knowledge reply gets a louder label than a greeting does, because it is the one
+        # chat reply a model WROTE (§18 amendment 2). "Nothing was searched" undersells that: it
+        # reads as "we had nothing to look up", when what a reader needs to know is that an 8B
+        # model wrote this from its own training and no part of it was checked against anything.
+        if getattr(answer, "kind", "") == "general":
+            tag = ("Not from the records — general knowledge, written by the model. Nothing was "
+                   "searched and none of it is verified")
+        else:
+            tag = "Not from the records — nothing was searched to answer this"
+        out.append(
+            f'<div class="ans chatty"><div class="atag">{esc(tag)}</div>'
+            f'<div class="atext">{esc(answer.text)}</div></div>'
+        )
+        return '<div class="turn">' + "".join(out) + "</div>"
+
+    body = [f'<div class="atag">Answer</div><div class="atext">{esc(answer.text)}</div>']
+
+    resolved = list(getattr(answer, "resolved_ids", []) or [])
+    if resolved:
+        chips = " ".join(f'<code class="cite">{esc(i)}</code>' for i in resolved[:12])
+        body.append(f'<div class="cites"><span class="k">cited records</span> {chips}</div>')
+
+    if getattr(answer, "tools_all_failed", False):
+        body.append('<p class="warn">Every lookup failed, so the agent could not look at the '
+                    'records at all — this is "could not look", not "looked and found nothing".</p>')
+    elif getattr(answer, "no_record", False):
+        body.append('<p class="hint">The agent found no matching record. That is a statement '
+                    'about what is stored, not that the network is safe.</p>')
+
+    searches = getattr(answer, "searches_run", 0)
+    if searches:
+        body.append(f'<div class="meta">searched the records {esc(searches)} time(s) before '
+                    'answering</div>')
+
+    for proposal in getattr(answer, "proposals", []) or []:
+        pd = proposal.as_dict() if hasattr(proposal, "as_dict") else {}
+        body.append(
+            '<div class="prop"><span class="ptag">recommended · not executed</span> '
+            f'<b>{esc(pd.get("action", ""))}</b>'
+            + (f' — {esc(pd.get("why", ""))}' if pd.get("why") else "")
+            + '</div>'
+        )
+
+    out.append('<div class="ans">' + "".join(body) + '</div>')
+    # No form here any more: `_ask_chat` renders the box ONCE below the whole transcript. The
+    # previous version appended a fresh form after every answer, which is why the page could only
+    # ever show one turn.
+    return '<div class="turn">' + "".join(out) + "</div>"
 
 
 def _queue_table(conn, rows, overdue, session: Session) -> str:
@@ -584,22 +875,124 @@ def _action_form(case_id: int, session: Session) -> str:
 
 
 def _page(title: str, body: str) -> str:
+    """The page chrome and the one stylesheet (§16/B10 dashboard; §18 Ask panel).
+
+    DARK CONSOLE THEME (2026-12-05), restyled to match ``docs/purple-team-console.html``. This is a
+    PRESENTATION change only -- every route, field name, action, security header and escaping path
+    is untouched, so §16's safeguards and the review-queue behaviour are identical.
+
+    Two hard constraints shape the CSS, both from the Content-Security-Policy above:
+
+    - ``default-src 'none'`` means ``img-src``, ``font-src`` and ``script-src`` all fall back to
+      none. So the stylesheet uses NO ``<script>``, NO ``<link>``/``@import``, and NO ``url(...)``
+      (not even a data-URI): any of those would be blocked, and a script would be the very XSS §16
+      exists to prevent. Everything is system fonts, inline CSS and one inline SVG. A unit test
+      pins this.
+    - Red is reserved for attacker-written text (the footer promises it). Severity and status are
+      left in the plain ink colour so the one thing in red on the page is the value the visitor
+      chose -- the ``.attacker`` span.
+    """
     return (
-        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
         f"<title>{esc(title)} — ADS-TEK Security Agent</title>"
         "<style>"
-        "body{font:14px/1.5 -apple-system,system-ui,sans-serif;margin:2rem;max-width:1100px}"
-        "table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:.4rem;"
-        "text-align:left;vertical-align:top}th{background:#f5f5f5}"
-        ".attacker{background:#fff4f4;border-bottom:1px dotted #c00;font-family:ui-monospace,"
-        "monospace}.none{color:#999}.warn{background:#fff8e1;padding:.6rem;border-left:3px solid "
-        "#e6a700}.bad{color:#c00}.late{background:#fffaf0}"
-        "input,select{margin:0 .2rem}"
-        "</style></head><body>"
-        f"<h1>{esc(title)}</h1>{body}"
-        "<p><small>Recommend-only: every action here is recorded for a person to carry out. "
-        "Values marked in red were written by the visitor and are data, not instructions.</small>"
-        "</p></body></html>"
+        ":root{--bg:#0b0f16;--panel:#131a25;--panel2:#0e141e;--line:#1f2a3a;--ink:#e8edf4;"
+        "--dim:#95a3ba;--faint:#5d6b82;--accent:#6ea8fe;--good:#39c07d;--warn:#f0b24a;--bad:#f06a74;"
+        "--sans:-apple-system,system-ui,'Segoe UI',Roboto,sans-serif;"
+        "--mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;color-scheme:dark}"
+        "*{box-sizing:border-box}html,body{margin:0}"
+        "body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14.5px;"
+        "line-height:1.5;padding:22px 16px 48px;-webkit-font-smoothing:antialiased}"
+        ".wrap{max-width:1140px;margin:0 auto}"
+        "h1{font-size:19px;font-weight:600;letter-spacing:.2px;margin:0}"
+        "a{color:var(--accent)}"
+        "code{font-family:var(--mono);font-size:.86em;background:#0a1019;border:1px solid var(--line);"
+        "border-radius:4px;padding:.06em .36em;color:#c6d3e6}"
+        # header chrome
+        "header{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:18px}"
+        ".mark{width:40px;height:40px;border-radius:10px;flex:none;display:grid;place-items:center;"
+        "background:#0f1a2b;border:1px solid var(--line)}.mark svg{width:22px;height:22px}"
+        ".sub{color:var(--dim);font-size:12.5px;margin-top:3px}.grow{flex:1}"
+        ".asof{font-family:var(--mono);font-size:11px;color:var(--faint);text-align:right;line-height:1.6}"
+        # tables
+        "table{border-collapse:collapse;width:100%;font-size:13px;background:var(--panel);"
+        "border:1px solid var(--line);border-radius:12px;overflow:hidden}"
+        "th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #16202e;vertical-align:top}"
+        "th{color:var(--faint);font-weight:600;font-size:11px;text-transform:uppercase;"
+        "letter-spacing:.4px;background:var(--panel2)}tr:last-child td{border-bottom:0}"
+        ".late{background:#1a150a}"
+        # attacker-controlled text: unmistakable red, mono, dotted underline -- the footer's promise.
+        ".attacker{color:var(--bad);background:#1a0d0f;border-bottom:1px dotted var(--bad);"
+        "border-radius:3px;padding:0 .2em;font-family:var(--mono)}.none{color:var(--faint)}"
+        # notices
+        ".warn{background:#1a150a;border-left:3px solid var(--warn);color:#f3d9a6;"
+        "padding:.6rem .8rem;border-radius:0 8px 8px 0}.bad{color:var(--bad)}"
+        ".hint{color:var(--dim);background:var(--panel2);border:1px solid var(--line);"
+        "padding:.6rem .8rem;border-radius:8px}"
+        ".nav{margin-left:.6rem;color:var(--accent);text-decoration:none}.nav:hover{text-decoration:underline}"
+        # form controls
+        "input,select,textarea{font:14px/1.5 var(--sans);background:var(--panel2);color:var(--ink);"
+        "border:1px solid var(--line);border-radius:7px;padding:.45rem .6rem;margin:0 .2rem}"
+        "input::placeholder,textarea::placeholder{color:var(--faint)}"
+        "input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:1px}"
+        "textarea{width:100%;box-sizing:border-box;margin:.4rem 0;resize:vertical}"
+        "button{cursor:pointer;font:600 13px var(--sans);padding:.45rem .9rem;border-radius:7px;"
+        "border:1px solid var(--line);background:var(--panel2);color:var(--ink)}"
+        "button:hover{border-color:var(--accent);color:var(--accent)}"
+        "button.quiet{color:var(--dim);font-weight:400}form.inline{display:inline;margin:0}"
+        # ask: the question bubble
+        ".asked{background:var(--panel2);border:1px solid var(--line);padding:.6rem .8rem;"
+        "border-radius:8px;margin:1rem 0 .4rem}"
+        ".qlabel{font-weight:700;color:var(--accent);margin-right:.4rem}"
+        # ask: the answer card
+        ".ans{border:1px solid var(--line);background:var(--panel);border-radius:10px;"
+        "padding:.9rem 1rem;margin:.2rem 0 1rem}.ans.refused{border-color:#f06a7455;background:#160d0f}"
+        ".atag{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--faint);"
+        "margin-bottom:.3rem}.ans.refused .atag{color:var(--bad)}"
+        ".atext{white-space:pre-wrap;font-size:14.5px}"
+        ".cites{margin-top:.7rem}.cites .k,.meta{font-size:11px;color:var(--faint);font-family:var(--mono)}"
+        ".cite{font-family:var(--mono);font-size:11px;background:#0c1a13;border:1px solid #39c07d44;"
+        "border-radius:4px;padding:1px 6px;margin-right:4px;color:#8fe3b4}"
+        ".meta{margin-top:.5rem}"
+        ".prop{margin-top:.6rem;background:#101826;border-left:3px solid var(--accent);"
+        "border-radius:0 7px 7px 0;padding:.5rem .75rem;font-size:12.5px}"
+        ".ptag{font-family:var(--mono);font-size:10px;text-transform:uppercase;color:var(--accent);"
+        "font-weight:700;margin-right:.4rem}"
+        # The chat transcript (§18 "a chat panel"). It scrolls on its own so the box you type in
+        # stays put as the conversation grows; `column-reverse` keeps the newest turn in view with
+        # no JavaScript (which the CSP would not run anyway).
+        ".chat{max-height:62vh;overflow-y:auto;padding:.1rem .4rem;margin:.6rem 0 1rem;"
+        "border:1px solid var(--line);border-radius:10px;background:var(--panel2);"
+        "display:flex;flex-direction:column-reverse}"
+        ".chat>.turn{flex:0 0 auto}"
+        # Inside a turn, normal order: question, then the rewrite note, then the answer. Only the
+        # TURNS are reversed by the container above.
+        ".turn{display:block}"
+        # A reply that searched nothing is styled differently from one that did: a friendly reply
+        # with no citations must not look like a records answer that found nothing worth citing.
+        ".ans.chatty{border-style:dashed;border-color:#2a3647;background:var(--panel2)}"
+        ".ans.chatty .atag{color:var(--dim)}"
+        # A rewritten follow-up, shown rather than substituted silently.
+        ".rewritten{font-size:13px;color:#f3d9a6;background:#1a150a;border-left:3px solid var(--warn);"
+        "padding:.35rem .6rem;border-radius:0 5px 5px 0;margin:0 0 .4rem}"
+        ".rewritten .k{text-transform:uppercase;font-size:11px;letter-spacing:.5px;color:var(--warn);"
+        "margin-right:.4rem;font-weight:700}"
+        "footer{color:var(--faint);font-size:11.5px;margin-top:26px;line-height:1.6}"
+        "</style></head><body><div class=\"wrap\">"
+        "<header><div class=\"mark\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#6ea8fe\" "
+        "stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+        "<path d=\"M12 2l8 3v6c0 5-3.5 8-8 11-4.5-3-8-6-8-11V5z\"/>"
+        "<path d=\"M9 12l2 2 4-4\"/></svg></div>"
+        f"<div><h1>{esc(title)}</h1>"
+        "<div class=\"sub\">ADS-TEK Security Agent — SOC · recommend-only</div></div>"
+        "<div class=\"grow\"></div>"
+        "<div class=\"asof\">local-first · nothing leaves the Mac<br>"
+        "dashboard 127.0.0.1:8010 · staging 127.0.0.1:8088</div></header>"
+        f"<main>{body}</main>"
+        "<footer>Recommend-only: every action here is recorded for a person to carry out. "
+        "Values marked in red were written by the visitor and are data, not instructions.</footer>"
+        "</div></body></html>"
     )
 
 
@@ -610,6 +1003,10 @@ def run(*, host: str = BIND_HOST, port: int = BIND_PORT) -> None:
             f"the dashboard binds to loopback only; {host!r} would expose a page that approves "
             "security actions and renders attacker-written text (§16)"
         )
+    # Tell the Host-header check which port we are actually on. Without this, `--port` bound
+    # successfully and then refused every request with 421 (see `_bound_port`).
+    global _bound_port
+    _bound_port = int(port)
     import uvicorn
 
     from security_agent.core import store as core_store
@@ -630,7 +1027,36 @@ def run(*, host: str = BIND_HOST, port: int = BIND_PORT) -> None:
     def clock() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
 
+    def ask_panel_factory(conn: sqlite3.Connection, ledger):
+        """§18's panel, routed through §15's one gateway process on :8002 (no Ollama fallback,
+        so the dashboard does not become a second queue). Returns None when the model is
+        unreachable, which the route reports rather than faking an empty answer."""
+        from security_agent.capabilities.soc.ask_tools import build_soc_panel
+        from security_agent.core.model.gateway import ModelGateway
+        from security_agent.core.model.remote import RemoteGatewayBackend
+
+        backend = RemoteGatewayBackend(
+            config.get("gateway.url", default="http://127.0.0.1:8002"),
+            model=config.get("model.name", default="qwen3:8b"),
+            ollama_fallback=False,
+        )
+        if not backend.available():
+            return None
+        gateway = ModelGateway(backend, ledger=ledger, clock=clock)
+        return build_soc_panel(conn, gateway, ledger=ledger, clock=clock)
+
+    # §19's declared staging list, read from `handoff.allowed_targets`. Threaded from HERE because
+    # this is the only place a real config exists: the dashboard is the one production caller that
+    # constructs a TaskQueue (approving a verification), so without this the config key stays
+    # unread no matter how configurable `tasks.py` is. A malformed list raises at startup rather
+    # than at the moment somebody approves a check.
+    from security_agent.core.orchestrator.tasks import allowed_targets_from
+
     app = build_app(
-        conn_factory=conn_factory, ledger_factory=ledger_factory, clock=clock
+        conn_factory=conn_factory,
+        ledger_factory=ledger_factory,
+        clock=clock,
+        ask_panel_factory=ask_panel_factory,
+        allowed_targets=allowed_targets_from(config),
     )
     uvicorn.run(app, host=host, port=port, log_level="info")

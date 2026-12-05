@@ -10,11 +10,22 @@
     Bar:    Recall >= 95%; FP <= 100 per 10,000 benign requests.
             Reported, not gated: per-class CSIC recall vs plain CRS, precision, F1.
 
-**This measures half of each set.** The CSIC halves are absent because the dataset is not here:
-its licence is unclear and its official page is unreachable, so it was never downloaded (CLAUDE.md
-says to stop and ask when a dataset licence is unclear). What is measured is stated exactly, and
-the missing half is printed as a limit, not omitted. A bar is not "met" on half its data, so this
-script reports the measurement and says plainly that the gate is incomplete.
+**This measures the Juice Shop half.** CSIC 2010 is now present under `data/datasets/` and is
+measured separately by `scripts/measure_csic.py`, which replays it through the live WAF (a CRS hit
+only exists when Coraza inspects the request).
+
+Where the two halves stand, as of 2026-12-04:
+
+- **False positives — both populations now pass.** §22's FP set is "CSIC normal test file +
+  generator traffic". Generator traffic: see below. CSIC normal: 0 of 10,000 **held-out** rows,
+  95% upper bound 3 per 10,000 against a bar of 100, after the CRS 920250 charset fix
+  (`staging/coraza/config.d/900950-utf8-validation.conf`).
+- **Recall — still half a set.** Juice Shop is measured here. The CSIC half needs the hand-labelled
+  **clear-attack** subset that §21 assigns to Boleka to review, and it does not exist yet. CSIC's
+  *anomalous* label cannot substitute for it: §21 says so outright, and the measurement showed why.
+
+A bar is not "met" on half its data, so **the P1 gate is still incomplete** — on recall now, not on
+false positives. CSIC's licence commercial terms are unresolved, so CSIC is local measurement only.
 
 **Who may read the answer files.** §8 says the SOC must NEVER read `staging/answers/`. This script
 is not the SOC: it is the scorer, it runs after the fact, and nothing it computes is fed back into
@@ -33,13 +44,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from security_agent.core import store  # noqa: E402
+from security_agent.core.measure import (  # noqa: E402
+    FP_PER_10K_BAR,
+    fp_verdict,
+    sample_supports_bar,
+)
 
 ANSWERS = PROJECT_ROOT / "staging" / "answers"
 ATTACK_FILE = ANSWERS / "attack.jsonl"
 BENIGN_FILE = ANSWERS / "benign.jsonl"
 
 RECALL_BAR = 0.95
-FP_PER_10K_BAR = 100
 
 
 def _read(path: Path) -> list[dict]:
@@ -159,9 +174,17 @@ def main() -> int:
             per_class[cls]["sigma"] += 1
 
     # --- false positives on benign generator traffic ------------------------------------------
-    benign_ids = {b["request_id"] for b in benign if b.get("request_id")}
+    #
+    # Scored over the benign requests that were actually INGESTED, not over every label in the
+    # answer file -- the same discipline the recall half above already applies, and for a sharper
+    # reason. A benign id that is not in `events` cannot alert, so counting it in the denominator
+    # makes the rate look BETTER the more traffic is missing: truncate the logs without re-running
+    # the generator and this prints "0 of 4,506 = 0 per 10,000, bar met" while nothing was measured
+    # at all. A bar that passes by absence of data is worse than no bar.
+    labelled_benign_ids = {b["request_id"] for b in benign if b.get("request_id")}
+    benign_ids = labelled_benign_ids & ingested_ids
+    benign_not_ingested = labelled_benign_ids - ingested_ids
     false_positives = sorted(benign_ids & alerting)
-    fp_per_10k = (len(false_positives) / len(benign_ids) * 10_000) if benign_ids else None
 
     # --- report --------------------------------------------------------------------------------
     print("P1 detection measurement (BUILD-SPEC §22)")
@@ -212,13 +235,29 @@ def main() -> int:
 
     print("FALSE POSITIVES — measured on the benign generator traffic only")
     if not benign_ids:
-        print("  no labelled benign traffic; run the generator first")
+        print(f"  NOT MEASURED: {len(labelled_benign_ids)} benign requests are labelled but NONE of")
+        print("  them is in the database, so there is nothing to score. This is not '0 false")
+        print("  positives' — it is an unmeasured bar. Re-run the generator")
+        print("  (docker compose --profile traffic up) and ingest before trusting any FP number.")
     else:
-        print(f"  labelled benign requests : {len(benign_ids)}")
+        print(f"  labelled benign requests : {len(labelled_benign_ids)}")
+        if benign_not_ingested:
+            print(f"  NOT IN THE DATABASE      : {len(benign_not_ingested)} — never ingested, so they")
+            print("      are excluded from the denominator rather than counted as clean. Including")
+            print("      them would make the rate look better the more data was missing.")
+        print(f"  scored                   : {len(benign_ids)}")
         print(f"  alerted on               : {len(false_positives)}")
+        verdict, fp_per_10k, fp_upper = fp_verdict(len(false_positives), len(benign_ids))
+        supported = sample_supports_bar(len(false_positives), len(benign_ids))
         print(f"  rate                     : {fp_per_10k:.0f} per 10,000   (bar: <= {FP_PER_10K_BAR})")
-        ok = fp_per_10k <= FP_PER_10K_BAR
-        print(f"  -> {'MEETS' if ok else 'EXCEEDS'} the false-positive bar on this half of the set")
+        print(f"  -> §22's bar, as written : {verdict} on this half of the set")
+        print(f"  95% upper bound          : {fp_upper:.0f} per 10,000")
+        print(f"  -> does this SAMPLE support that verdict? {'YES' if supported else 'NO'}")
+        if verdict == "MET" and not supported:
+            print(f"     Met as §22 defines it (observed rate), but {len(benign_ids)} benign "
+                  "requests are too few to demonstrate it. Run the generator for longer")
+            print("     (docker compose --profile traffic up) and re-ingest. §22 is not redefined "
+                  "here — whether the bar should require the bound is Boleka's call.")
         for rid in false_positives[:10]:
             row = conn.execute(
                 "SELECT rule_title FROM alerts WHERE request_id = ? LIMIT 1", (rid,)
@@ -243,12 +282,33 @@ def main() -> int:
             print(f"     {kind:24} {ip}  count={count}")
     print()
 
-    print("WHAT THIS DOES NOT MEASURE")
-    print("  - CSIC hand-labelled clear attacks (the other half of the recall set)")
-    print("  - the CSIC normal test file (the other half of the FP set)")
-    print("  The dataset is not present: its licence is unclear and the official page is")
-    print("  unreachable, so it was never downloaded. §22's P1 bar is therefore NOT MET —")
-    print("  not failed, but incomplete, on half of each set.")
+    print("THE CSIC HALF — measured separately by scripts/measure_csic.py (through the live WAF)")
+    print("  >> The figures below are RECORDED, not re-measured by this script. They were produced")
+    print("     on 2026-12-04 by scripts/measure_csic.py; re-run it to confirm them. <<")
+    print("  FALSE POSITIVES (gate-eligible) — now MET, on held-out rows:")
+    print("     held-out: 0 of 10,000 labelled-normal = 0 per 10,000, 95% upper bound 3")
+    print("     (bar <= 100; the bound, not the point estimate, is what 10,000 rows can show)")
+    print("     tuning:   0 of 500, down from 67 of 500 = 1,340 per 10,000 before the fix")
+    print("     The cause was CRS 920250 'UTF8 Encoding Abuse' firing on Spanish latin-1 text")
+    print("     (%E1 %E9 %F1 %F3). Fixed with CRS's own documented opt-out, rule 900950, in")
+    print("     staging/coraza/config.d/ — not a rule we invented, and no free parameters.")
+    print("  ANOMALOUS RECALL (reported, NOT gated — §21): 29% held-out, 26% tuning, all via CRS.")
+    print("     Down from 48%, and the drop is the same charset bug: 109 of the 239 earlier")
+    print("     'detections' carried NO attack-family rule at all, only 920250, on payloads like")
+    print("     nombreA=Jam%F3n+Ib%E9rico. They were detections of Spanish words, not of attacks.")
+    print("  GATED RECALL HALF (hand-labelled CLEAR attacks, §21) — MET as of 2026-12-05:")
+    print("     held-out: 1,811 of 1,812 = 99.9% (bar >= 95%), 206 attack templates, none shared")
+    print("     with the tuning half. §21-named classes only (sqli+xss): 1,559 of 1,560 = 99.9%.")
+    print("     Conservative (not-sent and not-ingested counted as misses): identical, both were 0.")
+    print("     All three denominators were fixed in code BEFORE the run (PHASE-P1-REPORT §12).")
+    print("     Produced by scripts/measure_csic_recall.py; output kept verbatim at")
+    print("     data/evidence/csic-recall-heldout/run-2026-12-05.txt")
+    print("     The 1 miss: \"'OR'a='a\" in a password field, masked to *** by B9 before storage,")
+    print("     so no detector can see it. Architectural, not a detection gap (§13.2).")
+    print("     Value over plain CRS, queried: 63 of 766 SQLi were CRS-invisible and we caught")
+    print("     them, all 63 by web_sqli_boolean_tautology.yml. On XSS and SSI that gap is ZERO.")
+    print("  >> So every §22 P1 bar now has a real number and all of them pass. P1 is NOT")
+    print("     'passed' until Boleka signs off — CLAUDE.md reserves that call to him. <<")
     print()
     print("  Also not measured here: precision and F1, which need a labelled corpus of the same")
     print("  shape, and time-to-detect, which §22 reports rather than gates.")

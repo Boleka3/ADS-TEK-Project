@@ -90,6 +90,21 @@ else
     skip "no data/soc.db yet (run security-agent ingest first)"
 fi
 
+# --- 4b. every report tier still renders -------------------------------------------------------
+# The language guard (`check_language`) refuses a report that claims safety from an absence, and
+# tightening it can only ever flag MORE text. The unit suite builds small synthetic reports, so it
+# would not notice a real one that used to render and no longer does. This renders the real ones.
+stage "reports render"
+if [[ -f data/soc.db ]]; then
+    if "$PYTHON" scripts/check_reports_render.py >/dev/null 2>&1; then
+        ok "every report tier renders for every case"
+    else
+        bad "a report was refused or failed — run scripts/check_reports_render.py to see which"
+    fi
+else
+    skip "no data/soc.db yet (run security-agent ingest first)"
+fi
+
 # --- 5. the ledger still verifies --------------------------------------------------------------
 stage "ledger"
 if [[ -f data/soc.db ]]; then

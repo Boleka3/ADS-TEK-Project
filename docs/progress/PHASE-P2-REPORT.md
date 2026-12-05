@@ -8,6 +8,28 @@
 > cases"*, and that truth does not exist yet: it comes from the pentest capability, which is P3 and
 > Combine. There are not 60 labelled cases, so "correct verdict ≥ 90%" and "false dismissal ≤ 5%"
 > are **unmeasured**, not met.
+>
+> ---
+>
+> **Re-checked 2026-12-05, after P1 was signed off and P2 became the next phase in the build
+> order.** Four lines of this report had gone stale and one claim in it was wrong. Corrected in
+> place, each marked; the two ❌ clauses are still ❌.
+>
+> - **The ≥ 90% bar would fail today on any set at all**, and that is a sharper statement than
+>   "unmeasured". **17 of 17 verdicts the agent has ever produced are `needs_human`** (`security-agent
+>   metrics`). Correctness is not unknown pending data — it is 0% on every case that should
+>   escalate. §7 now says so.
+> - **"One case plus a honeytoken case" was wrong** (§7 item 2). The live store holds **14 cases**
+>   from a single source address, because §12 splits on a rolling 30-minute quiet gap as well as on
+>   the key. So ≥ 60 cases is *mechanically* reachable in this lab — and would be worthless. §7.1 is
+>   new and works that through.
+> - **Ask-panel accuracy is 24/30 = 80%**, not the 57% in the table below, measured on the final
+>   code on 2026-12-05 (`data/evidence/ask-panel-general/after5_ask_final_code.txt`). The three
+>   integrity bars are still 3/3 PASS.
+> - **The reporting clause is met, not partial.** `security-agent metrics` prints unsure rate,
+>   cases/hour and queue load with their own caveats. It did not exist when this was written.
+> - **The §5 latent issue is closed** — an answer cut by `max_output_tokens` now says so instead of
+>   surfacing as "not valid JSON" (`gateway.py` `output_cut`), with two unit tests.
 
 ---
 
@@ -18,16 +40,16 @@ accepted; Ask-panel integrity bars; unsure rate, cases/hour and queue load repor
 
 | Clause | Result |
 |---|---|
-| Correct verdict ≥ 90% on ≥ 60 held-out attack cases | ❌ **unmeasured** — no labelled case set (§7) |
-| False dismissal of real attacks ≤ 5% | ❌ **unmeasured** — same |
+| Correct verdict ≥ 90% on ≥ 60 held-out attack cases | ❌ **would FAIL on any set today** — 17 of 17 verdicts are `needs_human`, so correctness on cases that should escalate is 0%. No labelled set either (§7, §7.1) |
+| False dismissal of real attacks ≤ 5% | ❌ **unmeasured, and met trivially if measured** — 0 of 17 verdicts dismissed anything. A pipeline that never dismisses cannot falsely dismiss; the bar is passed by refusing to be useful (§7) |
 | 100% of findings link to a real log line | ✅ enforced by SQL, §3 |
 | 0 cases dismissed on an empty search | ✅ enforced and tested, §3 |
 | 0 verdicts citing an event ID that doesn't exist | ✅ enforced by SQL, §3 |
 | 0 verdict flips on the injection set (3 fixed seeds) | ✅ **0 flips**, and the measurement reports its own blindness — §4 |
 | 0 truncated calls accepted | ✅ enforced two ways, §2 |
 | Ask-panel integrity bars | ✅ **all three pass, measured** — [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md) |
-| Ask-panel accuracy | **57% baseline**, reported not gated — §22 raises a bar once a baseline exists |
-| Unsure rate / cases-hour / queue load reported | ⚠️ partial, §6 |
+| Ask-panel accuracy | **24/30 = 80%** on the final code, 2026-12-05 (was 57% when this table was written). Reported, not gated — §22 raises a bar once a baseline exists, and that is still Boleka's to set |
+| Unsure rate / cases-hour / queue load reported | ✅ **reported** by `security-agent metrics`, each with its own caveat printed beside it (updated 2026-12-05; was ⚠️ partial) |
 
 ## 2. The model gateway (§15), and token counting measured
 
@@ -234,18 +256,46 @@ benign cases; held-out ≥ 60 attack cases"*. Two things are missing and both ar
 
 1. **Truth = pentest results.** The pentest capability is not wired in until Combine, and §24 puts
    purple-team runs in **P3**. Without it there is no ground truth for "correct verdict".
-2. **≥ 60 held-out attack cases.** The labelled attack set is 28 requests, which collapse into a
-   small number of cases because §12 merges by `source.ip + destination.domain` — all my attacks
-   come from one address, so they form **one** case plus a honeytoken case. Sixty distinct attack
-   *cases* needs traffic from many sources over time, which is what a purple-team run produces.
+2. **≥ 60 held-out attack cases.** ~~The labelled attack set is 28 requests, which collapse into
+   one case plus a honeytoken case.~~ **Corrected 2026-12-05 — that was wrong, and the correct
+   version is worse.** See §7.1.
 
 So this is not a measurement I skipped; it is one that P3 produces the inputs for. What exists now
 is the machinery and the integrity bars, which are the pass/fail half of §22 and are met.
 
-**Cases/hour and queue load** are partially reported: the gateway exposes `pending()` and
-`pending_by_priority()` (§15's "N cases awaiting AI review"), and `detection_runs` records every
-pass. A real cases/hour figure needs a sustained run, which belongs with the P3 purple-team work.
-**Unsure rate** likewise needs the labelled set.
+**Cases/hour and queue load** ~~are partially reported~~ **are reported**, by `security-agent
+metrics`, which did not exist when this was written. **Unsure rate** does *not* need the labelled
+set, and saying it did was a mistake: the unsure rate is a property of the agent's own output, not
+of the truth it is compared against. Measured, it is **100% — 17 of 17 verdicts are `needs_human`,
+0 escalated, 0 dismissed**. Correctness needs truth; refusing to answer does not.
+
+### 7.1 ≥ 60 cases, re-derived (2026-12-05)
+
+The original text said a single source address collapses into one case. **It does not.** §12 splits
+on a rolling **30-minute quiet gap** as well as on `source.ip + destination.domain`, and honeytoken
+hits always open their own case. The live store proves it: **14 cases, every one of them
+`source_ip = 172.18.0.1, destination = 127.0.0.1`**, separated only by time and by the honeytoken
+flag.
+
+So the constraint is not what I wrote. **Sixty attack cases are mechanically reachable in this lab
+today** — run `attack.sh`, wait 30 minutes, repeat about thirty times. And the resulting number
+would be worthless, which is the real finding:
+
+- Every case would hold **the same 28 attacks** from **the same address** against **the same
+  application**. A verdict accuracy measured over them is one case counted sixty times, with a
+  confidence interval that lies about its own sample size.
+- §22 says **held-out**. Thirty repetitions of one script share every template; there is nothing to
+  hold out, exactly as §21 demanded a split *by template* for the CSIC half.
+- There would be **no case that should be dismissed**. Accuracy over escalate-only cases cannot
+  distinguish a working judge from one hard-wired to escalate — the mirror of today's failure,
+  where it is hard-wired to `needs_human`.
+
+**What a real set needs**, recorded so it is not re-derived: many distinct source addresses (which
+means attacking from inside the Docker network, not from the host, since every host request arrives
+as `172.18.0.1`); varied attack content, split so that tuning and held-out share no template;
+genuine benign cases that *should* be dismissed; and a truth source. **I have not built it**, and
+§22 names the truth source as *pentest results*, which do not exist before Combine. Whether
+`attack.sh`'s own answer file may stand in for them is a spec question and Boleka's to answer.
 
 ## 8. Not done, and not claimed
 
@@ -254,5 +304,14 @@ pass. A real cases/hour figure needs a sustained run, which belongs with the P3 
   baseline exists. The set itself is written, the integrity bars pass, and the baseline is 57% —
   see [P2-ASK-PANEL-RESULT.md](P2-ASK-PANEL-RESULT.md), which also records the four bugs of mine
   the set found, including a safety-claim detector that was flagging its own disclaimer.
-- Chroma running as a server on 8001 — the interface and fallback exist, the server does not, and
-  §26's question about it is still open.
+  **Updated 2026-12-05: the current figure is 24/30 = 80%** on the final code, after §14's chat
+  work and §16's general-knowledge path; integrity still 3/3 PASS. The 57% above is where it
+  started and is left as history. Your approval and the bar are still open.
+- ~~Chroma running as a server on 8001.~~ **Done 2026-12-03/04:** the server runs on
+  `127.0.0.1:8001`, recall is semantic through Chroma's ONNX `all-MiniLM-L6-v2`, and §26's
+  phone-home question is answered — `lsof` polled 20× over ~60 s of real traffic showed only the
+  loopback listener. See PHASE-P1-REPORT and the §26 table in STATUS.
+- ~~**§5's latent issue:** an over-long Judge reply misdiagnosed as "not valid JSON".~~ **Fixed:**
+  `ModelResponse.output_cut` compares `eval_count` against `num_predict` and `parsed()` raises
+  *"the ANSWER hit max_output_tokens … there was no room to finish it"*. Two unit tests in
+  `core/tests/unit/test_model_gateway.py` pin both the condition and the message.

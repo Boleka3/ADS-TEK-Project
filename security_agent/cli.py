@@ -190,7 +190,11 @@ def _cmd_detect(args: argparse.Namespace) -> int:
         print(f"config error: {exc}", file=sys.stderr)
         return 1
 
-    rules_dir = args.rules_dir or (config.root / "rules" / "sigma")
+    # `detection.rules_dir` is a configured key (§20) and this used to ignore it, building
+    # `<root>/rules/sigma` instead -- while `loop` below read the config. Two commands could load
+    # different rule sets from one config and nothing would say so. Same defect as
+    # `handoff.allowed_targets`, which was also configured and also unread.
+    rules_dir = args.rules_dir or config.path("detection.rules_dir")
     if not rules_dir.is_dir():
         print(f"no rules directory at {rules_dir}", file=sys.stderr)
         return 1
@@ -472,7 +476,7 @@ def _cmd_hunt(args: argparse.Namespace) -> int:
         return 1
 
     conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
-    rules_dir = config.root / "rules" / "sigma"
+    rules_dir = config.path("detection.rules_dir")  # was hardcoded; see `detect` above
     try:
         if args.name:
             hunt = next((h for h in HUNTS if h.name == args.name), None)

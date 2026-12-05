@@ -60,8 +60,28 @@ if [[ "$staging_only" == false ]]; then
 fi
 
 # --- 2. Chroma server (§14) -------------------------------------------------------------------
+#
+# A long-running service, so (like the gateway/loop/dashboard below) this CHECKS it and prints the
+# command to start it rather than backgrounding it with no terminal. Recall still works when it is
+# down — RecallIndex falls back to an in-process index — so this is a warning, not a failure.
 step "Chroma recall index (127.0.0.1:8001)"
-skip "not built yet — memory lands in P2. Nothing started."
+if [[ "$staging_only" == false ]]; then
+    onnx_model="$HOME/.cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx/model.onnx"
+    if curl -fsS -m 5 http://127.0.0.1:8001/api/v2/heartbeat >/dev/null 2>&1; then
+        ok "Chroma is up on 127.0.0.1:8001"
+    else
+        warn "not running. §14: the recall index. Without it recall falls back to an in-process"
+        printf '            index (still works, not shared across processes). Start it with:\n'
+        printf '              ANONYMIZED_TELEMETRY=False .venv/bin/chroma run --path ./data/chroma --host 127.0.0.1 --port 8001\n'
+    fi
+    # §14: all capabilities use the SAME embedding function (ONNX MiniLM, matching the pentest).
+    # Cached -> recall is semantic; absent -> it falls back to lexical rather than downloading.
+    if [[ -f "$onnx_model" ]]; then
+        ok "embedding model cached — recall is semantic (ONNX all-MiniLM-L6-v2)"
+    else
+        warn "embedding model not cached — recall falls back to LEXICAL (no download from the loop)"
+    fi
+fi
 
 # --- 3. the staging lab (§8) ------------------------------------------------------------------
 step "staging lab (Juice Shop behind coraza-crs)"

@@ -170,6 +170,60 @@ def _soc_project(tmp_path: Path) -> Path:
     return config_dir
 
 
+def test_every_command_reads_the_configured_rules_directory(tmp_path: Path) -> None:
+    """§20: a configured key must be the only source of truth for it.
+
+    `detect` and `hunt` built `<root>/rules/sigma` by hand while `loop` read
+    `detection.rules_dir`, so one config could feed two commands different rule sets and nothing
+    would report the disagreement. That is the `handoff.allowed_targets` defect again: a key that
+    exists, is asserted by a test, and is read by nothing.
+
+    Source-level rather than behavioural, because running `detect` needs a store and a rule set,
+    and the thing worth pinning is that no command hardcodes the path.
+    """
+    source = Path(cli.__file__).read_text(encoding="utf-8")
+    hardcoded = [
+        line.strip()
+        for line in source.splitlines()
+        if 'rules_dir' in line and '"rules"' in line and not line.strip().startswith("#")
+    ]
+    assert hardcoded == [], (
+        "a command builds the Sigma rules path by hand instead of reading "
+        f"`detection.rules_dir`: {hardcoded}"
+    )
+    assert source.count('config.path("detection.rules_dir")') >= 3, (
+        "fewer than three commands read the configured rules directory; one of them has "
+        "regressed to a hardcoded path"
+    )
+
+
+def test_detect_resolves_the_rules_directory_from_the_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The behavioural half: a config pointing somewhere real is used, and its absence is named.
+
+    This is what the staging suite tripped over on 2026-12-05 -- it generated a config with an
+    absolute `detection.rules_dir`, and `detect` looked for rules beside the config instead.
+    """
+    config_dir = _soc_project(tmp_path)
+    assert cli.main(["ingest", "--config-dir", str(config_dir)]) == 0
+    capsys.readouterr()
+
+    elsewhere = tmp_path / "somewhere" / "else"
+    (config_dir / "default.yaml").write_text(
+        (config_dir / "default.yaml").read_text(encoding="utf-8")
+        + f"detection:\n  rules_dir: {elsewhere}\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["detect", "--config-dir", str(config_dir)]) == 1
+    assert str(elsewhere) in capsys.readouterr().err, (
+        "detect did not even look where the config pointed"
+    )
+
+    elsewhere.mkdir(parents=True)
+    assert cli.main(["detect", "--config-dir", str(config_dir)]) == 0
+
+
 def test_ingest_reads_the_configured_source(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

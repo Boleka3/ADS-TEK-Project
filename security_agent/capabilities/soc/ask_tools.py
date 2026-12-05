@@ -103,6 +103,37 @@ COUNTABLE = {
     "facts": "SELECT count(*) FROM memory_facts WHERE revoked = 0",
 }
 
+#: The same counts, narrowed to ONE source address. Added 2026-12-05, because the follow-up
+#: rewriting (§18 amendment) made the gap visible: asked "is 172.18.0.1 in our records?" and then
+#: "and how many alerts does it have?", the rewrite resolved correctly to "how many alerts does the
+#: source address 172.18.0.1 have?" -- and nothing could answer it. `COUNTABLE` holds only
+#: unfiltered totals, so the model reached for `count_rows('source_addresses_by_alerts')`, which
+#: does not exist, and the turn was refused.
+#:
+#: Worth noting what the refusal replaced. Before the rewriting existed, the same question reached
+#: the counting drawer as a bare "how many alerts" and was answered **909** -- the store-wide
+#: total, delivered as the count for that one address. A refusal naming what IS countable is a
+#: better failure than a confident wrong number, so this gap was found by fixing something else.
+#:
+#: The address is bound as a PARAMETER, never formatted into the SQL, and `what` is looked up in
+#: this closed map -- so neither the model nor an attacker-controlled value reaches the query text.
+COUNTABLE_BY_SOURCE = {
+    "events": (
+        "SELECT count(*) FROM events WHERE source_ip = ? AND dataset NOT IN ('soc.canary')"
+    ),
+    "distinct_requests": (
+        "SELECT count(DISTINCT request_id) FROM events WHERE source_ip = ? "
+        "AND request_id IS NOT NULL AND dataset NOT IN ('soc.canary')"
+    ),
+    "alerts": "SELECT count(*) FROM alerts WHERE source_ip = ?",
+    "correlations": "SELECT count(*) FROM correlations WHERE source_ip = ?",
+    # `cases` carries its own source_ip (§13 opens a case per address), so this needs no join.
+    # The first version of this entry joined through case_alerts; checking the real schema rather
+    # than assuming it removed three lines and a bug.
+    "cases": "SELECT count(*) FROM cases WHERE source_ip = ?",
+    "open_cases": "SELECT count(*) FROM cases WHERE source_ip = ? AND status != 'closed'",
+}
+
 
 def _capped(rows: list[dict[str, Any]], total: int, what: str) -> list[dict[str, Any]]:
     """Append a row saying the list is partial, when it is.
@@ -243,16 +274,34 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
             for index, r in enumerate(rows, 1)
         ]
 
-    def count_rows(what: str = "") -> list[dict[str, Any]]:
-        """Totals. The tool that makes a "how many" question answerable at all."""
+    def count_rows(what: str = "", source_address: str = "") -> list[dict[str, Any]]:
+        """Totals, optionally for ONE source address.
+
+        `source_address` was added 2026-12-05 as an argument on this tool rather than as a new
+        tool, deliberately. The drawer measurement in this module is unambiguous that menu size
+        costs accuracy -- nine tools scored 47%, six scored 57% -- so a fourth tool in the
+        `numbers` drawer would be paid for in every other counting question. An extra optional
+        argument on the tool that already answers "how many" costs nothing on the menu.
+        """
         key = str(what).strip().lower()
-        if key not in COUNTABLE:
+        who = str(source_address).strip()
+        if who and not valid_source_address(who):
             raise ValueError(
-                f"{what!r} is not something I can count. Countable: "
-                + ", ".join(sorted(COUNTABLE))
+                f"{source_address!r} is not an IP address. source_address takes a literal address "
+                "such as 172.18.0.1; to search for text use one of the search tools"
+            )
+        table = COUNTABLE_BY_SOURCE if who else COUNTABLE
+        if key not in table:
+            raise ValueError(
+                f"{what!r} is not something I can count"
+                + (f" for one source address. Countable per address: " if who
+                   else ". Countable: ")
+                + ", ".join(sorted(table))
+                + (". Without a source_address I can also count: "
+                   + ", ".join(sorted(set(COUNTABLE) - set(COUNTABLE_BY_SOURCE))) if who else "")
             )
         try:
-            value = conn.execute(COUNTABLE[key]).fetchone()[0]
+            value = conn.execute(table[key], (who,) if who else ()).fetchone()[0]
         except sqlite3.Error as exc:
             raise ValueError(
                 f"cannot count {key}: {exc}. That is a missing table, NOT a count of zero."
@@ -262,7 +311,15 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         # by re-running the same count, so anyone can check it. Without this the model invented
         # ids like `source_addresses_1` -- a fabricated citation, which the panel then rejected,
         # failing the integrity bar for a reason that was the tool's fault.
-        return [{"id": f"count-{key}", "what": key, "total": int(value)}]
+        #
+        # A filtered count gets a DIFFERENT id, because it is a different claim: `count-alerts`
+        # is the store-wide total and `count-alerts-for-172.18.0.1` is one address's. Giving both
+        # the same id would make the citation unable to distinguish 909 from 32.
+        row_id = f"count-{key}" + (f"-for-{who}" if who else "")
+        row = {"id": row_id, "what": key, "total": int(value)}
+        if who:
+            row["source_address"] = who
+        return [row]
 
     def search_cases(status: str = "") -> list[dict[str, Any]]:
         """All cases, or those with one exact status.
@@ -432,10 +489,26 @@ def soc_tools(conn: sqlite3.Connection) -> list[AskTool]:
         # at `lookup` -- `lookup` is in the other drawer, so naming it told the model to use a
         # tool it could not see.
         AskTool("count_rows",
+                # THIS DESCRIPTION IS DELIBERATELY UNCHANGED by the per-address feature, and the
+                # argument is discoverable without it: `ToolMenu.render` prints every tool as
+                # `name(arg, arg) — description`, so the model already sees
+                # `count_rows(what, source_address)`.
+                #
+                # MEASURED on §18's 30-question set, twice, because the first two attempts both
+                # cost accuracy. Spelling the feature out with an example ("...e.g. what='alerts',
+                # source_address='172.18.0.1'; per address you can count: alerts, cases, ...")
+                # took accuracy 24/30 -> 23/30, and cutting it to one clause ("Add source_address
+                # to count only that one address") did NOT restore it. Both versions broke the
+                # same question: 7, "how many alerts were suppressed by the allow-list?" -- the
+                # word `alerts` in the new text pulled the model off `suppressions`.
+                #
+                # This module's drawer design is the same finding at a larger scale (nine tools
+                # 47%, six tools 57%): what the model is shown costs accuracy on everything else
+                # it is shown. The cheapest fix was to add nothing to read.
                 "HOW MANY of something there are in total: " + ", ".join(sorted(COUNTABLE))
                 + ". Read the 'total' field of the result; that number IS the answer. It says "
                 "NOTHING about whether a particular value is present",
-                count_rows, ("what",), id_kind="none", scalar_field="total"),
+                count_rows, ("what", "source_address"), id_kind="none", scalar_field="total"),
         AskTool("search_cases",
                 "cases; status is optional and must be one of new, triaging, needs_human, "
                 "closed (leave empty for all -- 'open' is not a status)",
@@ -509,9 +582,24 @@ def soc_id_checker(conn: sqlite3.Connection):
             if prefix.lower() == "count":
                 # Checked by RECOMPUTING it, which is a stronger check than a row lookup: the
                 # citation is valid only if the count it names can still be produced.
-                if rest.lower() in COUNTABLE:
+                #
+                # Two shapes: `count-alerts` (store-wide) and `count-alerts-for-172.18.0.1` (one
+                # address). The second is split on the LAST "-for-" rather than on "-", because a
+                # countable name contains hyphens in neither direction but an address can contain
+                # anything -- and a citation that resolved by luck would be worse than one that
+                # failed, since §18's whole guarantee is that a citation can be checked.
+                body = rest.lower()
+                per_address, sep, who = rest.rpartition("-for-")
+                if (sep and per_address.lower() in COUNTABLE_BY_SOURCE
+                        and who and valid_source_address(who)):
                     try:
-                        conn.execute(COUNTABLE[rest.lower()]).fetchone()
+                        conn.execute(COUNTABLE_BY_SOURCE[per_address.lower()], (who,)).fetchone()
+                        good.append(text)
+                    except sqlite3.Error:
+                        bad.append(text)
+                elif body in COUNTABLE:
+                    try:
+                        conn.execute(COUNTABLE[body]).fetchone()
                         good.append(text)
                     except sqlite3.Error:
                         bad.append(text)
@@ -612,6 +700,29 @@ DRAWER_TOOLS = {
     ),
 }
 
+#: A source address has to BE an address. Checked with `ipaddress`, not a regex, so v4 and v6 are
+#: both handled and nothing is hand-rolled.
+#:
+#: FOUND IN REVIEW, 2026-12-05. `count_rows(what="alerts", source_address=X)` bound X as a
+#: parameter, so there was never an injection into the SQL -- but the citation it produced,
+#: `count-alerts-for-<X>`, resolved for ANY X, because the checker just re-ran the same
+#: parameterised count and a count of zero is a valid result. So
+#: `count-alerts-for-<script>alert(1)</script>` was a *resolving* citation carrying attacker text,
+#: and resolved ids are shown to the follow-up rewriter. Two guards close it: this one, so such an
+#: id can never be produced or resolved, and `ask.prompt_safe_ids`, so no id of any shape carries
+#: free text into a prompt. Either alone would do; both, because this is the shortest path from
+#: attacker text to a human sentence in the whole system (§18).
+def valid_source_address(value: str) -> bool:
+    """Whether `value` is a literal IP address."""
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    return True
+
+
 #: A deterministic router, so no extra model call is needed to choose. Keyword-based and therefore
 #: imperfect -- a wrong route leaves the model with the wrong drawer, which the measurement will
 #: show rather than hide.
@@ -632,6 +743,52 @@ def drawer_for(question: str) -> str:
     return "numbers" if _NUMBER_QUESTION.search(question or "") else "records"
 
 
+#: THE SOC'S GENERAL-KNOWLEDGE VOCABULARY (§18 amendment 2, 2026-12-05).
+#:
+#: The Ask panel will explain a term only if every word naming it is in here. Core owns the
+#: grammar -- the question frames, the veto list, `SLOT_FUNCTION_WORDS` -- and a capability owns
+#: the words, registered through `AskPanel(concepts=...)` exactly as its tools are. A panel with
+#: no concepts has no general path at all.
+#:
+#: **This list is the promise, so read it as one.** It is deliberately the vocabulary of what this
+#: capability does: web traffic, a WAF and its rule sets, the attack classes those rules detect,
+#: and the words the pipeline itself uses (anomaly scoring, baseline, triage, correlation,
+#: honeytoken). Anything outside it -- `what is kubernetes?`, `what is a secure configuration?` --
+#: goes to the records path and comes back as "no record", which is honest rather than helpful.
+#: Adding a term is a one-line edit here and a deliberate act, not a side effect of a regex.
+#:
+#: Why a list and not a deny-list: see `looks_general` in `core/harness/ask.py`. The deny-list
+#: version let `what is new?`, `what is failing?` and `explain failed logins` through to a model
+#: that had searched nothing, because any one-word predicate fits "what is <slot>".
+SOC_CONCEPTS: frozenset[str] = frozenset("""
+    honeytoken honeytokens honeypot honeypots canary canaries token tokens bait decoy
+    waf firewall ips ids proxy nginx coraza crs modsecurity owasp siem soc soar edr
+    sigma rule rules signature signatures detection detections
+    sql sqli injection injections xss scripting csrf ssrf rce lfi rfi xxe ssti
+    traversal path directory listing enumeration fuzzing scanning scanner reconnaissance recon
+    command shell webshell reverse bind payload payloads
+    anomaly scoring score baseline threshold severity triage correlation
+    false true positive positives negative negatives precision recall
+    brute force bruteforce credential credentials stuffing spraying
+    encoding decoding obfuscation evasion charset utf unicode latin normalisation normalization
+    session cookie cookies authentication auth authorisation authorization bypass
+    privilege escalation impersonation
+    malware ransomware phishing exfiltration lateral movement persistence beacon
+    mitre attck kill chain tactic technique
+    defence defense depth least trust
+    hashing hash encryption tls ssl https certificate
+    vulnerability vulnerabilities exploit exploits cve cvss zero day
+    patch patching hardening sanitisation sanitization validation escaping
+    input output parameterised parameterized prepared statement query queries
+    log logging audit trail custody
+    blind boolean union tautology error based time delay
+    dos ddos flood
+    attack attacks attacker attackers adversary threat actor
+    web http request requests response responses header headers parameter cross site
+    application applications server client browser api endpoint
+""".split())
+
+
 def build_soc_panel(conn: sqlite3.Connection, gateway, *, ledger=None, clock=None) -> AskPanel:
     """A panel that opens ONE drawer per question (§6.1 line 197).
 
@@ -644,6 +801,7 @@ def build_soc_panel(conn: sqlite3.Connection, gateway, *, ledger=None, clock=Non
         clock=clock,
         drawers=DRAWER_TOOLS,
         router=drawer_for,
+        concepts=SOC_CONCEPTS,
     )
     for tool in soc_tools(conn):
         panel.register(tool)

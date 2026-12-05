@@ -60,20 +60,43 @@ SEVERITY_TO_BUCKET = {
 #: regexes for this rule -- the panel's guard omitted "benign", which its own measurement caught --
 #: and two patterns for one rule will always drift apart. Anything that needs this check imports
 #: `check_language`.
+#: ONE ADVERB USED TO DEFEAT THIS WHOLE LIST. Found 2026-12-05, while reading the first batch of
+#: general-knowledge answers (§18 amendment 2): "is definitely safe", "the host is probably safe",
+#: "this is completely clean", "it appears entirely benign", "traffic was mostly normal", "the
+#: address is now secure", "it is still safe" -- every one of them passed, because the pattern
+#: required the judgement word to sit immediately after the verb. Eight of nine phrasings a model
+#: would naturally write were invisible to it, and this is the guard the Ask panel's integrity bar
+#: and every report's language check both rest on.
+#:
+#: So the gap is closed generically rather than by listing the adverbs that happened to come up:
+#: `\w+ly` covers definitely, probably, completely, entirely, mostly, largely, perfectly,
+#: apparently, clearly, and the rest of a class that has no end, and the handful of non-`-ly`
+#: hedges are named. Negation is deliberately NOT in the list: "is not safe" is not a safety claim,
+#: and neither is "is probably not safe", because `not` is not a hedge and stops the match.
+_HEDGE = r"(?:\s+(?:\w+ly|still|now|quite|very|totally|all|pretty|indeed|already|again))*"
+
 _FORBIDDEN_LANGUAGE = (
     (re.compile(
-        r"\b(?:is|are|was|were|looks?|seems?|appears?)\s+(?:to\s+be\s+)?"
+        rf"\b(?:is|are|was|were|looks?|seems?|appears?){_HEDGE}\s+(?:to\s+be\s+)?"
         r"(?:secure|safe|clean|benign|harmless|legitimate|normal|fine)\b", re.I),
      "calls something safe/secure/clean/benign"),
-    (re.compile(r"\bno\s+(?:threats?|attacks?|compromise|malicious|evidence\s+of\s+(?:any\s+)?"
+    # The adjective slot here is a SHORT LIST and not `\w+`, because "no record of threats" and
+    # "no evidence of an attack" are the honest phrasings this whole module exists to encourage.
+    # A generic one-word gap would have flagged them: "record of" is two words, "sign of" is two,
+    # and flagging a correct statement of absence as a safety claim would make the guard useless
+    # in the exact case it is meant to permit.
+    (re.compile(r"\bno\s+(?:\w+ly\s+|known\s+|real\s+|actual\s+|active\s+|further\s+|other\s+"
+                r"|current\s+|remaining\s+)?"
+                r"(?:threats?|attacks?|compromise|malicious|evidence\s+of\s+(?:any\s+)?"
                 r"(?:threat|attack|compromise))\b", re.I),
      "claims there were no threats/attacks/compromise"),
-    (re.compile(r"\ball\s+clear\b", re.I), "says all clear"),
-    (re.compile(r"\bnothing\s+(?:malicious|suspicious|untoward)\b", re.I),
+    (re.compile(r"\ball\s+clear\b|\ball\s+(?:is|looks|seems|appears)\s+clear\b", re.I),
+     "says all clear"),
+    (re.compile(r"\bnothing\s+(?:\w+ly\s+)?(?:malicious|suspicious|untoward)\b", re.I),
      "says nothing malicious"),
     (re.compile(r"\b(?:fully|completely)\s+(?:protected|covered|secure)\b", re.I),
      "claims complete coverage"),
-    (re.compile(r"\bnot\s+(?:been\s+)?(?:compromised|breached|attacked)\b", re.I),
+    (re.compile(r"\bnot\s+(?:\w+ly\s+)?(?:been\s+)?(?:compromised|breached|attacked)\b", re.I),
      "claims nothing was compromised"),
 )
 

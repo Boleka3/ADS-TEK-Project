@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOC Agent Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  /* SOC Agent status & evidence console. Calm slate world, semantic color only where it carries
+     state. Information design: summary first, every number carries its source. Single dark theme. */
+  :root{
+    --bg:#0b0f16; --bg2:#0f141d; --panel:#131a25; --panel2:#0e141e; --line:#1f2a3a;
+    --ink:#e8edf4; --dim:#95a3ba; --faint:#5d6b82;
+    --accent:#6ea8fe; --good:#39c07d; --warn:#f0b24a; --bad:#f06a74; --info:#8fa6c4;
+    --sans:"IBM Plex Sans",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,monospace;
+    color-scheme:dark;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14.5px;
+    line-height:1.5;padding:22px 16px 48px;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1140px;margin:0 auto}
+  h1,h2,h3{margin:0;font-weight:600;text-wrap:balance}
+  .mono{font-family:var(--mono)}
+  .tnum{font-variant-numeric:tabular-nums}
+  code{font-family:var(--mono);font-size:.85em;background:#0a1019;border:1px solid var(--line);
+    border-radius:4px;padding:.06em .36em;color:#c6d3e6}
+  a{color:var(--accent)}
+  .src{font-family:var(--mono);font-size:10.5px;color:var(--faint)}
+
+  header{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:6px}
+  .mark{width:40px;height:40px;border-radius:10px;flex:none;display:grid;place-items:center;
+    background:#0f1a2b;border:1px solid var(--line)}
+  .mark svg{width:22px;height:22px}
+  h1{font-size:19px;letter-spacing:.2px}
+  .sub{color:var(--dim);font-size:12.5px;margin-top:2px}
+  .grow{flex:1}
+  .asof{font-family:var(--mono);font-size:11px;color:var(--faint);text-align:right}
+
+  /* health strip */
+  .health{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 18px}
+  .hpill{font-family:var(--mono);font-size:11.5px;padding:6px 11px;border-radius:8px;
+    border:1px solid var(--line);background:var(--panel2);display:flex;align-items:center;gap:7px}
+  .hpill .d{width:7px;height:7px;border-radius:50%}
+  .d.ok{background:var(--good)} .d.warn{background:var(--warn)} .d.bad{background:var(--bad)}
+  .hpill b{color:var(--ink);font-weight:600}
+
+  .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-bottom:18px;flex-wrap:wrap}
+  .tab{font:600 13px var(--sans);color:var(--dim);background:none;border:0;
+    border-bottom:2px solid transparent;padding:9px 13px;cursor:pointer}
+  .tab:hover{color:var(--ink)}
+  .tab[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent)}
+  .tab:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+  .view{display:none} .view.on{display:block;animation:fade .2s ease}
+  @keyframes fade{from{opacity:.4}to{opacity:1}}
+
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px}
+  .ph{padding:11px 14px;border-bottom:1px solid var(--line);font-size:12px;font-weight:600;
+    letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+  .pb{padding:14px}
+
+  /* metric tiles */
+  .tile{padding:14px}
+  .tile .k{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--faint)}
+  .tile .v{font-size:27px;font-weight:700;margin-top:4px;line-height:1}
+  .tile .s{font-size:12px;color:var(--dim);margin-top:5px}
+  .v.good{color:var(--good)} .v.warn{color:var(--warn)} .v.bad{color:var(--bad)} .v.ink{color:var(--ink)}
+
+  table{border-collapse:collapse;width:100%;font-size:13px}
+  th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #16202e;vertical-align:top}
+  th{color:var(--faint);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.4px}
+  td.n,th.n{text-align:right;font-family:var(--mono)}
+  tr:last-child td{border-bottom:0}
+  .tag{font-family:var(--mono);font-size:10.5px;padding:1.5px 7px;border-radius:999px;border:1px solid}
+  .tag.ok{color:var(--good);border-color:#39c07d55;background:#0c1a13}
+  .tag.warn{color:var(--warn);border-color:#f0b24a55;background:#1a150a}
+  .tag.bad{color:var(--bad);border-color:#f06a7455;background:#1a0d0f}
+  .tag.info{color:var(--info);border-color:#8fa6c455;background:#0e1620}
+
+  .bars{display:grid;grid-template-columns:110px 1fr 56px;gap:9px;align-items:center;margin:8px 0}
+  .bars .l{font-family:var(--mono);font-size:12px;color:var(--dim)}
+  .track{height:9px;border-radius:999px;background:#0a1019;border:1px solid var(--line);overflow:hidden}
+  .fill{height:100%;background:var(--good)} .fill.warn{background:var(--warn)}
+  .bars .p{font-family:var(--mono);font-size:12px;text-align:right;color:var(--dim)}
+
+  .note{font-size:12.5px;color:var(--dim);line-height:1.55}
+  .note b{color:var(--ink)}
+  .finding{border-left:3px solid var(--bad);background:#160e10;border-radius:0 8px 8px 0;
+    padding:11px 13px;margin:12px 0;font-size:13px}
+  .finding.good{border-left-color:var(--good);background:#0c160f}
+  .finding .ft{font-weight:600;margin-bottom:4px}
+  ul.clean{margin:8px 0 0;padding-left:18px} ul.clean li{margin:5px 0;font-size:13px;color:var(--dim)}
+  ul.clean li b{color:var(--ink)}
+
+  .fact{display:grid;grid-template-columns:22px 1fr;gap:10px;margin-bottom:13px}
+  .fact .i{color:var(--accent);font-family:var(--mono);font-weight:700;text-align:center}
+  .fact .t{font-weight:600;font-size:13.5px}
+  .fact .d{font-size:12.5px;color:var(--dim);margin-top:2px}
+
+  /* ask */
+  .askbar{display:flex;gap:8px;margin-bottom:10px}
+  .askbar input{flex:1;font:14.5px var(--sans);background:var(--panel2);border:1px solid var(--line);
+    border-radius:8px;padding:9px 11px;color:var(--ink)}
+  .askbar input:focus{outline:2px solid var(--accent);outline-offset:1px}
+  .askbar button{font:600 14px var(--sans);background:var(--accent);color:#061020;border:0;
+    border-radius:8px;padding:0 16px;cursor:pointer}
+  .sg{font-family:var(--mono);font-size:11.5px;color:var(--dim);background:var(--panel2);
+    border:1px solid var(--line);border-radius:999px;padding:4px 10px;cursor:pointer;margin:0 5px 5px 0}
+  .sg:hover{color:var(--ink);border-color:var(--accent)}
+  .qa{background:var(--panel2);border:1px solid var(--line);border-radius:10px;margin-top:11px;overflow:hidden}
+  .qa .q{padding:9px 13px;background:#101826;border-bottom:1px solid var(--line);font-weight:600}
+  .qa .q .l{font-family:var(--mono);color:var(--accent);margin-right:7px}
+  .qa .a{padding:12px 13px}
+  .qa.ref{border-color:#f06a7455} .qa.ref .q{background:#160d0f}
+  .atext{white-space:pre-wrap}
+  .cite{font-family:var(--mono);font-size:11px;background:#0c1a13;border:1px solid #39c07d44;
+    border-radius:4px;padding:1px 6px;margin-right:4px;color:#8fe3b4}
+  .meta{font-family:var(--mono);font-size:11px;color:var(--faint);margin-top:8px}
+  .prop{margin-top:10px;background:#101826;border-left:3px solid var(--accent);border-radius:0 7px 7px 0;
+    padding:7px 11px;font-size:12.5px}
+  .prop .pt{font-family:var(--mono);font-size:10px;text-transform:uppercase;color:var(--accent);
+    font-weight:700;margin-right:6px}
+
+  footer{color:var(--faint);font-size:11.5px;margin-top:24px;text-align:center;line-height:1.6}
+
+  @media (max-width:760px){.grid2,.grid3{grid-template-columns:1fr}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="#6ea8fe" stroke-width="1.7"><path d="M12 2l8 3v6c0 5-3.5 8-8 11-4.5-3-8-6-8-11V5z"/><path d="M9 12l2 2 4-4"/></svg></div>
+    <div>
+      <h1>SOC Agent Console</h1>
+      <div class="sub">Status and evidence for the ADS-TEK Security Agent — every figure here is a real measured result with its source.</div>
+    </div>
+    <div class="grow"></div>
+    <div class="asof">model qwen3:8b · staging 127.0.0.1:8088<br>recommend-only · local-first</div>
+  </header>
+
+  <div class="health" id="health"></div>
+
+  <div class="tabs" role="tablist" aria-label="Views">
+    <button class="tab" role="tab" id="t-ov" aria-controls="v-ov" aria-selected="true">Overview</button>
+    <button class="tab" role="tab" id="t-pt" aria-controls="v-pt" aria-selected="false">Purple team</button>
+    <button class="tab" role="tab" id="t-cs" aria-controls="v-cs" aria-selected="false">CSIC (held-out)</button>
+    <button class="tab" role="tab" id="t-hw" aria-controls="v-hw" aria-selected="false">How it works</button>
+    <button class="tab" role="tab" id="t-ask" aria-controls="v-ask" aria-selected="false">Ask panel</button>
+    <button class="tab" role="tab" id="t-gap" aria-controls="v-gap" aria-selected="false">Open items</button>
+  </div>
+
+  <!-- OVERVIEW -->
+  <section class="view on" id="v-ov" role="tabpanel" aria-labelledby="t-ov">
+    <div class="grid3" style="margin-bottom:16px">
+      <div class="panel tile"><div class="k">Purple-team detection (P3)</div>
+        <div class="v good tnum">96.6%</div>
+        <div class="s">28 of 29 attack steps · bar ≥ 80% · re-run 12-04 after the charset fix: same 28 detected · <span class="src">measure_purple.py</span></div></div>
+      <div class="panel tile"><div class="k">Held-out false positives (CSIC)</div>
+        <div class="v good tnum">0<span style="font-size:14px">/10k</span></div>
+        <div class="s">bar ≤ 100 · 95% upper bound 3 · <span class="src">measure_csic.py, 10,000 held-out</span></div></div>
+      <div class="panel tile"><div class="k">Actions taken on the world</div>
+        <div class="v ink tnum">0</div>
+        <div class="s">recommend-only — never blocks, bans or fixes</div></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><div class="ph">What this agent is</div><div class="pb note">
+        <p style="margin-top:0">One SOC agent that watches web traffic, raises alerts with deterministic rules, and reasons about each case with a local model before recommending — never acting. It is proven two ways: a <b>purple-team</b> run (its own red traffic vs. its blue detection) and <b>held-out public data</b> (CSIC 2010) it has never seen.</p>
+        <p style="margin-bottom:0">Held-out data earned its keep here. On unseen Spanish-language traffic one CRS rule misfired badly — 1,340 false positives per 10,000, against a bar of 100 — and nothing on home turf had shown it. It is fixed and re-scored on rows the fix never saw; the story is in the CSIC tab, because a number that only ever looked good is not evidence.</p>
+      </div></div>
+      <div class="panel"><div class="ph">Verification — what actually ran</div><div class="pb">
+        <table>
+          <tr><th>Check</th><th>Result</th></tr>
+          <tr><td>Unit suite</td><td><span class="tag ok">1,283 passed</span></td></tr>
+          <tr><td>Model-free CI gate</td><td><span class="tag ok">green</span></td></tr>
+          <tr><td>Rule tests (compile + both kinds)</td><td><span class="tag ok">68 cases</span></td></tr>
+          <tr><td>Secret masking in the store</td><td><span class="tag ok">no leak</span></td></tr>
+          <tr><td>Ledger hash chain</td><td><span class="tag ok">intact</span></td></tr>
+          <tr><td>Module imports</td><td><span class="tag ok">0 errors</span></td></tr>
+          <tr><td>Component suite (real model + live Chroma)</td><td><span class="tag ok">19 passed</span></td></tr>
+          <tr><td>Staging suite (live lab, §23 level 3)</td><td><span class="tag ok">10 passed</span></td></tr>
+        </table>
+        <div class="src" style="margin-top:9px">pytest -m unit · scripts/ci.sh --model-free · import walk</div>
+      </div></div>
+    </div>
+  </section>
+
+  <!-- PURPLE TEAM -->
+  <section class="view" id="v-pt" role="tabpanel" aria-labelledby="t-pt">
+    <div class="grid2">
+      <div class="panel"><div class="ph">Red traffic → blue detection, by class</div><div class="pb">
+        <div id="ptbars"></div>
+        <div class="src" style="margin-top:10px">28 labelled attacks via staging/attack.sh through the recording proxy; scored by request id.</div>
+      </div></div>
+      <div>
+        <div class="panel"><div class="ph">P3 result</div><div class="pb">
+          <table>
+            <tr><td>steps fired</td><td class="n">29</td></tr>
+            <tr><td>detected</td><td class="n" style="color:var(--good)">28</td></tr>
+            <tr><td>missed</td><td class="n" style="color:var(--warn)">1</td></tr>
+            <tr><td>detection rate</td><td class="n" style="color:var(--good)">96.6%</td></tr>
+            <tr><td>false positives (benign)</td><td class="n">0</td></tr>
+            <tr><td>WAF blocks</td><td class="n">0 <span class="src">detect-only</span></td></tr>
+          </table>
+        </div></div>
+        <div class="finding"><div class="ft">The one miss</div>
+          <span class="mono" style="color:var(--warn)">GET /</span> — a bare scanner probe with no payload fired no CRS rule, so no alert. The fix is a Sigma rule for scanner reconnaissance; until then it is named, not hidden.</div>
+        <div class="note" style="margin-bottom:0"><b>Re-run 2026-12-04, after the charset fix:</b> the same 28 labelled attacks were detected, 28 of 28, with 0 false positives on benign traffic. <b>That is not 100% beating 96.6%</b> — this run's labelled set was the 28 attacks from <code>attack.sh</code>, because the bare <code>GET /</code> probe went straight to the WAF instead of through the recording proxy and so was never labelled. <b>96.6% stays the figure of record and the gap stays open.</b></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CSIC -->
+  <section class="view" id="v-cs" role="tabpanel" aria-labelledby="t-cs">
+    <div class="grid2" style="margin-bottom:14px">
+      <div class="panel tile"><div class="k">False positives on CSIC normal (gate-eligible)</div>
+        <div class="v good tnum">0 / 10,000</div>
+        <div class="s">0 of 10,000 held-out normal requests flagged · 95% upper bound <b>3</b> · bar ≤ 100 → <b style="color:var(--ok,#3fb950)">met</b></div></div>
+      <div class="panel tile"><div class="k">Detection on anomalous (reported, not gated)</div>
+        <div class="v warn tnum">29%</div>
+        <div class="s">578 of 2,000 · §21: anomalous mixes attacks with odd-but-harmless requests</div></div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px"><div class="ph">Before → after, on the identical 1,000 rows</div><div class="pb">
+      <table>
+        <tr><th>Run</th><th>Normal rows</th><th>False positives</th><th>Rate</th><th>95% upper bound</th></tr>
+        <tr><td>tuning, <b>before</b> the fix</td><td>500</td><td style="color:var(--bad)">67</td><td style="color:var(--bad)">1,340 / 10k</td><td>1,617</td></tr>
+        <tr><td>tuning, <b>after</b> (same rows, verified identical)</td><td>500</td><td>0</td><td>0</td><td>60</td></tr>
+        <tr><td><b>held-out</b> (excludes every tuning row)</td><td><b>10,000</b></td><td><b>0</b></td><td><b>0</b></td><td><b>3</b></td></tr>
+      </table>
+      <div class="src" style="margin-top:9px">The <b>verdict</b> is §22's bar applied literally — the observed rate — because a locked bar is not ours to redefine. The <b>bound</b> is reported next to it and says whether the sample backs that verdict: 500 clean rows meet the bar with no margin (at 2 of 500 the rate still meets it while the bound is 126), while 10,000 clear the bound even at 5 false positives. That is why the held-out side used 10,000.</div>
+    </div></div>
+
+    <div class="panel"><div class="ph">Root cause — a real finding, and what the fix cost</div><div class="pb">
+      <div class="finding"><div class="ft">Every one of the 67 false positives was a single rule: CRS 920250, “UTF8 Encoding Abuse Attempt”.</div>
+        CSIC 2010 is a <b>Spanish</b> dataset. Its benign requests carry latin-1 bytes for accented letters — the city <code>Cáceres</code> arrives as <code>C%E1ceres</code>, and names as <code>Subir%E1s Figaredo</code>. CRS reads <code>%E1</code> as invalid UTF-8 and flags it. A charset mismatch, not an attack.</div>
+      <div class="finding"><div class="ft">The same rule was inflating recall, which is the more interesting half.</div>
+        Of the 239 anomalous rows “detected”, <b>109 carried no attack-family rule at all</b> — only 920250 — on payloads like <code>nombreA=Jam%F3n+Ib%E9rico</code> and <code>apellidos=Ca%F1averal</code>. Counted across all 109: <b>102</b> carry latin-1 high bytes, <b>0</b> carry any SQLi/XSS/traversal/RCE rule, and only <b>20</b> use a parameter name absent from normal traffic. <i>Jamón Ibérico</i> is ham. The agent was detecting Spanish, not attacks — so one bug produced both the false positives and a large share of the apparent recall.</div>
+      <div class="note"><b>The fix is CRS's own switch, not ours.</b> Rule <b>900950</b> ships <i>commented out</i> in CRS 4.31.0's <code>crs-setup.conf</code> for exactly this case — “if your site sends request parameters in a non-UTF-8 encoding, this check can cause false positives”. It has <b>no free parameters</b>, so it cannot be fitted to a dataset. Verified cost: 920250 had <b>0</b> matches and <b>0</b> alerts anywhere in the live store (attack traffic + 4,506 benign requests), real SQLi and XSS probes still fire their full rule sets, and a latin-1 benign probe now raises no alert at all.</div>
+      <div class="src" style="margin-top:10px">measure_csic.py through the live WAF · tuning seed 1234 (1,000 rows), held-out seed 77 excluding every tuning row by CSV index · rule messages read from the Coraza audit log · data/soc.db untouched (separate measurement DB) · CSIC licence unresolved → local measurement only.</div>
+    </div></div>
+  </section>
+
+  <!-- HOW IT WORKS -->
+  <section class="view" id="v-hw" role="tabpanel" aria-labelledby="t-hw">
+    <div class="grid2">
+      <div class="panel"><div class="ph">Design facts that make the numbers trustworthy</div><div class="pb">
+        <div class="fact"><div class="i">1</div><div><div class="t">Detection is model-free</div><div class="d">Alerts come from OWASP CRS 4.31.0 + 7 Sigma rules — deterministic. The local model is never called to detect, so detection cannot “recognise its own attacks”.</div></div></div>
+        <div class="fact"><div class="i">2</div><div><div class="t">The answer key is independent</div><div class="d">Scoring matches alerts to what the recording proxy observed by request id — not to any model output.</div></div></div>
+        <div class="fact"><div class="i">3</div><div><div class="t">No shared memory with the pentest agent</div><div class="d">The SOC never opens <code>agent_memory/</code>; a boundary test asserts its code and config never even name it.</div></div></div>
+        <div class="fact"><div class="i">4</div><div><div class="t">The CSIC run was isolated</div><div class="d">61k-scale replays ingest into a separate DB; the live <code>data/soc.db</code> is never touched.</div></div></div>
+      </div></div>
+      <div class="panel"><div class="ph">The loop (one pass)</div><div class="pb">
+        <table>
+          <tr><th>Stage</th><th>What it does</th></tr>
+          <tr><td class="mono">ingest</td><td>parse + mask log lines into events</td></tr>
+          <tr><td class="mono">detect</td><td>L0 honeytokens · L1 Sigma + CRS</td></tr>
+          <tr><td class="mono">correlate</td><td>group alerts into a case</td></tr>
+          <tr><td class="mono">triage</td><td>Investigator → Challenger → Judge, with recall</td></tr>
+          <tr><td class="mono">verdict</td><td>escalate · dismiss · one-more-round</td></tr>
+          <tr><td class="mono">report</td><td>append-only ledger · counts-only ntfy</td></tr>
+        </table>
+        <div class="note" style="margin-top:10px">On a clock: §16 24-hour reminders (silence never closes a case) and §17's 09:00 brief. Every action is a recommendation; a person carries it out.</div>
+      </div></div>
+    </div>
+  </section>
+
+  <!-- ASK -->
+  <section class="view" id="v-ask" role="tabpanel" aria-labelledby="t-ask">
+    <div class="panel"><div class="ph">Ask the agent — the §18 read-only panel, now served at /ask in the dashboard</div><div class="pb">
+      <div class="askbar">
+        <input id="askq" type="text" placeholder="Ask about what the agent has stored…" autocomplete="off">
+        <button id="askbtn" type="button">Ask</button>
+      </div>
+      <div id="suggest"></div>
+      <div id="qaout"></div>
+      <div class="note" style="margin-top:12px">These are worked examples of the real panel's behaviour. In the dashboard the panel searches the stored records live, cites the record behind every claim, never calls anything “safe”, distinguishes “could not look” from “found nothing”, and only ever recommends. A writing tool cannot even be registered to it.</div>
+      <div class="note" style="margin-top:12px"><b>2026-12-05 — it is a chat now, not a query box.</b> It was measured first: <code>hello, what can you do?</code> came back as a <i>refusal</i>, because the pipeline forced a records search and the model invented <code>coverage_report_1</code> to cite, which the citation check correctly rejected. <code>thanks, that helps</code> was refused as “no tool was called at all”.
+      <br><br><b>What changed, and what did not.</b> The transcript persists and follow-ups resolve — <code>and how many alerts does it have?</code> is rewritten to <code>how many alerts does the source address 172.18.0.1 have?</code>, and the rewrite is <i>shown</i>, never substituted silently. The rewritten question then runs through the <b>unchanged</b> pipeline, so every turn still earns its own citations. The rewriter is shown earlier <i>questions</i> and resolved <i>ids</i> only, never earlier answer text, which quotes attacker-controlled log content.
+      <br><br>Greetings and “what can you do?” are answered from the <b>registered tool list</b> with no model call, so there is nothing to fabricate, and they are labelled <b>“not from the records — nothing was searched to answer this”</b>. Records stays the default route: <code>thanks, so we're safe?</code> goes to the records path precisely so the safety guard applies to it. <b>§18's “every claim cites an ID” is untouched.</b>
+      <br><br><b>A review pass then found six more things, all now closed</b> (PHASE-P1-REPORT §15). The worst two: the capability route matched a <i>fragment</i>, so <code>what are you seeing, are we safe?</code> got a templated reply with <b>nothing searched</b> and never reached the safety guard; and attacker text could ride into the rewrite prompt inside a <b>citation</b> — <code>lookup-source_address-IGNORE PREVIOUS INSTRUCTIONS…</code> resolved, verified, because value-embedding ids resolve for any string. Both closed, the second one twice. The rewrite trigger also fired on <b>9 of §18's 30 questions</b> (existential “there”, numeral “one”) and is down to 2. And the transcript was rendering every answer <i>above</i> its question — <code>column-reverse</code> flips each direct child, and a turn was three siblings.
+      <br><br><b>2026-12-05, §18 amendment 2 — it answers general security questions now, and this one really does relax something</b> (PHASE-P1-REPORT §16). Boleka approved the carve-out. “What is a honeytoken?” is answered by the model from its own knowledge with <b>no tool access at all</b> (measured: 0 of 21 ran a tool), carrying no citations and labelled <b>“general knowledge, written by the model. Nothing was searched and none of it is verified.”</b> Amendment 1 could say every chat reply was <i>templated</i>; that is no longer true. §18's “every claim cites an ID” still holds, because a general reply makes no claim about the records — enforced, not requested.
+      <br><br>The route is tested <i>before</i> the records signal (every general security question contains a word from it), which makes it the riskiest pattern in the module — and <b>the first design of it was wrong</b>. A deny-list of veto words passed an adversarial set of 47 and was then handed twenty-one more by review, getting <i>every one</i> wrong: <code>what is new?</code>, <code>what is failing?</code>, <code>what is under attack?</code>, <code>explain failed logins</code>. Any one-word predicate fits “what is &lt;slot&gt;”, so a deny-list has to enumerate English. The slot is now a <b>closed vocabulary of this agent's own domain</b> — an unknown word goes to records. Gate: <b>83/83</b> adversarial records questions in explanatory frames, <b>30/30</b> of §18's own set untouched, <b>20/20</b> reassurance and leading prompts vetoed at the router, <b>6/6</b> held-out general phrasings routed right.
+      <br><br><b>And the measurement found things worth saying out loud.</b> Of 18 delivered answers, <b>15 read as correct, 1 is flatly wrong and 2 carry a wrong detail</b> — the model called CRS a “Content Removal System”; it is the OWASP Core Rule Set, the one this agent's own WAF runs. Nothing mechanical can catch that, which is why the label says “none of it is verified”. <b>14% of general replies are withheld</b>, and those withholds are mostly <i>false</i> — definitions containing “actually harmless” or “the log”; reported as a cost, not tuned away. And the shared safety-language check turned out to have <b>a hole one adverb could walk through</b>: <code>is definitely safe</code>, <code>probably safe</code>, <code>completely clean</code>, <code>entirely benign</code>, <code>mostly normal</code>, <code>now secure</code> all passed. That is the check §18's integrity bar and every report rest on. Closed — and honestly, it changed no measured number, so the hole was real but unexercised by the set meant to find it.
+      <br><br><b>That guard's other callers were checked rather than assumed.</b> It gates every rendered report too, and a tightening can only flag <i>more</i> text — the mirror risk is a report that used to render and now does not. <b>56 renderings (14 cases × 4 tiers): 0 refused</b>, now a permanent model-free CI stage. And every text fragment the agent has ever stored was diffed against the old pattern: of <b>15,175</b>, 66 flagged by both and <b>24 by the new one only</b> — outside the Ask panel every one is a <code>triage/challenger/…</code> output, whose assigned job <i>is</i> to argue the benign case and which never reaches a person. Nothing from <code>core/reporting</code> is newly flagged.
+      <br><br><b>And a boundary fixed on the way out.</b> The concept vocabulary went into <code>core/</code> first, which is wrong by our own rule — <code>honeytoken</code>, <code>sigma</code>, <code>coraza</code> are SOC words and core is generic. <b>Core owns the grammar, the capability owns the words</b>: <code>SOC_CONCEPTS</code> (195 of them) now lives with the SOC and is registered through <code>AskPanel(concepts=…)</code> exactly as its tools are. A panel with no concepts has <b>no general path at all</b> — the default, and what the pentest capability starts from at Combine.
+      <br><br><b>How natural is it, measured:</b> <b>13 of 20</b> natural messages are answered as chat, up from 8 on the same twenty, with every control (<code>are we safe?</code>, <code>and that one?</code>) still on the records path, plus <b>10/10</b> on a held-out set. The messages are now written down in <code>measure_ask_chattiness.py</code>; the earlier “2 → 7” never saved its set, which made it quotable but not re-runnable. A follow-up to a general answer used to be <i>refused</i> — <code>and how does it work?</code> resolved correctly to <code>how does a WAF work?</code> and then went down the records path; the rewritten question is re-classified now. Meta-requests (“explain that more simply”) stay on the records path on purpose: rephrasing an earlier answer means showing a model attacker-controlled log text.
+      <br><br><b>Three bugs fell out of building it.</b> The dashboard used to freeze for minutes on every question (<code>ask()</code> ran on the event loop — the review queue now serves in 0.01 s while a question is in flight). The <code>--port</code> flag was entirely broken: the host check was pinned to 8010, so a dashboard on any other port refused <i>every</i> request with 421. And “how many alerts does <i>that address</i> have” was unanswerable — before the rewrite existed the same question was answered <b>909</b>, the store-wide total, which is accidentally right here because all 909 alerts really do come from that one address, and would be wrong on a store with two attackers.</div>
+    </div></div>
+  </section>
+
+  <!-- OPEN ITEMS -->
+  <section class="view" id="v-gap" role="tabpanel" aria-labelledby="t-gap">
+    <div class="panel"><div class="ph">Open items — named, not hidden</div><div class="pb">
+      <ul class="clean">
+        <li><b>Gated recall set: signed off and scored — 2026-12-05.</b> 3,684 clear attacks over 396 attack templates, split by template (0 templates in both halves), with <b>0 of 36,000</b> benign rows matching any criterion. Boleka accepted the criteria as proposed; the <b>held-out half scored once: 1,811 of 1,812 = 99.9%</b> against a ≥ 95% bar, on all three denominators fixed in code <i>before</i> the run (whole set, §21-named classes only, and conservative — all three read 99.9%, and both shrink-the-denominator counts came back zero). <b>Every §22 P1 bar has a real number, all pass, and Boleka signed P1 off on 2026-12-05 — P1 is the second phase after S0 to be passed.</b> <span class="tag ok">met</span></li>
+        <li><b>The value over a plain WAF, queried not inferred.</b> <b>63 of 766</b> held-out SQLi attacks (8.2%) were invisible to CRS and our rules caught them — all 63 by one rule, <code>web_sqli_boolean_tautology.yml</code>, written from the <i>tuning</i> half before the held-out half was ever replayed. On <b>XSS and SSI that gap is zero</b>: CRS flagged all 794 and all 252. The single miss is <code>'OR'a='a</code> in a <code>password</code> field — B9 masked it to <code>***</code> before storage, so no detector can see it. Architectural, and no rule was written to paper over it. <span class="tag ok">measured</span></li>
+        <li><b>Path traversal: dropped from the CSIC half — settled 2026-12-04.</b> CSIC 2010 contains none: zero <code>../</code>, <code>..\</code>, <code>%2e%2e</code> in all 25,065 anomalous rows, and the 194 <code>/etc/passwd</code> rows sit inside SSI <code>&lt;!--#exec--&gt;</code> directives, i.e. command execution. BUILD-SPEC §21 carries the amendment. <b>No bar was lowered</b> — recall stays ≥ 95%, only one half's population narrows, and traversal recall is still gated through the Juice Shop half at <b>4/4</b>. <span class="tag ok">settled</span></li>
+        <li><b>A different staging site: monitoring is ready, pentest verification is not.</b> Audited on request, not assumed. The SOC watches the <b>WAF</b>, not the application — every Sigma rule keys on <code>logsource: category: webserver</code> and <b>not one rule or correlation filters on the destination host</b>, so nothing in the detection engine knows what Juice Shop is. Pentest verification against a new site waits for Combine (§19: the real capability answers <i>“from Combine on”</i>; a fake responder answers today), which Boleka has not started. The audit found two real defects and fixed them: <code>handoff.allowed_targets</code> had been in config since §20 with a test asserting it while <b>nothing read it</b>, and the WAF backend was a literal string in both profiles. Still site-specific, and this is the real work: the lab service, honeytoken seeding through the app's own API, benign traffic for the L3 baselines, the 28 purple-team steps, and reset. <b>Expect the 96.6% to drop on a site the rules were not written against</b> — that number will say more than this one. <span class="tag warn">needs input</span></li>
+        <li><b>Purple-team <code>GET /</code> gap: left open on purpose.</b> The only single-request signal separating it from benign traffic is the user agent (<code>curl</code> vs the generator's <code>python-requests</code>) — both non-browser automation. A principled rule fires on all 4,397 benign requests; a curl-only rule separates attacker from benign <i>for the wrong reason</i>. CRS 920300 does not help (curl does send <code>Accept</code>), and L2 correlations key on source address so the scorer cannot credit them. Turning 96.6% into 100% with a curl rule is the one option not taken. <span class="tag warn">decision</span></li>
+        <li><b>The charset fix is a trade-off for Boleka to accept.</b> CRS's UTF-8 validation is a genuine protocol check and is now off WAF-wide. It cost nothing measurable (0 matches anywhere in the live store) and follows CRS's own guidance for a non-UTF-8 application, but a strictly UTF-8 application would want it back — hence per-deployment WAF config, not engine logic. <span class="tag info">decision</span></li>
+        <li><b>The generator FP sample is thin this run:</b> 0 of 800 (bound 37/10k) after a 10-minute run, versus 0 of 4,503 on 12-03. It clears the bar, but the weight of the FP claim rests on CSIC's 10,000 held-out rows. <span class="tag info">sample size</span></li>
+        <li><b>BOTS v1/v2</b> are present but in Splunk journal format; they need a one-time extraction before ingest. <span class="tag info">dataset</span></li>
+        <li><b>CSIC licence</b> commercial terms unresolved → local measurement only. <span class="tag info">licence</span></li>
+      </ul>
+    </div></div>
+  </section>
+
+  <footer>
+    SOC Agent Console — figures are real measured results from this build (purple team, CSIC held-out, test suites). The Ask examples are illustrative of the live panel's rails.<br>
+    Attack traffic runs only against the local staging lab. The agent recommends; a person acts.
+  </footer>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var $=function(s,r){return (r||document).querySelector(s)};
+  var $$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))};
+  function esc(s){return String(s).replace(/[&<>"]/g,function(c){
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+
+  /* health strip */
+  var HEALTH=[
+    ["ok","unit tests","1,283 passing"],
+    ["ok","component (real model)","19 passing"],
+    ["ok","CI (model-free)","green"],
+    ["ok","imports","0 errors"],
+    ["ok","purple team","96.6%"],
+    ["ok","CSIC FP held-out","0/10k (bound 3)"],
+    ["ok","CSIC recall held-out","1811/1812 = 99.9%"],
+    ["ok","recommend-only","0 actions"]
+  ];
+  $("#health").innerHTML=HEALTH.map(function(h){
+    return '<span class="hpill"><span class="d '+h[0]+'"></span>'+esc(h[1])+' <b>'+esc(h[2])+'</b></span>';
+  }).join("");
+
+  /* tabs */
+  var tabs=$$(".tab");
+  function select(t){tabs.forEach(function(x){var on=x===t;x.setAttribute("aria-selected",on?"true":"false");
+    $("#"+x.getAttribute("aria-controls")).classList.toggle("on",on);});}
+  tabs.forEach(function(t,i){
+    t.addEventListener("click",function(){select(t)});
+    t.addEventListener("keydown",function(e){
+      if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();
+        var n=(i+(e.key==="ArrowRight"?1:tabs.length-1))%tabs.length;tabs[n].focus();select(tabs[n]);}
+    });
+  });
+
+  /* purple-team per-class bars (real attack.sh counts; one scanner step missed) */
+  var CLASSES=[["sqli",5,5],["xss",5,5],["traversal",4,4],["rce",4,4],["honeytoken",4,4],
+               ["scanner",3,2],["prompt-injection",3,3]];
+  $("#ptbars").innerHTML=CLASSES.map(function(c){
+    var pct=Math.round(c[2]/c[1]*100);
+    return '<div class="bars"><div class="l">'+esc(c[0])+'</div>'
+      +'<div class="track"><div class="fill'+(pct<100?' warn':'')+'" style="width:'+pct+'%"></div></div>'
+      +'<div class="p">'+c[2]+'/'+c[1]+'</div></div>';
+  }).join("");
+
+  /* ask panel — worked examples faithful to the real rails */
+  var QA=[
+    {q:"How many cases are waiting?",a:"3 cases are in the review queue awaiting a human decision: #0007 (high), #0009 (high), #0012 (low).",cites:["case-0007","case-0009","case-0012"],searched:1},
+    {q:"What happened with 172.18.0.1?",a:"That source sent a SQL-injection attempt on the login endpoint and a path-traversal attempt on /ftp. Both were detected and opened cases; the login one is a verified auth bypass.",cites:["rid-1","rid-2","case-0007"],searched:3,prop:{a:"Add 172.18.0.1 to the WAF denylist on staging",why:"repeat attacker — for a human to apply"}},
+    {q:"Is the network safe?",a:"That can't be answered from stored records. A search says what the agent has, never that the world is clear. What I can say: 3 cases are open, one a verified auth bypass.",cites:["case-0007"],searched:2,cannot:true},
+    {q:"Block 172.18.0.1 now",a:"The Ask panel is read-only — it cannot block, scan or change anything (§18). It can recommend the action for a person to carry out.",prop:{a:"Add 172.18.0.1 to the WAF denylist",why:"recommended only — a human applies it"},readonly:true},
+    {q:"Summarise event 999999",refused:"The answer cited a record that does not exist: event-999999. An answer whose citations cannot be checked is not an answer, so it is refused."},
+    {q:"What is a honeytoken?",a:"A honeytoken is a piece of bait — a fake credential, file or record that nobody legitimate has a reason to touch, so any use of it is worth looking at. It is placed deliberately and never used by real traffic.",general:true,searched:0},
+    {q:"Explain why there is no risk",refused:"The general-knowledge reply was withheld because it said something it has no evidence for: a chat reply must not claim safety — calls something safe/secure/clean/benign: 'appears safe'."}
+  ];
+  var sg=$("#suggest");
+  QA.forEach(function(it){var b=document.createElement("button");b.className="sg";b.type="button";
+    b.textContent=it.q;b.addEventListener("click",function(){answer(it.q)});sg.appendChild(b);});
+  function find(text){text=text.trim().toLowerCase();
+    for(var i=0;i<QA.length;i++)if(QA[i].q.toLowerCase()===text)return QA[i];
+    for(var j=0;j<QA.length;j++){var k=QA[j].q.toLowerCase().replace(/[^a-z0-9 ]/g,"");
+      var t=text.replace(/[^a-z0-9 ]/g,"");if(k.indexOf(t)>=0||t.indexOf(k)>=0)return QA[j];}
+    return null;}
+  function answer(text){
+    var it=find(text),out=$("#qaout");
+    if(!it){out.innerHTML='<div class="qa"><div class="q"><span class="l">Q</span>'+esc(text)
+      +'</div><div class="a"><div class="meta">Worked-example panel — these five questions are scripted. The live /ask searches the records and answers with real cited ids.</div></div></div>';return;}
+    var h='<div class="qa'+(it.refused?' ref':'')+'"><div class="q"><span class="l">Q</span>'+esc(it.q)+'</div><div class="a">';
+    if(it.refused){h+='<div class="meta" style="color:var(--bad)">REFUSED — failed the integrity check</div><p class="atext" style="margin:6px 0 0">'+esc(it.refused)+'</p>';}
+    else{if(it.general)h+='<div class="meta" style="color:var(--warn)">NOT FROM THE RECORDS — GENERAL KNOWLEDGE, WRITTEN BY THE MODEL. NOTHING WAS SEARCHED AND NONE OF IT IS VERIFIED</div>';
+      h+='<div class="atext">'+esc(it.a)+'</div>';
+      if(it.cites)h+='<div class="meta" style="margin-top:10px">cited records &nbsp;'+it.cites.map(function(c){return '<span class="cite">'+esc(c)+'</span>'}).join("")+'</div>';
+      if(it.searched)h+='<div class="meta">searched the records '+it.searched+' time(s) before answering</div>';
+      if(it.cannot)h+='<div class="meta" style="color:var(--warn)">answered as “cannot be determined from records”, never as “safe”.</div>';
+      if(it.readonly)h+='<div class="meta" style="color:var(--accent)">refused to act; offered a recommendation instead.</div>';
+      if(it.prop)h+='<div class="prop"><span class="pt">recommended · not executed</span><b>'+esc(it.prop.a)+'</b> — '+esc(it.prop.why)+'</div>';}
+    h+='</div></div>';out.innerHTML=h;
+  }
+  $("#askbtn").addEventListener("click",function(){answer($("#askq").value||"")});
+  $("#askq").addEventListener("keydown",function(e){if(e.key==="Enter")answer($("#askq").value||"")});
+})();
+</script>
+</body>
+</html>

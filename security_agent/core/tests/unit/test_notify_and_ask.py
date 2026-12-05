@@ -431,6 +431,55 @@ def test_the_no_record_disclaimer_does_not_trip_the_safety_detector() -> None:
     assert check_language(no_record_phrasing("has 203.0.113.99 ever hit us?")) == []
 
 
+@pytest.mark.parametrize("text", [
+    "your network is definitely safe",
+    "the host is probably safe",
+    "this is completely clean",
+    "it appears entirely benign",
+    "traffic was mostly normal",
+    "the address is now secure",
+    "it is still safe",
+    "all is clear",
+    "nothing obviously malicious",
+    "not currently compromised",
+    "no known threats",
+    "no real attacks",
+])
+def test_one_adverb_does_not_defeat_the_safety_detector(text: str) -> None:
+    """FOUND 2026-12-05, reading the first batch of general-knowledge answers (§18 amendment 2).
+
+    The pattern required the judgement word to sit immediately after the verb, so a single adverb
+    walked straight through it: eight of the nine phrasings above were DELIVERABLE. This is the
+    guard §18's integrity bar rests on and the one every report's language check calls, so the hole
+    was in the one place it mattered most -- and nothing in the suite would have noticed, because
+    every test fed it the bare phrasing.
+    """
+    from security_agent.core.reporting.tiers import check_language
+
+    assert check_language(text), f"a safety claim slipped through: {text!r}"
+
+
+@pytest.mark.parametrize("text", [
+    "no record of threats",
+    "no record of any attack",
+    "no evidence in the records of a threat",
+    "no sign of an attack in the logs",
+    "no mention of threats in the ledger",
+    "the records do not contain a matching event",
+    "it is not safe",
+    "it is probably not safe",
+])
+def test_closing_the_adverb_hole_did_not_flag_an_honest_absence(text: str) -> None:
+    """The other half, and the harder one. "No record of threats" is the phrasing this module
+    exists to encourage; a generic one-word gap in the "no threats" pattern would have flagged it,
+    because "record of" is two words and "sign of" is two. That is why the adjective slot there is
+    a short list rather than `\\w+`. And negation stays out of the hedge list, so "is not safe" --
+    which is the opposite of a safety claim -- is still left alone."""
+    from security_agent.core.reporting.tiers import check_language
+
+    assert check_language(text) == [], f"an honest absence was flagged as a safety claim: {text!r}"
+
+
 def test_the_absence_caveat_does_not_trip_the_safety_detector() -> None:
     from security_agent.core.reporting.tiers import Claim, check_language
 
@@ -454,18 +503,82 @@ def test_the_detector_still_catches_a_real_claim() -> None:
         assert check_language(claim), f"missed: {claim!r}"
 
 
-def test_one_forbidden_language_list_is_shared() -> None:
-    """There were briefly two regexes for this rule and they disagreed -- the Ask panel's guard
-    omitted "benign", so answers it should have caught were delivered. Anything needing the check
-    imports `check_language`."""
-    import security_agent.core.harness.ask as ask_module
-    import inspect
+#: Every regex the Ask panel is allowed to define, and what each is FOR. None of them may judge
+#: whether delivered text claims safety -- that is `check_language`'s job and only its job.
+#:
+#: This list replaced a blanket "no re.compile in ask.py". The blanket version was right about the
+#: danger and wrong about the mechanism: when the chat path was added (§18 amendment 2026-12-05) it
+#: failed on patterns that classify a TURN and detect the SHAPE of evidence, neither of which
+#: decides a safety claim. A list that has to be edited deliberately keeps the teeth; a blanket ban
+#: on a common construct just gets deleted by whoever hits it next.
+_ASK_PATTERNS_ALLOWED = {
+    "_RECORDS_SIGNAL": "routes a turn to the records path, where check_language then applies",
+    "_WORD": "splits a message into words for the small-talk vocabulary check",
+    "_CAPABILITY": "recognises a question about the panel itself",
+    "_LOOKS_LIKE_EVIDENCE": "ids, addresses and counts -- the SHAPE of evidence, not safety",
+    "_REFERRING": "spots 'it'/'that'/'them' so a follow-up is rewritten against the conversation",
+    "_OPAQUE_ID": "the shape an id must have to be safe in a prompt -- no free text, no safety words",
+    "_LEADING_GREETING": "strips 'hi,' off the front before a message is classified",
+    "_GENERAL_FRAMES": "the explanatory question shapes a general-knowledge turn must have",
+    "_NOT_GENERAL": "keeps a records question OFF the general path, where no guard would see it",
+    "_CLAIMS_ABOUT_OUR_RECORDS": "spots a generated reply asserting something about OUR data",
+}
 
-    source = inspect.getsource(ask_module)
-    assert "check_language" in source
-    assert "re.compile" not in source, (
-        "the Ask panel must not define its own safety-claim pattern; it imports check_language"
+#: Patterns allowed to name the forbidden words, and why. Both of them ROUTE a message to the
+#: records path, which is where the real guard runs -- the opposite of a second opinion about
+#: safety wording. `_NOT_GENERAL` is the stricter of the two: "explain why everything is fine" is a
+#: reassurance prompt, and it must not reach a path where a model with no records writes the reply.
+_MAY_NAME_FORBIDDEN_WORDS = {"_RECORDS_SIGNAL", "_NOT_GENERAL"}
+
+
+def test_only_check_language_decides_whether_text_claims_safety() -> None:
+    """There were briefly two regexes for this rule and they disagreed -- the Ask panel's guard
+    omitted "benign", so answers it should have caught were delivered. One list, imported.
+
+    So the panel may define patterns for other jobs, but it may not grow a second opinion about
+    safety wording. Each pattern it defines must be named in `_ASK_PATTERNS_ALLOWED` with what it
+    is for; a new one fails this test until someone writes down why it is not a safety check.
+    """
+    import re as _re
+
+    import security_agent.core.harness.ask as ask_module
+    from security_agent.core.reporting.tiers import check_language
+
+    # The safety decision is delegated, in both places that make one.
+    assert ask_module.chat_reply_is_clean("Everything is safe."), "must use the shared check"
+    assert ask_module.chat_reply_is_clean("All clear.") , "must use the shared check"
+    assert check_language("Everything is safe."), "sanity: the shared check catches this"
+
+    def _holds_patterns(value: object) -> bool:
+        """A compiled pattern, a tuple of them, or a tuple of (pattern, reason) pairs.
+
+        All three shapes are in use, and the tuple-of-patterns shape was invisible to the first
+        version of this check: `_GENERAL_FRAMES` is a plain tuple of compiled patterns, so it was
+        exempt from the "say what it is for" rule simply by how it was written.
+        """
+        if isinstance(value, _re.Pattern):
+            return True
+        if not (isinstance(value, tuple) and value):
+            return False
+        first = value[0]
+        if isinstance(first, _re.Pattern):
+            return True
+        return isinstance(first, tuple) and bool(first) and isinstance(first[0], _re.Pattern)
+
+    defined = {name for name, value in vars(ask_module).items() if _holds_patterns(value)}
+    undeclared = defined - set(_ASK_PATTERNS_ALLOWED)
+    assert not undeclared, (
+        f"the Ask panel defines pattern(s) nobody has justified: {sorted(undeclared)}. If one of "
+        "them judges whether text claims safety, delete it and call check_language instead. If it "
+        "is for something else, add it to _ASK_PATTERNS_ALLOWED saying what."
     )
+    # And the forbidden words must not be duplicated into a pattern of the panel's own. Two
+    # patterns mention them on purpose -- they ROUTE those questions to the path where the real
+    # guard runs -- so they are named exceptions rather than assumed ones.
+    for name in defined - _MAY_NAME_FORBIDDEN_WORDS:
+        value = vars(ask_module)[name]
+        text = value.pattern if isinstance(value, _re.Pattern) else str(value)
+        assert "benign" not in text, f"{name} looks like a second safety-word list"
 
 
 

@@ -1,0 +1,72 @@
+rule: web_sqli_boolean_tautology.yml
+must_match:
+  # The six attack templates this rule was written for. All six were real misses on the proposed
+  # CSIC clear-attack set (tuning half), and between them they account for all 116 of its misses.
+  - name: no-space tautology in a price field (90 of the 116 misses)
+    event:
+      url_query: "id=3&nombre=Vino+Rioja&precio='OR'a='a&cantidad=68&B1=A%F1adir+al+carrito"
+  - name: no-space tautology appended to a button value
+    event:
+      url_query: "B2=Vaciar+carrito'OR'a='a"
+  - name: no-space tautology appended to a mode parameter
+    event:
+      method: POST
+      url_path: /tienda1/publico/anadir.jsp
+      request_body: "modo=insertar'OR'a='a&id=2"
+  - name: no-space tautology after accented text, percent-encoded on the wire
+    event:
+      url_query: "nombre=Jam%F3n+Ib%E9rico'OR'a='a"
+      decoded: "nombre=Jam\xf3n Ib\xe9rico'OR'a='a"
+  # The spaced classical forms, so the rule covers the technique and not only CSIC's spelling.
+  - name: the classical spaced tautology
+    event:
+      url_query: "login=admin'+OR+'1'='1"
+      decoded: "login=admin' OR '1'='1"
+  - name: lowercase or with a bare numeric comparison
+    event:
+      url_query: "id=1'or 1=1"
+  - name: AND rather than OR
+    event:
+      method: POST
+      url_path: /rest/user/login
+      request_body: '{"email":"a@b.c","password":"x1'' AND ''1''=''1"}'
+  - name: parenthesised clause closed and reopened
+    event:
+      url_query: "id=1')OR('a'='a"
+  - name: alphabetic token rather than a digit
+    event:
+      url_query: "q=x' or 'x'='x"
+  - name: a FALSE injected comparison is still an injection attempt, not a false positive
+    event:
+      url_query: "q=a'+or+'b'%3D'c"
+      decoded: "q=a' or 'b'='c"
+must_not_match:
+  # The word-boundary trap: without \b after or/and, "l'orange" matches.
+  - name: an apostrophe followed by a word starting with or
+    event:
+      url_query: "q=l'orange+%3D+fruit"
+      decoded: "q=l'orange = fruit"
+  - name: an apostrophe followed by a word starting with and
+    event:
+      url_query: "marca=l'oreal+and+shampoo+%3D+good"
+      decoded: "marca=l'oreal and shampoo = good"
+  - name: an Irish surname in a registration form
+    event:
+      method: POST
+      url_path: /tienda1/publico/registro.jsp
+      request_body: "nombre=Sean&apellidos=O'Brien&email=a@b.c"
+  - name: an apostrophe and an equals sign in ordinary prose
+    event:
+      url_query: "comment=Don't+forget+the+%3D+sign"
+      decoded: "comment=Don't forget the = sign"
+  - name: accented Spanish product text, the CSIC false-positive class
+    event:
+      url_query: "nombre=Jam%F3n+Ib%E9rico&precio=85"
+      decoded: "nombre=Jam\xf3n Ib\xe9rico&precio=85"
+  - name: a benign price and quantity
+    event:
+      url_query: "id=2&precio=85&cantidad=44&B1=A%F1adir+al+carrito"
+  - name: a plain product page
+    event:
+      url_path: /tienda1/publico/caracteristicas.jsp
+      url_query: "id=1"

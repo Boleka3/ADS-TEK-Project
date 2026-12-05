@@ -1,46 +1,63 @@
 """RecallIndex: the second memory interface (BUILD-SPEC §14, §7).
 
-§14 asks for two interfaces so backends can be swapped: **FactStore** (exact key, in
-``facts.py``) and **RecallIndex** (a Chroma server on 127.0.0.1:8001). This is the second one,
-plus the thing §14 says matters most about it -- *"All capabilities use the same embedding
-function"* -- made explicit instead of implicit.
+§14 asks for two interfaces so backends can be swapped: **FactStore** (exact key, in ``facts.py``)
+and **RecallIndex** (a Chroma server on 127.0.0.1:8001), and it is strict that *"all capabilities
+use the same embedding function"*.
 
-The embedding problem, stated rather than hidden
-------------------------------------------------
-Semantic recall needs an embedding function, and on this machine neither obvious source is
-available without a decision only Boleka can make:
+The embedding function is decided (2026-12-03). The pentest code's ``memory.py`` passes no
+``embedding_function`` to Chroma, so it uses Chroma's built-in default: ONNX ``all-MiniLM-L6-v2``,
+384 dimensions, cosine. :class:`OnnxMiniLmEmbedder` is that exact function, made explicit, so SOC
+recall is **semantic** and matches the pentest. The model (~83 MB) is already cached on this Mac
+from the pentest's own runs; with it present the embedder makes **no network call** (proven: a
+non-loopback ``socket.connect`` guard saw zero attempts), and the Chroma *server* run with
+``ANONYMIZED_TELEMETRY=False`` holds only its ``127.0.0.1:8001`` listener (proven with ``lsof``).
 
-- **Ollama has embeddings disabled.** ``POST /api/embed`` returns
-  ``501 "This server does not support embeddings. Start it with --embeddings"``. Enabling it means
-  changing how the Homebrew service starts, and a dedicated embedding model (``nomic-embed-text``
-  is ~274 MB) would have to be pulled.
-- **Chroma's default embedder downloads a model.** ``chromadb``'s default is an ONNX MiniLM fetched
-  from the internet on first use. CLAUDE.md says local-first and §26 already has "whether the
-  Chroma server phones home" open.
-
-So the default here is :class:`HashingEmbedder`: deterministic, offline, zero download. It gives
-**lexical** recall -- it finds text that shares words -- and it is honest about that. It is NOT
-semantic: it will not connect "login bypass" to "authentication bypass" the way a real embedder
-would, and :attr:`RecallIndex.semantic` says so to anything that asks.
-
-That is the right default for a system whose job is evidence: a weak retriever that says it is
-weak is safe, while a retriever that silently fails to find a related case looks exactly like
-"there is no related case". Swapping in a real embedder is one constructor argument, and the
-version string is stored with every document so a mixed index can never be read as a consistent
-one.
+:class:`HashingEmbedder` stays as the offline fallback: deterministic, zero-download, **lexical**.
+:func:`make_embedder` picks ONNX when the model is cached and falls back to hashing otherwise,
+rather than ever fetching from the triage loop. Every document stores its ``embedding_version``, so
+a mixed index is detectable and :attr:`RecallIndex.semantic` tells callers which kind they have.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, Sequence
+
+# Chroma's anonymized telemetry is the one thing here that could leave the Mac. Off before any
+# chromadb import does its work. CLAUDE.md: nothing leaves the Mac but counts-only ntfy.
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
 
 #: §7: Chroma's own port.
 DEFAULT_CHROMA_HOST = "127.0.0.1"
 DEFAULT_CHROMA_PORT = 8001
+
+#: Chroma stores every collection vector at one dimension; cosine is what the pentest code sets
+#: (``memory.py``: ``{"hnsw": {"space": "cosine"}}``) and what ``RecallIndex.search`` assumes when
+#: it reads ``score = 1 - distance``. A collection created with another space would score wrongly.
+CHROMA_SPACE = "cosine"
+
+#: Where Chroma's default ONNX MiniLM caches its model. If every file is here, the embedder is
+#: offline; if any is missing, instantiating the embedder would download, which the loop must not.
+ONNX_CACHE_DIR = Path.home() / ".cache" / "chroma" / "onnx_models" / "all-MiniLM-L6-v2" / "onnx"
+ONNX_MODEL_FILE = ONNX_CACHE_DIR / "model.onnx"
+
+#: The exact files chromadb's own ``_download_model_if_not_exists`` checks before deciding the
+#: model is present. Matching that list means ``onnx_model_cached()`` agrees with what would
+#: actually trigger a download, rather than passing on a half-extracted cache.
+_ONNX_CACHE_FILES = (
+    "config.json", "model.onnx", "special_tokens_map.json",
+    "tokenizer_config.json", "tokenizer.json", "vocab.txt",
+)
+
+
+def onnx_model_cached() -> bool:
+    """True when the whole MiniLM model is on disk, so the embedder needs no network."""
+    return all((ONNX_CACHE_DIR / name).is_file() for name in _ONNX_CACHE_FILES)
 
 #: Dimensions of the hashing embedder. Large enough that ordinary vocabularies rarely collide,
 #: small enough to stay cheap.
@@ -91,6 +108,46 @@ class HashingEmbedder:
         return [v / norm for v in vector]
 
 
+class OnnxMiniLmEmbedder:
+    """Chroma's default embedder, made explicit: ONNX ``all-MiniLM-L6-v2``, 384-dim, cosine.
+
+    §14 wants one embedding function across capabilities, and the pentest code uses Chroma's
+    default. This is that default, wrapped so the vectors are plain ``float`` lists (Chroma returns
+    ``numpy.float32``) and so the model is never fetched implicitly: construct it only when
+    :func:`onnx_model_cached` is true.
+    """
+
+    version = "onnx-all-MiniLM-L6-v2"
+    semantic = True
+
+    def __init__(self) -> None:
+        if not onnx_model_cached():
+            raise FileNotFoundError(
+                f"ONNX MiniLM model not cached at {ONNX_MODEL_FILE}. Refusing to download from a "
+                "triage path; use make_embedder(), which falls back to hashing."
+            )
+        from chromadb.utils import embedding_functions
+
+        self._fn = embedding_functions.ONNXMiniLM_L6_V2()
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        return [[float(x) for x in vector] for vector in self._fn(list(texts))]
+
+
+def make_embedder(kind: str = "onnx") -> "EmbeddingFunction":
+    """The configured embedder, falling back to hashing rather than ever downloading a model.
+
+    ``onnx`` is the decision (semantic, matches the pentest) but only when the model is already
+    cached; otherwise this returns :class:`HashingEmbedder` so recall is lexical-but-working rather
+    than a startup that reaches out to the network. ``hashing`` forces the offline embedder.
+    """
+    if str(kind).lower() == "hashing":
+        return HashingEmbedder()
+    if onnx_model_cached():
+        return OnnxMiniLmEmbedder()
+    return HashingEmbedder()
+
+
 @dataclass(frozen=True)
 class Recalled:
     doc_id: str
@@ -123,7 +180,68 @@ class RecallIndex:
         self._local: dict[str, tuple[str, list[float], dict[str, Any]]] = {}
 
         if self._chroma is not None:
-            self._collection = self._chroma.get_or_create_collection(name=collection)
+            self._collection = self._open_collection()
+
+    def _open_collection(self) -> Any:
+        """Open the Chroma collection, recreating it if its vectors are a different embedding.
+
+        A 512-dim hashing vector and a 384-dim MiniLM vector cannot share one collection, and a
+        collection built with the wrong distance space would make ``1 - distance`` meaningless. The
+        index is "Rebuildable" (§14), so on any mismatch we drop and recreate rather than append
+        into something incomparable.
+        """
+        config = {"hnsw": {"space": CHROMA_SPACE}}
+        collection = self._chroma.get_or_create_collection(
+            name=self.collection_name, configuration=config, embedding_function=None
+        )
+        try:
+            versions = {
+                str((m or {}).get("embedding_version", "unknown"))
+                for m in (collection.get(include=["metadatas"]).get("metadatas") or [])
+            }
+        except Exception:  # noqa: BLE001
+            versions = set()
+        if versions and versions != {self.embedding_version}:
+            self._chroma.delete_collection(name=self.collection_name)
+            collection = self._chroma.get_or_create_collection(
+                name=self.collection_name, configuration=config, embedding_function=None
+            )
+        return collection
+
+    def reset(self) -> None:
+        """Empty the index. The in-process backend uses this each rebuild; Chroma does NOT (see
+        :meth:`reconcile`), because dropping a shared collection would wipe it under any other
+        process that is mid-triage."""
+        if self._collection is not None:
+            self._chroma.delete_collection(name=self.collection_name)
+            self._collection = self._open_collection()
+        else:
+            self._local.clear()
+
+    def reconcile(self, live: "dict[str, tuple[str, dict[str, Any]]]") -> None:
+        """Make the index hold exactly ``live`` (id -> (text, metadata)): add/update the live
+        facts, drop the ids no longer live.
+
+        This is how the derived-from-truth rebuild stays safe on a SHARED Chroma server. Two
+        processes triaging at once both converge the collection to the same live set, where a
+        drop-and-recreate would have one wipe the other's index mid-triage. For the in-process
+        backend it is a plain rebuild — nothing else shares it.
+        """
+        if self._collection is None:
+            self._local.clear()
+            for doc_id, (text, metadata) in live.items():
+                self.add(doc_id, text, **metadata)
+            return
+
+        try:
+            existing = set(self._collection.get(include=[]).get("ids") or [])
+        except Exception:  # noqa: BLE001
+            existing = set()
+        for doc_id, (text, metadata) in live.items():
+            self.add(doc_id, text, **metadata)  # upsert: idempotent
+        stale = existing - set(live)
+        if stale:
+            self._collection.delete(ids=list(stale))
 
     # -- what the caller needs to know about this index ---------------------------------------
 

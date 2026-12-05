@@ -230,9 +230,15 @@ def test_a_refused_verification_leaves_no_task_behind(tmp_path) -> None:
     assert conn.execute("SELECT count(*) AS n FROM tasks").fetchone()["n"] == 0
 
 
-def test_the_four_shipped_rules_that_claim_verification_are_the_ones_we_expect() -> None:
+def test_the_shipped_rules_that_claim_verification_are_the_ones_we_expect() -> None:
     """A guard on the rules themselves: a `verify.` tag added to a rule by accident would create
-    verification tasks for something a reproduction cannot settle."""
+    verification tasks for something a reproduction cannot settle.
+
+    The list grows only deliberately. `web_sqli_boolean_tautology.yml` was added on 2026-12-04 for
+    the SQLi technique CSIC's clear attacks exposed (`'OR'a='a`, no spaces); it claims
+    `verify.sqli`, the same reproducible template as the other SQLi rule, which is why it belongs
+    here rather than needing a new one.
+    """
     from pathlib import Path
 
     rules_dir = Path(__file__).resolve().parents[5] / "rules" / "sigma"
@@ -246,6 +252,7 @@ def test_the_four_shipped_rules_that_claim_verification_are_the_ones_we_expect()
     assert tagged == {
         "web_command_injection.yml": "verify.rce-command-injection",
         "web_path_traversal.yml": "verify.lfi-path-traversal",
+        "web_sqli_boolean_tautology.yml": "verify.sqli",
         "web_sqli_in_uri.yml": "verify.sqli",
         "web_xss_in_uri.yml": "verify.xss-reflected",
     }, tagged

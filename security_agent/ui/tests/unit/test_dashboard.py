@@ -10,6 +10,7 @@ import hashlib
 import json
 import pathlib
 import re
+from typing import Any
 
 import pytest
 
@@ -623,3 +624,377 @@ def test_a_fact_already_in_tier_2_is_not_signed_off_twice(lab) -> None:
     assert response.status_code == 400
     assert "already Tier 2" in response.text
     assert "by_design" in response.text
+
+
+# --- the Ask panel, wired to the page (BUILD-SPEC §18) -----------------------------------------
+#
+# §18's panel logic is tested elsewhere against the real model; these tests are about the ROUTE
+# that puts it behind the dashboard -- login, CSRF, escaping, and honest reporting of "could not
+# ask". A fake panel stands in for the model so the rails can be asserted without one.
+
+from security_agent.core.harness.ask import Answer, Proposal
+
+
+class _FakePanel:
+    """Records the question it was asked and returns a scripted Answer.
+
+    ``history`` is accepted because the real panel takes it (§18 "a chat panel"; amendment
+    2026-12-05) and a fake whose signature has drifted from the real one tests nothing. It is
+    recorded rather than ignored, so a test can assert the conversation actually reaches the panel.
+    """
+
+    def __init__(self, answer: Answer | list[Answer]) -> None:
+        self._answers = list(answer) if isinstance(answer, list) else [answer]
+        self.asked: list[str] = []
+        self.histories: list[list[Any]] = []
+
+    def ask(self, question: str, history: Any = None) -> Answer:
+        import dataclasses
+
+        self.asked.append(question)
+        self.histories.append(list(history or []))
+        # Several scripted answers let one test drive a multi-turn conversation; one answer is
+        # returned for every turn, which is what the single-turn tests expect.
+        answer = self._answers[min(len(self.asked) - 1, len(self._answers) - 1)]
+        # Stamp the real question on, because the real panel does (`Answer(question=question)`).
+        # Without this the fake returns its scripted placeholder and the transcript tests pass or
+        # fail on the placeholder rather than on what the route actually did with the input.
+        # Copied rather than mutated: one scripted Answer may be returned for several turns.
+        return dataclasses.replace(answer, question=question)
+
+
+def _ask_app(db, tmp_path, panel):
+    """Build the app with an Ask-panel factory that yields `panel` (or None for unreachable)."""
+    from fastapi.testclient import TestClient
+
+    app = build_app(
+        conn_factory=lambda: store.connect(db),
+        ledger_factory=lambda c: Ledger(c, head_path=tmp_path / "ledger.head"),
+        clock=lambda: NOW,
+        sessions=SessionStore(),
+        ask_panel_factory=(lambda conn, ledger: panel),
+    )
+    return TestClient(app, base_url=f"http://{BIND_HOST}:{BIND_PORT}")
+
+
+def test_ask_requires_login(lab) -> None:
+    client, _db, _tmp = lab
+    page = client.get("/ask", follow_redirects=False)
+    assert page.status_code == 303 and page.headers["location"] == "/login"
+    posted = client.post("/ask", data={"question": "anything"}, follow_redirects=False)
+    assert posted.status_code == 303 and posted.headers["location"] == "/login"
+
+
+def test_ask_rejects_a_missing_csrf_token(lab) -> None:
+    """The panel is read-only, but the POST still carries the session's CSRF like every other."""
+    client, _db, _tmp = lab
+    _sign_in(client)
+    response = client.post("/ask", data={"question": "How many cases?", "csrf": "wrong"})
+    assert response.status_code == 403
+
+
+def test_ask_is_linked_from_the_review_queue(lab) -> None:
+    client, _db, _tmp = lab
+    page, _csrf = _sign_in(client)
+    assert 'href="/ask"' in page.text, "a person must be able to reach the Ask panel from the queue"
+
+
+def test_ask_passes_the_question_through_unchanged(lab, tmp_path) -> None:
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="q", text="42 cases are waiting.",
+                              cited_ids=["1"], resolved_ids=["1"]))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    client.post("/ask", data={"question": "  How many cases are waiting?  ", "csrf": csrf})
+    assert panel.asked == ["How many cases are waiting?"], "the route trims but never rewrites"
+
+
+def test_ask_renders_the_answer_with_its_cited_records(lab, tmp_path) -> None:
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="q", text="Two cases are open.",
+                              cited_ids=["1", "2"], resolved_ids=["1", "2"],
+                              proposals=[Proposal(action="open a pentest check on case 1",
+                                                  why="to confirm the SQLi is reproducible")]))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    r = client.post("/ask", data={"question": "What is open?", "csrf": csrf})
+    assert r.status_code == 200
+    assert "Two cases are open." in r.text
+    assert "cited records" in r.text and ">1<" in r.text
+    # §13/§18: a suggestion is a recommendation, shown as not executed.
+    assert "not executed" in r.text
+    assert "open a pentest check on case 1" in r.text
+
+
+def test_ask_escapes_a_payload_in_the_answer_and_proposal(lab, tmp_path) -> None:
+    """The model's output is attacker-influenced (it summarises attacker-written logs), so the
+    answer text is escaped exactly like a case field — §16's whole reason for this page."""
+    _client, db, _tmp = lab
+    xss = "<script>alert(1)</script>"
+    panel = _FakePanel(Answer(question="q", text=f"The host sent {xss}",
+                              proposals=[Proposal(action=xss, why=xss)]))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    r = client.post("/ask", data={"question": "what happened?", "csrf": csrf})
+    assert "<script>alert(1)</script>" not in r.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r.text
+
+
+def test_ask_shows_why_an_answer_was_refused(lab, tmp_path) -> None:
+    """§18 rejects an answer that cites a record which does not exist. Showing the reason beats a
+    blank — a refusal is the guard working."""
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="q", text="",
+                              rejected="the answer cited records that do not exist: event_999"))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    r = client.post("/ask", data={"question": "trust me", "csrf": csrf})
+    assert "Refused" in r.text
+    assert "event_999" in r.text
+
+
+def test_ask_says_the_model_is_unreachable_rather_than_faking_no_record(lab, tmp_path) -> None:
+    """CLAUDE.md: "could not look" is never "looked and found nothing". A None panel means the
+    gateway is down, and the page must say so — not render an empty, reassuring answer."""
+    _client, db, _tmp = lab
+    client = _ask_app(db, tmp_path, None)  # factory returns None -> model unreachable
+    _page, csrf = _sign_in(client)
+    r = client.post("/ask", data={"question": "How many cases?", "csrf": csrf}, follow_redirects=False)
+    assert r.status_code == 503
+    assert "unreachable" in r.text
+    assert "no record" in r.text.lower()  # it explicitly distinguishes itself from one
+
+
+# --- the Ask panel as a CHAT (§18 "a chat panel"; amendment 2026-12-05) ------------------------
+#
+# What was wrong: /ask rendered exactly one question and one answer, then a fresh empty form. Every
+# turn therefore stood alone -- there was no transcript on screen and no history reaching the
+# panel, so a follow-up ("and that address?") could not resolve against anything.
+
+
+def test_the_transcript_survives_the_next_question(lab, tmp_path) -> None:
+    """The point of the change. Two questions, and BOTH are on the page afterwards."""
+    _client, db, _tmp = lab
+    panel = _FakePanel([
+        Answer(question="q1", text="First answer.", cited_ids=["1"], resolved_ids=["1"]),
+        Answer(question="q2", text="Second answer.", cited_ids=["2"], resolved_ids=["2"]),
+    ])
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    client.post("/ask", data={"question": "How many cases are waiting?", "csrf": csrf})
+    page = client.post("/ask", data={"question": "And the alerts?", "csrf": csrf})
+    assert "How many cases are waiting?" in page.text
+    assert "And the alerts?" in page.text
+    assert "First answer." in page.text
+    assert "Second answer." in page.text
+
+
+def test_the_conversation_reaches_the_panel_as_history(lab, tmp_path) -> None:
+    """A transcript the person can see but the panel cannot is not a chat: the first turn must be
+    handed to the panel when the second is asked, or no follow-up can ever resolve."""
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="q", text="An answer.", resolved_ids=["event-1"]))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    client.post("/ask", data={"question": "is 172.18.0.1 in our records?", "csrf": csrf})
+    client.post("/ask", data={"question": "and what happened with it?", "csrf": csrf})
+    assert panel.histories[0] == [], "the first turn has no history"
+    assert len(panel.histories[1]) == 1, "the second turn must be given the first"
+    assert panel.histories[1][0].question == "is 172.18.0.1 in our records?"
+
+
+def test_a_reply_that_searched_nothing_is_labelled_as_such(lab, tmp_path) -> None:
+    """A friendly reply with no citations must not look, on screen, like a records answer that
+    found nothing worth citing. Those two mean opposite things."""
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="hello", text="Noted. Ask me anything.", kind="smalltalk"))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    page = client.post("/ask", data={"question": "hello", "csrf": csrf})
+    assert "Not from the records" in page.text
+    assert "nothing was searched" in page.text.lower()
+
+
+def test_a_general_knowledge_reply_says_the_model_wrote_it(lab, tmp_path) -> None:
+    """§18 amendment 2. "Nothing was searched" is true of a greeting and of a general-knowledge
+    answer, but it undersells the second: it reads as "there was nothing to look up", when what a
+    reader needs to know is that an 8B model wrote it from its own training and no part of it was
+    checked against anything. The louder label is the thing the amendment trades for."""
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(
+        question="what is a honeytoken?",
+        text="Bait that nobody legitimate has a reason to touch.",
+        kind="general"))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    page = client.post("/ask", data={"question": "what is a honeytoken?", "csrf": csrf})
+    assert "Not from the records" in page.text
+    assert "general knowledge" in page.text
+    assert "written by the model" in page.text
+    assert "none of it is verified" in page.text
+    assert "cited records" not in page.text, "a general reply cites nothing, so no citation row"
+
+
+def test_a_rewritten_follow_up_is_shown_not_substituted_silently(lab, tmp_path) -> None:
+    """If the agent searched something other than what was typed, that has to be visible --
+    otherwise a good answer to the wrong question is indistinguishable from a good answer."""
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(
+        question="and that one?", text="An answer.", resolved_ids=["event-1"],
+        standalone_question="what happened with 172.18.0.1?"))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    page = client.post("/ask", data={"question": "and that one?", "csrf": csrf})
+    assert "and that one?" in page.text, "what the person typed"
+    assert "what happened with 172.18.0.1?" in page.text, "what was actually searched"
+    assert "read as" in page.text
+
+
+def test_clearing_the_conversation_needs_csrf_and_clears_only_the_screen(lab, tmp_path) -> None:
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="q", text="An answer.", resolved_ids=["1"]))
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    client.post("/ask", data={"question": "How many cases?", "csrf": csrf})
+    bad = client.post("/ask/clear", data={"csrf": "wrong"}, follow_redirects=False)
+    assert bad.status_code == 403
+    assert "An answer." in client.get("/ask").text, "a bad token must not clear anything"
+    client.post("/ask/clear", data={"csrf": csrf})
+    page = client.get("/ask")
+    assert "An answer." not in page.text
+    assert "Nothing asked yet" in page.text
+
+
+def test_the_ask_page_requires_a_login(lab, tmp_path) -> None:
+    _client, db, _tmp = lab
+    panel = _FakePanel(Answer(question="q", text="An answer."))
+    client = _ask_app(db, tmp_path, panel)
+    assert client.get("/ask", follow_redirects=False).status_code == 303
+    assert client.post("/ask/clear", data={"csrf": "x"},
+                       follow_redirects=False).status_code == 303
+
+
+def test_a_payload_in_the_transcript_stays_inert_on_every_later_turn(lab, tmp_path) -> None:
+    """The transcript holds answer text, which quotes stored log content and is therefore
+    attacker-controlled (B10). It is re-rendered on every turn, so the escaping has to hold on
+    re-render and not only the first time."""
+    _client, db, _tmp = lab
+    payload = '<img src=x onerror=alert(1)>'
+    panel = _FakePanel([
+        Answer(question="q1", text=f"The request carried {payload}", resolved_ids=["1"]),
+        Answer(question="q2", text="Second answer.", resolved_ids=["2"]),
+    ])
+    client = _ask_app(db, tmp_path, panel)
+    _page, csrf = _sign_in(client)
+    client.post("/ask", data={"question": "what did it send?", "csrf": csrf})
+    page = client.post("/ask", data={"question": "and then?", "csrf": csrf})
+    assert payload not in page.text
+    assert "&lt;img" in page.text
+
+
+# --- the --port flag (2026-12-05) --------------------------------------------------------------
+#
+# FOUND BY USING IT. Starting a second dashboard with `--port 8019`, to verify the Ask panel
+# without touching the one Boleka had running, returned 421 "bad host" for every request --
+# including /login. The CLI accepted the flag, printed the port and bound to it; `ALLOWED_HOSTS`
+# only ever contained 8010, so the Host header never matched and the whole dashboard was
+# unreachable. The flag had never been exercised.
+
+
+def test_the_host_check_follows_the_port_the_dashboard_bound() -> None:
+    from security_agent.ui.app import allowed_hosts_for, host_allowed
+
+    assert host_allowed("127.0.0.1:8019", port=8019)
+    assert host_allowed("localhost:8019", port=8019)
+    assert not host_allowed("127.0.0.1:8010", port=8019), (
+        "a dashboard on 8019 must not answer to another port's address"
+    )
+    assert "127.0.0.1:8019" in allowed_hosts_for(8019)
+
+
+def test_only_loopback_names_are_ever_allowed_whatever_the_port() -> None:
+    """The protection this check exists for is DNS rebinding: a page on the internet resolving an
+    attacker-controlled name to 127.0.0.1 and driving this dashboard through the browser. Making
+    the port follow the binding must not widen the NAMES."""
+    from security_agent.ui.app import host_allowed
+
+    for port in (8010, 8019, 65000):
+        assert not host_allowed(f"evil.example.com:{port}", port=port)
+        assert not host_allowed(f"attacker.local:{port}", port=port)
+        assert not host_allowed(f"0.0.0.0:{port}", port=port)
+        assert not host_allowed(f"192.168.1.5:{port}", port=port)
+        assert not host_allowed("", port=port)
+        assert not host_allowed(None, port=port)
+
+
+def test_a_comma_separated_host_header_is_still_judged_on_its_first_value() -> None:
+    from security_agent.ui.app import host_allowed
+
+    assert host_allowed("127.0.0.1:8019, evil.example.com", port=8019)
+    assert not host_allowed("evil.example.com, 127.0.0.1:8019", port=8019)
+
+
+def test_the_default_port_behaviour_is_unchanged() -> None:
+    from security_agent.ui.app import BIND_PORT, host_allowed
+
+    assert host_allowed(f"127.0.0.1:{BIND_PORT}")
+    assert host_allowed("localhost")
+    assert not host_allowed("evil.example.com")
+
+
+def test_the_configured_allow_list_reaches_the_approval_path() -> None:
+    """The dashboard is the ONLY production caller that builds a TaskQueue (approving a pentest
+    verification), so if it does not pass the configured list, `handoff.allowed_targets` stays
+    unread however configurable `tasks.py` is -- which is exactly the state this was found in on
+    2026-12-05. This pins the wire, not the mechanism."""
+    import inspect
+
+    from security_agent.ui import app as ui
+
+    # build_app accepts it, _apply_effect accepts it, and the call site forwards it.
+    assert "allowed_targets" in inspect.signature(ui.build_app).parameters
+    assert "allowed_targets" in inspect.signature(ui._apply_effect).parameters
+
+    source = inspect.getsource(ui)
+    assert "TaskQueue(conn, allowed_targets=allowed_targets)" in source, (
+        "the approval path must pass the configured list, not TaskQueue(conn)"
+    )
+    assert "allowed_targets=allowed_targets_from(config)" in source, (
+        "run() must read handoff.allowed_targets from the real config"
+    )
+
+
+# --- the dark console restyle (2026-12-05): still pure, no remote fetch ------------------------
+#
+# The page was restyled to match docs/purple-team-console.html. The CSP is `default-src 'none'`,
+# which `img-src`, `font-src` and `script-src` all fall back to -- so the look must be inline CSS
+# and inline SVG only. A `<script>` would be the XSS §16 forbids; a `<link>`, `@import` or `url(...)`
+# would be blocked and silently drop the styling. This pins "no remote asset, no script" across the
+# login, review-queue and every Ask-answer state.
+
+
+def test_rendered_pages_fetch_no_remote_asset_and_run_no_script(lab, tmp_path) -> None:
+    client, db, _tmp = lab
+    forbidden = ("<script", "<link", "@import", "url(")
+
+    def clean(where: str, text: str) -> None:
+        for bad in forbidden:
+            assert bad not in text, f"{bad!r} must not appear in {where}"
+
+    clean("the login page", client.get("/login").text)  # unauthenticated
+    page, _csrf = _sign_in(client)
+    clean("the review queue", page.text)  # carries a <script> payload case, escaped
+
+    # Every Ask state in one transcript: a records answer with a citation and a proposal, a
+    # general-knowledge reply, and a refused answer -- the three branches of _ask_turn.
+    panel = _FakePanel([
+        Answer(question="q", text="A records answer.", cited_ids=["1"], resolved_ids=["1"],
+               proposals=[Proposal(action="open a pentest check", why="to confirm it reproduces")]),
+        Answer(question="q", text="A general reply.", kind="general"),
+        Answer(question="q", text="", rejected="the answer cited a record that does not exist"),
+    ])
+    ask = _ask_app(db, tmp_path, panel)
+    _p, csrf = _sign_in(ask)
+    for question in ("what is open?", "what is a honeytoken?", "trust me"):
+        ask.post("/ask", data={"question": question, "csrf": csrf})
+    clean("the Ask transcript", ask.get("/ask").text)

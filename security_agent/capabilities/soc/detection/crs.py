@@ -19,6 +19,18 @@ pentest request. The benign generator uses the host `waf:8080` and does not trip
 "has a CRS match" signal separates pentest traffic from benign traffic *for the wrong reason* and
 would score far better than it deserves. `NON_SIGNAL_RULES` excludes it, and the exclusion is a
 measured decision recorded here rather than a tuning tweak buried in a config file.
+
+**Why rule 920250 never appears.** UTF-8 validation is switched OFF at the WAF, not here: see
+``staging/coraza/config.d/900950-utf8-validation.conf``. It is CRS's own documented opt-out for an
+application whose parameters are not UTF-8, and it is set in the WAF because that is where the
+charset of the protected application belongs — the engine has no business second-guessing a rule
+set it did not run. MEASURED before switching it off: 920250 alone produced 67 false positives in
+500 CSIC 2010 benign requests (1,340 per 10,000, against §22's bar of 100) on Spanish latin-1 text,
+and it produced zero alerts anywhere in the Juice Shop attack set.
+
+Note how the two mechanisms interact, because it is load-bearing: once 920250 stops matching, those
+requests are left with 920350 (non-signal, dropped) and 949110 (scoring-only, suppressed by
+`_is_only_scoring`), so they raise **no alert at all**. Neither mechanism needed changing.
 """
 
 from __future__ import annotations

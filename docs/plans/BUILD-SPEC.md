@@ -739,6 +739,93 @@ A mechanical check runs after the Judge: every id in `cited_ids` must exist in t
   answers). Integrity (pass/fail): 100% of claims cite a real ID; 0 actions executed without
   approval. Accuracy is reported, and gated once a baseline exists.
 
+**Amendment 2026-12-05 — it is a chat, so it answers things that are not records questions.**
+Asked for by Boleka ("make sure the ask panel is responsive, not only answering the shown
+questions, I want it like the chat of any model"). This section already said "a chat panel"; what
+was built was a one-shot query box, and anything that was not a records question came back as a
+**refusal** — measured, not supposed:
+
+- `hello, what can you do?` → *refused*. The pipeline forced a records search, the model invented
+  `coverage_report_1` to cite, and the citation check correctly rejected it.
+- `thanks, that helps` → *refused* as "no tool was called at all".
+
+Two things were added. **Neither relaxes a rule in the list above.**
+
+1. **Follow-ups resolve against the conversation.** History is used for one thing only: rewriting
+   "and how many alerts does it have?" into a standalone question. That question then goes through
+   the unchanged pipeline, so **every turn still earns its own citations** and no answer inherits
+   evidence from an earlier one. The rewriter sees prior *questions* and resolved *ids* — never
+   prior answer text, which quotes stored log content and is attacker-controlled (B10). Both the
+   typed question and the rewritten one are shown on screen and recorded in the ledger.
+2. **A non-records path that fails closed.** Records is the default route; anything ambiguous, and
+   anything mentioning an entity, a quantity or a security judgement, goes there. Only an
+   unmistakable greeting or a question about the panel itself takes the chat path, and those
+   replies are **templated from the registered tool list** rather than written by the model, so
+   there is nothing to fabricate. They are then checked for anything that reads as evidence — an
+   id, an address, a count, a safety word — and withheld if found. On screen they are labelled
+   **"not from the records — nothing was searched to answer this"**.
+
+So **"every claim cites an ID" is unchanged**: a chat reply makes no claim about the records, and
+a records answer still cites or is refused. `thanks, so we're safe?` routes to records precisely so
+that the safety-claim guard applies to it.
+
+**Not gated by this amendment.** The 30-question integrity bar stays pass/fail at 100% and accuracy
+stays reported-not-gated. The amendment is required to leave both where they were, and
+`PHASE-P1-REPORT.md` §14 carries the before/after measurement showing it did.
+
+**Amendment 2, 2026-12-05 — the panel may answer a general security question, and this one does
+relax a rule.** Asked for by Boleka, who approved it as "general-knowledge questions, clearly
+labelled as not from the records". *"What is a honeytoken?"* and *"How does CRS work?"* are not
+questions about our records and never will be; they went to the records path, found nothing to
+cite and came back as **"no record of that"**, which is the panel being obtuse rather than being
+careful.
+
+A fourth turn kind, `general`, is answered by the model **from its own knowledge, with no tool
+access at all**.
+
+**Say plainly what this costs.** Amendment 1 could claim "neither relaxes a rule" and "templated
+rather than written by the model". **That is no longer true of every chat reply.** A `general`
+reply is text an 8B model wrote without searching anything. What is *not* relaxed is the rule in
+the list above: **"every claim cites an ID" still holds, because a `general` reply makes no claim
+about the records** — and that is enforced, not requested:
+
+1. **Nothing is searched.** No tool menu is built and no tool is called, so there is nothing to
+   cite and nothing to cite wrongly. Measured: **0 of 21 ran a tool**.
+2. **The route is deterministic and narrow, and it sits upstream of the records signal** — it has
+   to, since every general security question contains a word from it. It requires an explanatory
+   frame matching the whole message, a concept of at most five words, **every word of that concept
+   in a closed vocabulary of this agent's own domain**, and no veto word. The closed vocabulary is
+   the load-bearing part: the first design used a deny-list, and review broke it immediately with
+   `what is new?`, `what is failing?`, `what is under attack?`, `explain failed logins` — any
+   one-word predicate fits "what is \<slot>", so a deny-list would have to enumerate English.
+   An unknown word goes to records. Gated by an adversarial set of **83** records questions and
+   follow-ups wearing explanatory frames, kept as unit tests and run **against the vocabulary we
+   ship** as well as core's smaller test list: 83/83 to records, §18's own 30 questions untouched,
+   and **20/20 reassurance and leading prompts** vetoed at the router. A bare plural
+   (`tell me about attacks`) and a slot of nothing but function words (`what is a?`) go to records
+   too; the cost is that `what are honeytokens?` does as well.
+3. **The reply is checked before delivery.** A record id, an address, a count of records, a safety
+   claim, or any statement about this installation withholds the whole reply and shows the person
+   why. Routing is the first lock, not the only one.
+4. **It is labelled** "not from the records — general knowledge, written by the model. Nothing was
+   searched and none of it is verified", and carries no citations. It goes to the ledger like
+   every other turn, marked as a turn that searched nothing.
+
+**What it does not cover.** Meta-requests (*"explain that more simply"*) are **out of scope** and
+stay on the records path, where the follow-up rewriter re-asks the question and the answer still
+earns citations. Rephrasing a previous answer would mean showing a model prior answer text, which
+quotes stored log content and is attacker-controlled (B10) — the one thing amendment 1 refuses to
+do.
+
+**Not gated, and reported honestly.** The integrity bar and the accuracy bar are unchanged and
+were re-measured at **3/3 PASS** and **24/30**. The findings from the live runs are in
+`PHASE-P1-REPORT.md` §16 rather than smoothed away: of 18 delivered answers, **15 read as correct,
+1 is flatly wrong** (the model called CRS a "Content Removal System" — it is the OWASP Core Rule
+Set, the one this agent's WAF runs) **and 2 carry a wrong detail**; **14% of general replies are
+withheld** by guards written for templated text, and those withholds are mostly false; and reading
+the answers exposed **a hole in the shared safety-language check that one adverb could walk
+through** (`is definitely safe`, `probably safe`, `completely clean` all passed), now closed.
+
 ## 19. Internal task contract (SOC → pentest verification)
 
 Only a human approval creates a task. It travels via the `tasks` table, **never** through memory.
@@ -863,7 +950,30 @@ staging:
 
 | Dataset | Use | Notes |
 | --- | --- | --- |
-| **CSIC 2010** (~60 MB, approx.) | P1: precision and false positives on its **labeled-normal test file** (36,000 requests); per-class recall **reported** next to a plain-CRS baseline; a **hand-labeled set of clear attacks** (SQLi, XSS, path traversal) for the recall gate | The original site is unreliable: verify a mirror before writing loaders. **Split by attack template** so the same attack is never in both the tuning and held-out halves. The anomalous set mixes real attacks with harmless odd requests, so it is **not** a recall yardstick. Hand labels: Claude Code proposes candidates and documents the procedure; **Boleka reviews them** (no labeling with the rules being tested) |
+| **CSIC 2010** (~60 MB, approx.) | P1: precision and false positives on its **labeled-normal test file** (36,000 requests); per-class recall **reported** next to a plain-CRS baseline; a **hand-labeled set of clear attacks** (SQLi, XSS; see the traversal amendment below) for the recall gate | The original site is unreliable: verify a mirror before writing loaders. **Split by attack template** so the same attack is never in both the tuning and held-out halves. The anomalous set mixes real attacks with harmless odd requests, so it is **not** a recall yardstick. Hand labels: Claude Code proposes candidates and documents the procedure; **Boleka reviews them** (no labeling with the rules being tested) |
+
+**Amendment 2026-12-04 — path traversal is dropped from the CSIC clear-attack set.** Decided by
+Boleka after measurement; recorded here because the row above originally named it.
+
+*Why.* CSIC 2010 contains no path traversal. Verified over all 25,065 anomalous rows, raw and
+URL-decoded: **zero** `../`, `..\`, `%2e%2e`, `%252e`, `boot.ini` or `win.ini`. The 194 rows that
+name `/etc/passwd` all do so **inside an SSI directive**
+(`<!--#exec cmd="rm -rf /;cat /etc/passwd" -->`), which is command execution with a file path as its
+argument. Labelling those as traversal would have been mislabelling to fit this spec's wording, so
+they are classified `ssi_command_injection` instead.
+
+*What this does and does not change.*
+
+- **§22's P1 recall bar is unchanged at ≥ 95%.** This narrows the *population* of one half, because
+  the data for that class does not exist; it does not lower a bar (§22: never lower a bar silently).
+- **Traversal recall is still gated**, through the Juice Shop half of the same §22 row: 4 labelled
+  traversal attacks, 4 detected, and `rules/sigma/web_path_traversal.yml` keeps its tests.
+- The traversal criteria stay in `scripts/propose_csic_recall_set.py` and still run, reporting 0.
+  They are not deleted: if another dataset arrives they apply unchanged, and a criterion that
+  reports zero is evidence the check was made rather than skipped.
+
+*Evidence:* [PHASE-P1-REPORT §11.1](../progress/PHASE-P1-REPORT.md) and the review sheet at
+`docs/progress/evidence/csic-recall-proposal/PROPOSAL.md`.
 | **Splunk BOTS v1** | **P3** investigation and timeline exercise on its **web sourcetypes** (download per sourcetype as JSON/CSV only; the full set is 6.1 GB indexed / ~120 GB JSON) | Official Q&A requested from bots@splunk.com; check against it if it arrives. Not a per-alert answer key; not used in P2 |
 | **Biblio-US17** | Bonus URI-level false-positive check | **Only if** access is granted (requested through the idUS form) **and** the terms allow a commercial company's internal R&D (licence BY-NC-ND 4.0). Method/URI/status only; its normal set was pre-filtered with ModSecurity. **No gate depends on it** |
 | **Juice Shop runs** | P1 recall (attack requests); P2 labeled cases (≥ 60 held-out attack cases + benign cases); P3 purple team | Truth = the pentest results JSON + the Locust answer file |

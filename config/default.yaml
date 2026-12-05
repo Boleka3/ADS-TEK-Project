@@ -16,7 +16,10 @@ gateway:
   priority: [honeytoken, critical, human_question, routine, pentest_background]
 memory:
   facts:  {backend: sqlite}                                  # exact key, one writer
-  recall: {backend: chroma, host: http://127.0.0.1:8001}     # hints only, never evidence
+  recall:                                                    # hints only, never evidence
+    backend: chroma                                          # chroma (server on 8001) or in-process
+    host: http://127.0.0.1:8001
+    embedding: onnx    # onnx = MiniLM, semantic, matches pentest; falls back to hashing if uncached
   tier1_ttl_days: 30
 store:
   path: ./data/soc.db

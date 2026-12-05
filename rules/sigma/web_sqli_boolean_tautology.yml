@@ -1,0 +1,47 @@
+title: SQL boolean condition injected after breaking a string literal
+id: 7a1c6e2b-4d58-4f31-9f0a-1b2c3d4e5f08
+status: experimental
+description: |
+    A quote that closes a string literal, followed by `OR`/`AND` and an equality comparison: the
+    classic authentication- and filter-bypass primitive. Written as a REGEX for the TECHNIQUE
+    rather than as keywords for a payload (BUILD-SPEC §22: "a rule for the technique, not for the
+    payload" -- a rule that matches the string that beat you scores 100% on the run it was written
+    from and nothing else).
+
+    WHY THIS RULE EXISTS, measured. `web_sqli_in_uri`'s keywords are `' OR '1'='1` and ` OR 1=1`,
+    which both require SPACES. On the proposed CSIC clear-attack set, tuning half
+    (`scripts/measure_csic_recall.py --half tuning`), 116 of 1,872 clear attacks went undetected
+    and **all 116 were this same technique written without spaces** -- `'OR'a='a` -- across 6
+    attack templates. That was the entire gap between 93.8% and §22's 95% bar.
+
+    WHAT IT REQUIRES, so that it is a technique and not a string: a quote (breaking the literal),
+    `or`/`and` **on a word boundary**, and an `=` comparison between two short tokens. The word
+    boundary is load-bearing -- without it `l'orange = fruit` matches. Optional `)` and `(` cover
+    payloads that close and reopen a parenthesised clause.
+
+    NOT LIMITED TO TAUTOLOGIES, deliberately. `a' or 'b'='c` is matched even though the comparison
+    is false: breaking out of a string literal to inject a boolean condition is the attack whether
+    or not the attacker got the condition right. An earlier draft used a backreference to require
+    both sides to be equal; pySigma validates regexes with **Google RE2, which has no
+    backreferences**, so that version did not compile at all. The broader pattern measured
+    identically on every corpus below, so nothing was lost.
+author: ADS-TEK Security Agent
+date: 2026-12-04
+logsource:
+    category: webserver
+detection:
+    injected_boolean:
+        search_text|re: '(?i)[''"]\s*\)?\s*(?:or|and)\b\s*\(?\s*[''"]?[\w.%]{1,12}[''"]?\s*=\s*[''"]?[\w.%]{1,12}[''"]?'
+    condition: injected_boolean
+falsepositives:
+    - >-
+        Text that legitimately contains a quote followed by a boolean comparison, e.g.
+        documentation about SQL injection itself. Measured against three benign corpora and found
+        none: 0 of 36,000 CSIC labelled-normal rows, 0 of 8,794 benign generator events in
+        soc.db, and 0 of a hand-built trap set including "l'orange = fruit", "l'oreal and shampoo
+        = good", "O'Brien", "Don't forget the = sign" and "can't or won't = same".
+level: high
+tags:
+    - attack.initial-access
+    - attack.t1190
+    - verify.sqli

@@ -38,7 +38,52 @@ SCHEMA_VERSION = 1
 
 #: §19: the declared staging list. Exact names only -- no pattern, no suffix match. A target that
 #: is not on this list is refused, production included.
+#:
+#: This is the DEFAULT, and the fallback when no configuration is supplied. `config/default.yaml`
+#: has carried a `handoff.allowed_targets` key since §20 and a test asserted its value, but
+#: nothing ever read it: `validate` checked this frozenset, so the config key was decorative and
+#: there were two sources of truth with no way to notice they disagreed. Found while auditing what
+#: is hard-wired to Juice Shop (2026-12-05).
+#:
+#: `allowed_targets_from` reads the config; `validate` takes the resulting set. The content of the
+#: list is still Boleka's to set -- §19 names the declared staging list and adding a target to it
+#: is a decision, not a refactor -- so this change makes the mechanism configurable and changes
+#: nothing about which targets are allowed today.
 ALLOWED_TARGETS = frozenset({"staging-juice-shop"})
+
+
+def allowed_targets_from(config: Any) -> frozenset[str]:
+    """The declared staging list from configuration, falling back to :data:`ALLOWED_TARGETS`.
+
+    Fails CLOSED in every direction that matters:
+
+    - no config, or no key -> the default list, never "everything".
+    - a key present but empty, or not a list of names -> :class:`ValueError`, because an empty
+      allow-list read as "allow nothing" would silently disable verification, and read as "allow
+      anything" would be catastrophic. Neither guess is acceptable, so it is an error.
+    - names are stripped and must be non-empty strings; a target is matched exactly.
+    """
+    if config is None:
+        return ALLOWED_TARGETS
+    try:
+        configured = config.get("handoff.allowed_targets", default=None)
+    except Exception:  # a config object that cannot answer is treated as absent
+        return ALLOWED_TARGETS
+    if configured is None:
+        return ALLOWED_TARGETS
+    if isinstance(configured, str) or not isinstance(configured, (list, tuple)):
+        raise ValueError(
+            "handoff.allowed_targets must be a list of target names, got "
+            f"{type(configured).__name__}"
+        )
+    names = [str(t).strip() for t in configured]
+    if not names or any(not n for n in names):
+        raise ValueError(
+            "handoff.allowed_targets must not be empty or contain a blank name: an empty "
+            "allow-list is ambiguous between 'allow nothing' and 'allow anything', and §19 "
+            "requires a DECLARED list"
+        )
+    return frozenset(names)
 
 #: §19's four outcomes.
 OUTCOMES = ("reproduced", "not_reproduced", "blocked", "error")
@@ -155,16 +200,23 @@ class TaskResult:
     notes: str | None = None
 
 
-def validate(request: TaskRequest) -> None:
-    """Everything §19 refuses, refused here. Raises :class:`TaskRefused` with the reason."""
+def validate(request: TaskRequest, *, allowed_targets: Iterable[str] | None = None) -> None:
+    """Everything §19 refuses, refused here. Raises :class:`TaskRefused` with the reason.
+
+    ``allowed_targets`` defaults to :data:`ALLOWED_TARGETS`; pass the result of
+    :func:`allowed_targets_from` to honour `handoff.allowed_targets`. The default is the
+    restrictive list, so a caller that forgets cannot accidentally widen it.
+    """
     if request.type not in TASK_TYPES:
         raise TaskRefused(f"unknown task type {request.type!r}; expected one of {TASK_TYPES}")
 
+    targets = frozenset(allowed_targets) if allowed_targets is not None else ALLOWED_TARGETS
+
     # The rule that keeps a SOC finding from becoming an attack on a client's site.
-    if request.target not in ALLOWED_TARGETS:
+    if request.target not in targets:
         raise TaskRefused(
             f"target {request.target!r} is not on the declared staging list "
-            f"({', '.join(sorted(ALLOWED_TARGETS))}). Anything else, production included, is "
+            f"({', '.join(sorted(targets))}). Anything else, production included, is "
             "refused (§19)."
         )
 
@@ -208,10 +260,16 @@ def validate(request: TaskRequest) -> None:
 
 
 class TaskQueue:
-    def __init__(self, conn: sqlite3.Connection, *, ledger=None, clock=None) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, ledger=None, clock=None,
+                 allowed_targets: Iterable[str] | None = None) -> None:
         self.conn = conn
         self.ledger = ledger
         self.clock = clock
+        #: §19's declared staging list for this queue. ``None`` means :data:`ALLOWED_TARGETS`,
+        #: the restrictive default -- a caller that does not pass the config cannot widen it.
+        self.allowed_targets = (
+            frozenset(allowed_targets) if allowed_targets is not None else None
+        )
 
     def ensure_schema(self) -> None:
         store.apply_schema(self.conn, SCHEMA, name=SCHEMA_NAME, version=SCHEMA_VERSION)
@@ -224,7 +282,7 @@ class TaskQueue:
         A proposal is validated immediately, so a refusal is visible to whoever would approve it
         rather than surfacing later.
         """
-        validate(request)
+        validate(request, allowed_targets=self.allowed_targets)
         with store.transaction(self.conn):
             self.conn.execute(
                 "INSERT INTO tasks (task_id, type, case_id, status, target, endpoint, parameter, "
@@ -445,14 +503,23 @@ class FakePentestResponder:
     responder's alone — `validate()` already refused it, and this is the second lock.
     """
 
-    def __init__(self, outcomes: dict[str, str] | None = None, *, requests_sent: int = 9) -> None:
+    def __init__(self, outcomes: dict[str, str] | None = None, *, requests_sent: int = 9,
+                 allowed_targets: Iterable[str] | None = None) -> None:
         #: via -> outcome. Default: reproduced on both paths.
         self.outcomes = outcomes or {"direct": "reproduced", "waf": "reproduced"}
         self.requests_sent = requests_sent
         self.seen: list[TaskRequest] = []
+        #: The same declared staging list the queue uses. It has to be passed in for the two locks
+        #: to agree: when `handoff.allowed_targets` was first made readable (2026-12-05) the queue
+        #: honoured it and this responder went on checking the module constant, so a configured
+        #: target would pass `validate()` in the queue and then be REFUSED here -- the second lock
+        #: contradicting the first instead of backing it up.
+        self.allowed_targets = (
+            frozenset(allowed_targets) if allowed_targets is not None else None
+        )
 
     def run(self, request: TaskRequest) -> Iterable[TaskResult]:
-        validate(request)
+        validate(request, allowed_targets=self.allowed_targets)
         self.seen.append(request)
         for via in request.verify_via:
             outcome = self.outcomes.get(via, "not_reproduced")

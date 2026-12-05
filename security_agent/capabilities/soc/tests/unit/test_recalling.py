@@ -22,6 +22,10 @@ pytestmark = pytest.mark.unit
 
 NOW = "2026-12-03T12:00:00.000000Z"
 
+# Recall is pinned to the offline, lexical, in-process backend for all unit tests by the
+# package-level conftest (security_agent/conftest.py). The lexical-wording and threshold
+# assertions below are about exactly that path.
+
 
 def _memory():
     conn = store.connect(":memory:", journal_mode="memory")
@@ -101,8 +105,21 @@ def test_a_case_does_not_recall_itself() -> None:
     _fact(memory, "soc-case-0001", "172.18.0.1 against staging: SQL injection")
 
     past, index = R.recall_for_case(conn, case=_case(case_id=7), rule_titles=["SQL injection"])
-    assert "soc-case-0007" not in [p.fact_id for p in past]
-    assert len(index) == 1, "its own fact must not even be indexed"
+    assert "soc-case-0007" not in [p.fact_id for p in past], "a case must not recall itself"
+    assert len(index) == 1, "the index reports OTHER facts; the case's own does not count"
+
+
+def test_retriaging_the_only_case_still_reads_as_an_empty_index() -> None:
+    """Re-triage (one_more_round) a case whose own fact is the ONLY one. The case's fact is
+    indexed, but it must not count — the prompt must say "holds no other facts yet", not "none of
+    the 1 remembered fact(s) resemble this case"."""
+    conn, memory = _memory()
+    _fact(memory, "soc-case-0007", "172.18.0.1 against staging: SQL injection")
+
+    past, index = R.recall_for_case(conn, case=_case(case_id=7), rule_titles=["SQL injection"])
+    assert past == []
+    assert len(index) == 0
+    assert "holds no other facts yet" in R.recall_block(past, index)
 
 
 def test_a_revoked_fact_is_not_recalled() -> None:
@@ -160,6 +177,29 @@ def test_the_prompt_says_the_matching_is_lexical() -> None:
     assert index.semantic is False
 
 
+class _StubIndex:
+    """A minimal index for exercising recall_block's wording branches without a model/server."""
+
+    def __init__(self, *, total: int, semantic: bool) -> None:
+        self._total = total
+        self.semantic = semantic
+        self.using_chroma = False
+
+    def __len__(self) -> int:
+        return self._total
+
+
+def test_the_no_match_wording_follows_the_embedder_kind() -> None:
+    """The no-match sentence must not call a SEMANTIC index lexical. With a populated semantic
+    index and no match, the prompt says the matching was semantic; with a lexical one, lexical."""
+    semantic_block = R.recall_block([], _StubIndex(total=3, semantic=True))
+    assert "matching is semantic" in semantic_block
+    assert "LEXICAL" not in semantic_block
+
+    lexical_block = R.recall_block([], _StubIndex(total=3, semantic=False))
+    assert "matching is LEXICAL" in lexical_block
+
+
 def test_the_ledger_summary_distinguishes_empty_index_from_empty_result() -> None:
     conn, memory = _memory()
 
@@ -209,9 +249,9 @@ def test_the_index_is_rebuilt_from_the_facts_table() -> None:
     _fact(memory, "soc-case-0001", "172.18.0.1 against staging: SQL injection")
 
     # A brand-new index, as a fresh process would have.
-    first = R.build_index(conn, exclude="soc-case-0007")
+    first = R.build_index(conn)
     assert len(first) == 1
 
     _fact(memory, "soc-case-0002", "172.18.0.1 against staging: Command injection")
-    second = R.build_index(conn, exclude="soc-case-0007")
+    second = R.build_index(conn)
     assert len(second) == 2, "a new index must see facts written after the last one"

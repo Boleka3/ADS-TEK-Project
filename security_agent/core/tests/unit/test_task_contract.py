@@ -320,3 +320,109 @@ def test_a_task_never_travels_through_memory(tmp_path: Path) -> None:
     assert "tasks" in tables
     # The memory tables are not even created by the task queue.
     assert "memory_facts" not in tables
+
+
+# --- the declared staging list is configuration, not a constant (§19, §20) ---------------------
+#
+# Found by auditing what is hard-wired to Juice Shop (2026-12-05): `config/default.yaml` has
+# carried `handoff.allowed_targets` since §20 and `test_config` asserted its value, but NOTHING
+# READ IT -- `validate` checked a module-level frozenset. Two sources of truth, and no way to
+# notice they disagreed. Changing which targets are allowed is still Boleka's call (§19); this is
+# about the mechanism.
+
+
+def test_the_allow_list_comes_from_config_when_there_is_one() -> None:
+    from security_agent.core.orchestrator.tasks import allowed_targets_from
+
+    class _Config:
+        def get(self, dotted, default=None):
+            assert dotted == "handoff.allowed_targets"
+            return ["staging-juice-shop", "staging-acme-shop"]
+
+    assert allowed_targets_from(_Config()) == {"staging-juice-shop", "staging-acme-shop"}
+
+
+def test_no_config_or_no_key_falls_back_to_the_restrictive_default() -> None:
+    """Fails closed: the fallback is the short list, never "everything"."""
+    from security_agent.core.orchestrator.tasks import ALLOWED_TARGETS, allowed_targets_from
+
+    class _NoKey:
+        def get(self, dotted, default=None):
+            return None
+
+    assert allowed_targets_from(None) == ALLOWED_TARGETS
+    assert allowed_targets_from(_NoKey()) == ALLOWED_TARGETS
+
+
+@pytest.mark.parametrize("value", [[], ["  "], ["staging-x", ""], "staging-x", 7])
+def test_a_malformed_allow_list_is_an_error_not_a_guess(value) -> None:
+    """An empty allow-list reads as "allow nothing" to one person and "allow anything" to another.
+    Guessing either way is unacceptable for the check that stops a SOC finding becoming an attack
+    on someone's site, so it is an error. A bare string is rejected too: "staging-juice-shop" as a
+    string would otherwise become a set of 19 single characters."""
+    from security_agent.core.orchestrator.tasks import allowed_targets_from
+
+    class _Config:
+        def get(self, dotted, default=None):
+            return value
+
+    with pytest.raises(ValueError):
+        allowed_targets_from(_Config())
+
+
+def test_a_configured_target_is_accepted_and_an_unconfigured_one_is_still_refused(tmp_path) -> None:
+    """End to end through the queue: configuring a new target must actually let it through, and
+    must not open the door to anything else."""
+    from security_agent.core import store as _store
+    from security_agent.core.orchestrator.tasks import TaskQueue, TaskRefused
+
+    conn = _store.connect(tmp_path / "t.db")
+    queue = TaskQueue(conn, allowed_targets={"staging-acme-shop"})
+    queue.ensure_schema()
+
+    ok = _request(target="staging-acme-shop")
+    queue.propose(ok)  # does not raise
+
+    with pytest.raises(TaskRefused) as refused:
+        queue.propose(_request(target="staging-juice-shop", task_id="task-0002"))
+    assert "not on the declared staging list" in str(refused.value)
+    assert "staging-acme-shop" in str(refused.value), "the message names what IS allowed"
+    conn.close()
+
+
+def test_a_queue_given_no_allow_list_uses_the_default(tmp_path) -> None:
+    from security_agent.core import store as _store
+    from security_agent.core.orchestrator.tasks import TaskQueue, TaskRefused
+
+    conn = _store.connect(tmp_path / "t.db")
+    queue = TaskQueue(conn)
+    queue.ensure_schema()
+    queue.propose(_request(target="staging-juice-shop"))
+    with pytest.raises(TaskRefused):
+        queue.propose(_request(target="staging-acme-shop", task_id="task-0002"))
+    conn.close()
+
+
+def test_the_responder_and_the_queue_agree_about_which_targets_are_allowed() -> None:
+    """The two locks must not contradict each other. When the allow-list first became readable
+    from config the queue honoured it and the responder still checked the module constant, so a
+    configured target passed `validate()` in the queue and was then refused by the responder --
+    the second lock blocking what the first had allowed."""
+    from security_agent.core.orchestrator.tasks import FakePentestResponder, TaskRefused
+
+    configured = {"staging-acme-shop"}
+    responder = FakePentestResponder(allowed_targets=configured)
+    results = list(responder.run(_request(target="staging-acme-shop")))
+    assert results, "a configured target must get through the responder too"
+
+    with pytest.raises(TaskRefused):
+        list(responder.run(_request(target="staging-juice-shop", task_id="task-0002")))
+
+
+def test_a_responder_given_no_list_still_uses_the_restrictive_default() -> None:
+    from security_agent.core.orchestrator.tasks import FakePentestResponder, TaskRefused
+
+    responder = FakePentestResponder()
+    assert list(responder.run(_request(target="staging-juice-shop")))
+    with pytest.raises(TaskRefused):
+        list(responder.run(_request(target="staging-acme-shop", task_id="task-0002")))

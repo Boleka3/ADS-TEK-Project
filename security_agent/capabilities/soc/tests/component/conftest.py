@@ -33,6 +33,28 @@ RULES_DIR = PROJECT_ROOT / "rules" / "sigma"
 AT = "2026-12-03T12:00:00.000000Z"
 
 
+class _OnnxInProcess:
+    """Component recall uses the REAL ONNX embedder (semantic, the point of these tests) but the
+    IN-PROCESS backend, so a triage here never reconciles the real `soc_recall` collection on a
+    running :8001 to a temp DB's facts. Tests that want the live server inject a client directly."""
+
+    def get(self, key, default=None):
+        return {"memory.recall.embedding": "onnx",
+                "memory.recall.backend": "in-process"}.get(key, default)
+
+
+@pytest.fixture(autouse=True)
+def _recall_in_process():
+    from security_agent.capabilities.soc import recalling
+
+    previous = recalling._CONFIG
+    recalling.set_recall_config(_OnnxInProcess())
+    try:
+        yield
+    finally:
+        recalling.set_recall_config(previous)
+
+
 @pytest.fixture(scope="session")
 def ollama() -> OllamaBackend:
     backend = OllamaBackend()

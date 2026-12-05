@@ -59,6 +59,18 @@ services:
       juice-shop:
         condition: service_healthy
     environment:
+      # NOT THE SWITCH. This is read only by the IMAGE's own nginx template, and we replace
+      # nginx.conf wholesale (see staging/nginx/detection/nginx.conf, which explains why), so
+      # for these profiles BACKEND routes nothing. What routes traffic is
+      #     upstream backend { server juice-shop:3000; }
+      # in staging/nginx/{detection,blocking}/nginx.conf, and the entrypoint copies that file
+      # WITHOUT envsubst, so it cannot contain a variable.
+      #
+      # Kept at the real value so the two agree, and so dropping the custom nginx.conf would
+      # still work. On 2026-12-05 this was briefly changed to ${STAGING_BACKEND:-...} and
+      # documented as the way to point the lab at another site. That was wrong and is corrected
+      # here: an env var that looks like a switch and silently changes nothing is worse than a
+      # literal.
       BACKEND: http://juice-shop:3000
       # §8: the image's defaults are wrong for us (blocking, RelevantOnly, no bodies, stdout).
       CORAZA_RULE_ENGINE: DetectionOnly
@@ -89,6 +101,11 @@ services:
       # Docker Desktop and left the daemon unable to start or remove it. A directory mount
       # avoids that.
       - ./nginx/detection:/config/nginx:ro
+      # CRS's own UTF-8-validation opt-out (rule 900950), which ships commented out INSIDE the
+      # pinned image's crs-setup.conf and so cannot be uncommented there. config.d is included
+      # before crs-setup and before the rules, and the entrypoint only lists it, never writes it.
+      # See the header of that file for the measured false positives it removes (§21, §22).
+      - ./coraza/config.d:/opt/coraza/config.d:ro
     ports:
       - "127.0.0.1:8088:8080"
     networks: [lab, edge]
@@ -102,6 +119,18 @@ services:
       juice-shop:
         condition: service_healthy
     environment:
+      # NOT THE SWITCH. This is read only by the IMAGE's own nginx template, and we replace
+      # nginx.conf wholesale (see staging/nginx/detection/nginx.conf, which explains why), so
+      # for these profiles BACKEND routes nothing. What routes traffic is
+      #     upstream backend { server juice-shop:3000; }
+      # in staging/nginx/{detection,blocking}/nginx.conf, and the entrypoint copies that file
+      # WITHOUT envsubst, so it cannot contain a variable.
+      #
+      # Kept at the real value so the two agree, and so dropping the custom nginx.conf would
+      # still work. On 2026-12-05 this was briefly changed to ${STAGING_BACKEND:-...} and
+      # documented as the way to point the lab at another site. That was wrong and is corrected
+      # here: an env var that looks like a switch and silently changes nothing is worse than a
+      # literal.
       BACKEND: http://juice-shop:3000
       CORAZA_RULE_ENGINE: "On"
       CORAZA_AUDIT_ENGINE: "On"
@@ -114,6 +143,8 @@ services:
     volumes:
       - ./logs:/logs
       - ./nginx/blocking:/config/nginx:ro
+      # The same charset setting, so the two profiles differ ONLY in the rule engine mode.
+      - ./coraza/config.d:/opt/coraza/config.d:ro
     ports:
       - "127.0.0.1:8089:8080"
     networks: [lab, edge]

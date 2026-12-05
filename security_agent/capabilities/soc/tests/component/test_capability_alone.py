@@ -90,6 +90,18 @@ def test_the_verdict_and_what_it_rested_on_reach_the_ledger(lab, gateway) -> Non
     ).fetchone()["n"]
     assert model_calls >= 3, f"Investigator, Challenger and Judge are three calls; saw {model_calls}"
 
+    # §14: recall ran and was recorded. None means recall "could not run at all" — which with a
+    # real lab it can, so the verdict must carry a recall summary (empty index is still a summary).
+    import json
+
+    verdict_row = conn.execute(
+        "SELECT details FROM ledger WHERE case_id = ? AND action = 'verdict'", (str(case_id),)
+    ).fetchone()
+    if verdict_row is not None:  # a rejected triage writes no verdict; that path is tested above
+        recall = json.loads(verdict_row["details"]).get("recall")
+        assert recall is not None, "§14: the verdict must record what recall did, empty or not"
+        assert "facts_in_index" in recall and "semantic" in recall
+
 
 def test_no_recommended_action_comes_back_executed(lab, gateway) -> None:
     """Recommend-only (§13). The one thing the agent may never do is act."""
