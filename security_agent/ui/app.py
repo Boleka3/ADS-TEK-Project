@@ -57,6 +57,16 @@ REMINDER_AFTER_HOURS = 24
 #: login and the Ask page must not, or a reload would wipe a half-typed password or question.
 QUEUE_REFRESH_SECONDS = 10
 
+#: How the review queue is ordered (config `ui.queue_order`). 'priority' is §16's triage order --
+#: honeytokens and Critical first; 'recent' puts the most-recently-active cases on top, for watching
+#: an attack unfold. The ORDER BY clause is chosen from this fixed map, so the config value (or any
+#: other input) NEVER reaches SQL directly.
+DEFAULT_QUEUE_ORDER = "priority"
+QUEUE_ORDERS = {
+    "priority": "priority, case_id DESC",
+    "recent": "last_alert_at DESC, case_id DESC",
+}
+
 #: The environment variable holding the dashboard password hash. Secrets come from the
 #: environment only (CLAUDE.md); there is no default and no fallback account.
 PASSWORD_ENV = "SECURITY_AGENT_UI_PASSWORD"
@@ -472,6 +482,7 @@ def build_app(
     sessions: SessionStore | None = None,
     ask_panel_factory: Callable[[sqlite3.Connection, Any], Any] | None = None,
     allowed_targets: Any = None,
+    queue_order: str = DEFAULT_QUEUE_ORDER,
 ):
     """The FastAPI app.
 
@@ -485,6 +496,9 @@ def build_app(
     than pretending an empty answer is "no record" (CLAUDE.md).
     """
     store_sessions = sessions or SessionStore()
+    # Chosen from the fixed map, never interpolated from caller input -- an unknown value falls back
+    # to the triage default rather than reaching SQL.
+    order_clause = QUEUE_ORDERS.get(queue_order, QUEUE_ORDERS[DEFAULT_QUEUE_ORDER])
     app = FastAPI(title="ADS-TEK Security Agent", docs_url=None, redoc_url=None)
 
     @app.middleware("http")
@@ -544,8 +558,7 @@ def build_app(
         try:
             overdue = {c["case_id"] for c in overdue_cases(conn, now=clock())}
             rows = conn.execute(
-                "SELECT * FROM cases WHERE status != 'closed' ORDER BY priority, case_id DESC "
-                "LIMIT 100"
+                f"SELECT * FROM cases WHERE status != 'closed' ORDER BY {order_clause} LIMIT 100"
             ).fetchall()
             body = [
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
@@ -1072,5 +1085,6 @@ def run(*, host: str = BIND_HOST, port: int = BIND_PORT) -> None:
         clock=clock,
         ask_panel_factory=ask_panel_factory,
         allowed_targets=allowed_targets_from(config),
+        queue_order=config.get("ui.queue_order", default=DEFAULT_QUEUE_ORDER),
     )
     uvicorn.run(app, host=host, port=port, log_level="info")

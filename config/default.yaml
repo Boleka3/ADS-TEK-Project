@@ -45,6 +45,9 @@ case_merging:
   max_alerts_per_case: 500
 ui:
   bind: 127.0.0.1:8010           # 127.0.0.1:8000 after Combine
+  queue_order: priority          # review-queue sort. 'priority' = §16 triage order (honeytokens
+                                 # and Critical first); 'recent' = most-recently-active first, for
+                                 # watching an attack live. Override per machine in local.yaml.
 review_queue:
   approver: boleka
   backup_approver: null

@@ -1014,3 +1014,71 @@ def test_the_review_queue_auto_refreshes_but_login_and_ask_do_not(lab) -> None:
     assert tag in page.text, "the review queue must auto-refresh for live monitoring"
     assert f'content="{QUEUE_REFRESH_SECONDS}"' in page.text
     assert tag not in client.get("/ask").text, "the Ask page must not reload mid-question"
+
+
+def test_the_review_queue_can_sort_by_recent_activity(lab) -> None:
+    """ui.queue_order='recent' puts the most-recently-active case on top (for watching an attack);
+    the default 'priority' keeps §16's triage order (honeytokens/Critical first). The value is
+    chosen from a fixed map and never interpolated into SQL."""
+    import re
+
+    from fastapi.testclient import TestClient
+
+    client, db, tmp = lab
+    conn = store.connect(db)
+    # case 1 (fixture) is priority 3, last alert at NOW (2026-12-02). Add two more:
+    #   case 2 — top priority (1) but the OLDEST last alert
+    #   case 3 — low priority (9) but the NEWEST last alert
+    conn.execute(
+        "INSERT INTO cases (case_id, source_ip, destination, opened_at, last_alert_at, status, "
+        "evidence_state, severity, priority, alert_count) VALUES "
+        "(2,'10.0.0.2','staging',?,?, 'needs_human','observed','Critical',1,6),"
+        "(3,'10.0.0.3','staging',?,?, 'needs_human','observed','Low',9,300)",
+        ("2026-12-01T00:00:00.000000Z", "2026-12-01T00:00:00.000000Z",
+         "2026-12-05T23:00:00.000000Z", "2026-12-05T23:00:00.000000Z"),
+    )
+    conn.commit()
+    conn.close()
+
+    def case_order(page_text: str) -> list[int]:
+        # the case id is the first <td> of each row, right after <tr ...>
+        return [int(n) for n in re.findall(r"<tr[^>]*><td>(\d+)</td>", page_text)]
+
+    _p, _c = _sign_in(client)  # default app = priority order
+    priority_ids = case_order(client.get("/").text)
+
+    recent = TestClient(
+        build_app(
+            conn_factory=lambda: store.connect(db),
+            ledger_factory=lambda c: Ledger(c, head_path=tmp / "ledger.head"),
+            clock=lambda: NOW, sessions=SessionStore(), queue_order="recent",
+        ),
+        base_url=f"http://{BIND_HOST}:{BIND_PORT}",
+    )
+    _sign_in(recent)
+    recent_ids = case_order(recent.get("/").text)
+
+    assert priority_ids.index(2) < priority_ids.index(3), "priority: case 2 (priority 1) before 3"
+    assert recent_ids.index(3) < recent_ids.index(2), "recent: case 3 (newest alert) before 2"
+
+
+def test_an_unknown_queue_order_falls_back_to_the_default_and_never_reaches_sql(lab) -> None:
+    """A bad config value must not break the page or inject SQL: it falls back to the triage order."""
+    from fastapi.testclient import TestClient
+
+    client, db, tmp = lab
+    app = build_app(
+        conn_factory=lambda: store.connect(db),
+        ledger_factory=lambda c: Ledger(c, head_path=tmp / "ledger.head"),
+        clock=lambda: NOW, sessions=SessionStore(),
+        queue_order="'; DROP TABLE cases; --",
+    )
+    bad = TestClient(app, base_url=f"http://{BIND_HOST}:{BIND_PORT}")
+    _sign_in(bad)
+    assert bad.get("/").status_code == 200
+    # the table is intact
+    conn = store.connect(db)
+    try:
+        assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] >= 1
+    finally:
+        conn.close()
