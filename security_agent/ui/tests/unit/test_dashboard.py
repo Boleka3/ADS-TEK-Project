@@ -75,6 +75,9 @@ def lab(tmp_path, monkeypatch):
         ledger_factory=lambda c: Ledger(c, head_path=tmp_path / "ledger.head"),
         clock=lambda: NOW,
         sessions=SessionStore(),
+        # Never the repository's real `reports/`: the first run of the report route's tests wrote
+        # two files into it, which is `ci.sh` contaminating `data/soc.db` in a new place.
+        report_dir=tmp_path / "reports",
     )
     from fastapi.testclient import TestClient
 
@@ -1082,3 +1085,175 @@ def test_an_unknown_queue_order_falls_back_to_the_default_and_never_reaches_sql(
         assert conn.execute("SELECT count(*) AS n FROM cases").fetchone()["n"] >= 1
     finally:
         conn.close()
+
+
+def test_the_review_queue_shows_last_alert_in_the_configured_timezone(lab) -> None:
+    """Storage/correlation always use UTC (ingest §9); the dashboard displays `ui.timezone`
+    (default UTC) so an operator watching a live attack reads a real wall-clock time, not a raw
+    UTC ISO string they have to convert by hand."""
+    from fastapi.testclient import TestClient
+
+    client, db, tmp = lab
+    # default app (no display_timezone passed) renders the fixture case's last_alert_at (NOW,
+    # 2026-12-02T12:00:00Z) as plain UTC.
+    _p, _c = _sign_in(client)
+    utc_page = client.get("/").text
+    assert "2026-12-02 12:00:00 UTC" in utc_page
+    assert "2026-12-02T12:00:00.000000Z" not in utc_page  # raw ISO string is gone, not just appended
+
+    cairo = TestClient(
+        build_app(
+            conn_factory=lambda: store.connect(db),
+            ledger_factory=lambda c: Ledger(c, head_path=tmp / "ledger.head"),
+            clock=lambda: NOW, sessions=SessionStore(), display_timezone="Africa/Cairo",
+        ),
+        base_url=f"http://{BIND_HOST}:{BIND_PORT}",
+    )
+    _sign_in(cairo)
+    # Africa/Cairo is UTC+2 year-round (no DST since 2023): 12:00 UTC -> 14:00 EET.
+    assert "2026-12-02 14:00:00 EET" in cairo.get("/").text
+
+
+def test_an_unknown_timezone_falls_back_to_utc_instead_of_crashing_the_page(lab) -> None:
+    """A typo'd IANA name in config must not take the dashboard down."""
+    from fastapi.testclient import TestClient
+
+    client, db, tmp = lab
+    app = build_app(
+        conn_factory=lambda: store.connect(db),
+        ledger_factory=lambda c: Ledger(c, head_path=tmp / "ledger.head"),
+        clock=lambda: NOW, sessions=SessionStore(), display_timezone="Not/A_Real_Zone",
+    )
+    bad = TestClient(app, base_url=f"http://{BIND_HOST}:{BIND_PORT}")
+    _sign_in(bad)
+    page = bad.get("/")
+    assert page.status_code == 200
+    assert "2026-12-02 12:00:00 UTC" in page.text
+
+
+# --- the "Generate a report" button (§24 P3's tiers, over a chosen window) ----------------------
+
+
+def test_the_report_picker_offers_exactly_the_windows_and_tiers_the_builder_accepts(lab) -> None:
+    """ONE list. A page offering a window the builder would refuse is the config-read-by-nothing
+    defect wearing a form, and this project has met that defect twice already."""
+    from security_agent.capabilities.soc.reporting.period import BUILDERS, WINDOWS
+
+    client, _db, _tmp = lab
+    _sign_in(client)
+    page = client.get("/report")
+    assert page.status_code == 200
+    for token in WINDOWS:
+        assert f'value="{token}"' in page.text, f"the picker does not offer {token}"
+    for tier in BUILDERS:
+        assert f'value="{tier}"' in page.text, f"the picker does not offer {tier}"
+    # the queue links to it
+    assert "/report" in client.get("/").text
+
+
+def test_the_report_page_needs_a_session(lab) -> None:
+    from fastapi.testclient import TestClient
+
+    client, _db, _tmp = lab
+    fresh = TestClient(client.app, base_url=f"http://{BIND_HOST}:{BIND_PORT}")
+    assert fresh.get("/report", follow_redirects=False).status_code == 303
+    assert fresh.post(
+        "/report", data={"window": "24h", "tier": "summary"}, follow_redirects=False
+    ).status_code == 303
+
+
+def test_generating_a_report_returns_it_and_says_what_it_does_not_cover(lab) -> None:
+    client, _db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    got = client.post("/report", data={"csrf": csrf, "window": "24h", "tier": "summary"})
+    assert got.status_code == 200, got.text[:400]
+    assert "SOC period report" in got.text
+    assert "Not covered" in got.text
+    assert "How current this is" in got.text
+    # recommend-only, stated on the artefact itself
+    assert "Recommend-only" in got.text
+
+
+@pytest.mark.parametrize("tier", ["summary", "engineer", "remediation"])
+def test_every_tier_can_be_generated_from_the_page(lab, tier: str) -> None:
+    client, _db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    got = client.post("/report", data={"csrf": csrf, "window": "72h", "tier": tier})
+    assert got.status_code == 200, got.text[:300]
+    assert "Not covered" in got.text
+
+
+def test_a_window_or_tier_the_builder_does_not_know_is_refused(lab) -> None:
+    """Chosen from a fixed table, never passed through: an unknown value must not reach a builder
+    or a file path."""
+    client, _db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    for data in (
+        {"csrf": csrf, "window": "fortnight", "tier": "summary"},
+        {"csrf": csrf, "window": "24h", "tier": "executive"},
+        {"csrf": csrf, "window": "../../etc/passwd", "tier": "summary"},
+        {"csrf": csrf, "window": "24h", "tier": "../../../tmp/x"},
+    ):
+        got = client.post("/report", data=data)
+        assert got.status_code == 400, f"{data} was not refused"
+        assert "Pick one of the offered windows" in got.text
+
+
+def test_generating_a_report_needs_the_csrf_token(lab) -> None:
+    client, _db, _tmp = lab
+    _sign_in(client)
+    got = client.post("/report", data={"csrf": "wrong", "window": "24h", "tier": "summary"})
+    assert got.status_code == 403
+
+
+def test_the_report_page_runs_no_script_and_fetches_nothing_remote(lab) -> None:
+    """The report quotes attacker-written log content and sits in the same app as an Approve
+    button, which is why it is shown as TEXT and never rendered from Markdown to HTML."""
+    client, _db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    for page in (
+        client.get("/report"),
+        client.post("/report", data={"csrf": csrf, "window": "24h", "tier": "engineer"}),
+    ):
+        assert "<script" not in page.text
+        assert "<link" not in page.text
+        assert "@import" not in page.text
+        assert "url(" not in page.text
+
+
+def test_a_generated_report_is_saved_where_it_was_told_and_nowhere_else(lab, tmp_path) -> None:
+    """The saved copy goes to the injected folder. Pinned because the first version of this route
+    wrote into the repository's real `reports/` even from the test suite -- the same shape as
+    `ci.sh` writing into the live `data/soc.db`, which cost three contaminated cases."""
+    client, _db, lab_tmp = lab
+    _page, csrf = _sign_in(client)
+    got = client.post("/report", data={"csrf": csrf, "window": "24h", "tier": "summary"})
+    assert got.status_code == 200
+
+    written = sorted((lab_tmp / "reports").glob("period-24h-summary-*.md"))
+    assert len(written) == 1, "the report should be saved once, in the injected folder"
+    assert "SOC period report" in written[0].read_text(encoding="utf-8")
+    assert str(lab_tmp) in got.text, "the page should say where it saved the copy"
+
+
+def test_generating_a_report_is_recorded_in_the_ledger(lab) -> None:
+    """CLAUDE.md: everything the agent does is written to the ledger. A report that left no trace
+    would make "which report did we act on?" unanswerable."""
+    client, db, _tmp = lab
+    _page, csrf = _sign_in(client)
+    client.post("/report", data={"csrf": csrf, "window": "72h", "tier": "remediation"})
+
+    conn = store.connect(db)
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM ledger WHERE action = 'ui_period_report'"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert "remediation" in rows[0]["input"]
+    assert "72h" in rows[0]["input"]
+    assert rows[0]["actor"] == "human/boleka"

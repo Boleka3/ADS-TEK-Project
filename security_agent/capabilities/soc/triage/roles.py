@@ -426,26 +426,63 @@ write is executed."""
 
     @staticmethod
     def enforce_deterministic_floor(
-        verdict: str, *, is_honeytoken: bool
-    ) -> tuple[str, str | None]:
+        verdict: str | None, *, is_honeytoken: bool
+    ) -> tuple[str | None, str | None]:
         """§13: "You cannot silence, close, or downgrade a deterministic rule hit."
 
         A honeytoken touch is malicious BY DESIGN (§11): the token sits in one known place that
-        nothing legitimate reaches, so there is no benign explanation to find. The model may still
-        say `needs_human` -- caution is allowed -- but it may not DISMISS one, because that is
-        closing a deterministic hit on the strength of an opinion.
+        nothing legitimate reaches, so there is no benign explanation to find. L0 is deterministic
+        and carries no AI (§11), so the verdict on one is not the model's to decide.
 
-        Observed on a real case: the Judge returned `needs_human` for a honeytoken touch while the
-        Challenger argued "likely a false positive or benign automated scan". That hypothesis is
-        unavailable here by construction, and this is where that is enforced rather than hoped for.
+        **Widened 2026-12-06** (Boleka: fix what the SOC-manager review found). It previously
+        converted only `dismiss`, to `needs_human`, and the docstring said "the model may still say
+        `needs_human` -- caution is allowed". That reading is what left all five honeytoken cases in
+        this store sitting at `needs_human`: on a case where §11 has already decided the question,
+        "I don't know" IS a downgrade of a deterministic hit, not caution. Measured, not assumed --
+        given a honeytoken touch AND a confirmed CRS SQLi hit, the Judge wrote out the escalate
+        condition and then returned `needs_human` anyway (P2-INJECTION-RESULT §3).
+
+        So `dismiss`, `needs_human` and a MISSING verdict (the model was truncated, rejected, or
+        cited evidence that does not exist) all become `escalate` on a honeytoken case. The missing
+        case matters most: a failed triage on a certain-malicious case must not be indistinguishable
+        from one nobody has looked at.
+
+        `one_more_round` is deliberately left alone: it neither closes nor downgrades anything, it
+        asks for another pass (§16), and a later pass still meets this floor.
+
+        This changes no case's STATUS -- `escalate` and `needs_human` both map to `needs_human`, so
+        nothing is auto-closed and no human step is skipped. What changes is that the agent states
+        the truth about these cases instead of shrugging, and §22's verdict metric stops being
+        "100% unsure" by construction.
         """
-        if is_honeytoken and verdict == "dismiss":
-            return "needs_human", (
-                "a honeytoken touch cannot be dismissed: the token is in one known place that "
-                "nothing legitimate reaches, so any touch is malicious by design (§11). A "
-                "deterministic hit is not the model's to downgrade (§13)."
+        if not is_honeytoken:
+            return verdict, None
+        if verdict in ("dismiss", "needs_human", None):
+            return "escalate", (
+                f"deterministic floor (§11, §13): the model returned "
+                f"{verdict!r} on a honeytoken touch. The token sits in one known place that "
+                "nothing legitimate reaches, so any touch is malicious by design and L0 carries "
+                "no AI. A deterministic hit is not the model's to dismiss, downgrade, or leave "
+                "undecided -- escalated mechanically, citing the honeytoken alerts themselves."
             )
         return verdict, None
+
+    @staticmethod
+    def honeytoken_event_ids(conn: sqlite3.Connection, case_id: int) -> list[int]:
+        """The events behind this case's L0 honeytoken alerts. SQL, never a model call.
+
+        When the floor above escalates a case, the escalation has to cite something real -- an
+        escalation with no evidence is what `enforce_asymmetric_rule` exists to refuse. These ids
+        come from the alert rows themselves, so they are true by construction and need no citation
+        check: they were not written by the model.
+        """
+        rows = conn.execute(
+            "SELECT DISTINCT a.event_id FROM case_alerts ca JOIN alerts a ON a.id = ca.alert_id "
+            "WHERE ca.case_id = ? AND lower(a.rule_title) LIKE '%honeytoken%' "
+            "ORDER BY a.event_id",
+            (case_id,),
+        ).fetchall()
+        return [int(row[0]) for row in rows]
 
 
 def _priority_for(severity: str) -> Priority:

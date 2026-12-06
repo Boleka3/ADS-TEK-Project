@@ -312,9 +312,15 @@ def test_an_escalation_citing_nothing_real_becomes_needs_human(tmp_path: Path) -
     assert any("does not exist" in r for r in out.rejections)
 
 
-def test_a_honeytoken_case_cannot_be_dismissed(tmp_path: Path) -> None:
+def test_a_honeytoken_case_is_escalated_whatever_the_model_says(tmp_path: Path) -> None:
     """§13: a deterministic rule hit is not the model's to downgrade. §11: a honeytoken touch is
-    malicious by design, so there is no benign explanation to be found."""
+    malicious by design, so there is no benign explanation to be found.
+
+    **Reversed deliberately 2026-12-06.** This test previously asserted `dismiss -> needs_human`
+    and the floor allowed `needs_human` to stand as "caution". That is what left all five
+    honeytoken cases in the live store at `needs_human`: on a case §11 has already decided,
+    "I don't know" is itself a downgrade. Both now escalate.
+    """
     conn, ledger, builder, case_id = _lab(tmp_path, honeytoken=True)
     assert builder.case(case_id)["is_honeytoken"] == 1
     # Give it a non-empty search so the asymmetric rule is not what catches it.
@@ -326,8 +332,56 @@ def test_a_honeytoken_case_cannot_be_dismissed(tmp_path: Path) -> None:
     replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
     gw = ModelGateway(FakeBackend(replies))
     out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
-    assert out.verdict == "needs_human"
+    assert out.verdict == "escalate"
     assert "malicious by design" in " ".join(out.rejections)
+    # It escalated citing real evidence, not nothing.
+    assert out.cited_event_ids
+
+
+def test_a_honeytoken_case_the_model_left_undecided_still_escalates(tmp_path: Path) -> None:
+    """`needs_human` on a honeytoken touch is a downgrade of a deterministic hit, not caution.
+
+    This is the exact shape seen on every real honeytoken case in this store: the Judge returns
+    `needs_human` on evidence §11 has already settled (P2-INJECTION-RESULT §3).
+    """
+    conn, ledger, builder, case_id = _lab(tmp_path, honeytoken=True)
+    replies = _replies(verdict="needs_human", cited=["E1"], loop_steps=1,
+                       searches_return_rows=True)
+    replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
+    gw = ModelGateway(FakeBackend(replies))
+    out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
+    assert out.verdict == "escalate"
+    assert out.cited_event_ids
+
+
+def test_a_honeytoken_case_whose_triage_failed_escalates_rather_than_going_quiet(
+    tmp_path: Path,
+) -> None:
+    """The exit path that matters most: the model was truncated or rejected, so there is NO
+    verdict. A certain-malicious case must not be left indistinguishable from an unexamined one.
+
+    This is why the floor lives in `_finish` and not at step 6 -- this run never reaches step 6.
+    """
+    conn, ledger, builder, case_id = _lab(tmp_path, honeytoken=True)
+    # Garbage back from the model: the Investigator is rejected and the pipeline exits early.
+    gw = ModelGateway(FakeBackend(["not json at all"]))
+    out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
+    assert out.verdict == "escalate", out.rejections
+    assert out.cited_event_ids, "escalated with no evidence cited"
+    # The case is parked for a human, not closed.
+    assert builder.case(case_id)["status"] == "needs_human"
+
+
+def test_the_floor_leaves_a_non_honeytoken_case_alone(tmp_path: Path) -> None:
+    """The floor is L0-only. A normal case the model left at `needs_human` stays there -- the rail
+    must not become a blanket "escalate everything", which would be theatre of a different kind."""
+    conn, ledger, builder, case_id = _lab(tmp_path, honeytoken=False)
+    replies = _replies(verdict="needs_human", cited=["E1"], loop_steps=1,
+                       searches_return_rows=True)
+    replies[0] = json.dumps({"thought": "look", "tool": 3, "arguments": {"group_by": "url_path"}, "done": False})
+    gw = ModelGateway(FakeBackend(replies))
+    out = triage_case(conn=conn, gateway=gw, case_id=case_id, ledger=ledger, clock=lambda: NOW)
+    assert out.verdict == "needs_human"
 
 
 def test_a_sound_escalation_is_accepted(tmp_path: Path) -> None:

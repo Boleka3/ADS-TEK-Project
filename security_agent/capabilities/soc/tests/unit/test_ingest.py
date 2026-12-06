@@ -439,3 +439,88 @@ def test_an_unknown_source_type_is_refused_at_construction(tmp_path: Path) -> No
             sources=[{"type": "mystery_waf", "path": "/dev/null"}],
             clock=FakeClock(),
         )
+
+
+# --- adapter options come from config (so a generic adapter is reachable) -----------------------
+
+
+def test_adapter_options_from_config_reach_the_adapter(tmp_path: Path) -> None:
+    """`ingest.sources[].options` is what makes `json_lines` usable: without it the adapter is
+    registered but nothing can tell it a client's key names, which is the dead-config defect
+    (`handoff.allowed_targets` read by nothing) in a new place.
+
+    This ingests a line whose keys match NO default, so it can only parse if the configured
+    `field_map` actually arrived.
+    """
+    log = tmp_path / "vendor.log"
+    log.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-06T08:59:00+00:00",
+                "cli": "203.0.113.9",
+                "verb": "GET",
+                "tgt": "/rest/products/search",
+                "qs": "id=1' UNION SELECT 1--",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    conn = core_store.connect(tmp_path / "soc.db", journal_mode="memory")
+    events = EventStore(conn)
+    events.ensure_schema()
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.ensure_schema()
+    ingestor = Ingestor(
+        conn,
+        events=events,
+        ledger=ledger,
+        sources=[
+            {
+                "type": "json_lines",
+                "path": str(log),
+                "name": "client-waf",
+                "options": {
+                    "strict": True,
+                    "dataset": "client.waf",
+                    "field_map": {
+                        "ts": "@timestamp",
+                        "cli": "source.ip",
+                        "verb": "http.request.method",
+                        "tgt": "url.path",
+                        "qs": "url.query",
+                    },
+                },
+            }
+        ],
+        clock=FakeClock(),
+    )
+    ingestor.ensure_schema()
+    results = ingestor.run_once()
+
+    assert results["client-waf"].inserted == 1, results["client-waf"].errors
+    assert results["client-waf"].malformed == 0
+    row = conn.execute(
+        "SELECT source_ip, url_path, dataset FROM events WHERE dataset = 'client.waf'"
+    ).fetchone()
+    assert row["source_ip"] == "203.0.113.9"
+    assert row["url_path"] == "/rest/products/search"
+
+
+def test_a_malformed_options_block_fails_at_startup(tmp_path: Path) -> None:
+    """Loud at construction, not halfway through a run (§10's "fails at startup" rule)."""
+    log = tmp_path / "vendor.log"
+    log.write_text("", encoding="utf-8")
+    conn = core_store.connect(tmp_path / "soc.db", journal_mode="memory")
+    events = EventStore(conn)
+    events.ensure_schema()
+    ledger = Ledger(conn, head_path=tmp_path / "ledger.head")
+    ledger.ensure_schema()
+    with pytest.raises(TypeError, match="must be a mapping"):
+        Ingestor(
+            conn,
+            events=events,
+            ledger=ledger,
+            sources=[{"type": "json_lines", "path": str(log), "options": ["nope"]}],
+            clock=FakeClock(),
+        )

@@ -29,8 +29,10 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qsl
+from zoneinfo import ZoneInfo
 
 # Imported at MODULE level, not inside build_app: `from __future__ import annotations` turns every
 # annotation into a string, and FastAPI resolves them against this module's globals. With `Request`
@@ -66,6 +68,56 @@ QUEUE_ORDERS = {
     "priority": "priority, case_id DESC",
     "recent": "last_alert_at DESC, case_id DESC",
 }
+
+#: The report picker's options, imported from the builder so the page cannot offer a window or a
+#: tier that `period.build` would refuse. ONE list: a page offering "last fortnight" while the
+#: builder knows nothing about it is the config-read-by-nothing defect wearing a form.
+def _period_windows() -> dict[str, str]:
+    from security_agent.capabilities.soc.reporting.period import WINDOWS
+
+    return {token: label for token, (label, _delta) in WINDOWS.items()}
+
+
+PERIOD_WINDOWS: dict[str, str] = _period_windows()
+
+#: tier -> what it is for, in the picker. The tiers themselves are §24 P3's and the pentest
+#: capability's, not this page's.
+PERIOD_TIERS: dict[str, str] = {
+    "summary": "the brief view: counts, busiest sources, what is waiting on a person",
+    "engineer": "full detail, per case, with the evidence each claim rests on",
+    "remediation": "prioritised proposals: fix now / fix next / fix later",
+}
+
+#: Where a generated report is kept, so pressing the button builds a history rather than a
+#: throwaway. Relative to the repository root, like `store.path` in config.
+REPORT_DIR = Path(__file__).resolve().parents[2] / "reports"
+
+#: Everything is stored in UTC (ingest §9) so correlation and the ledger never depend on a
+#: machine's local clock. The dashboard displays times in `ui.timezone` (config, default UTC;
+#: Boleka's machine sets it in local.yaml) so "last alert" reads as a real wall-clock time rather
+#: than a UTC offset the operator has to do mental arithmetic on while watching a live attack.
+DEFAULT_DISPLAY_TIMEZONE = "UTC"
+
+
+def _resolve_timezone(name: str) -> ZoneInfo:
+    """An unknown IANA name (typo in config) falls back to UTC rather than crashing the page."""
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def _local_time(ts: str, tz: ZoneInfo) -> str:
+    """Render a stored UTC ISO timestamp (e.g. ``2026-12-06T08:23:07.123456Z``) as a human-readable
+    wall-clock time in ``tz``, e.g. ``2026-12-06 10:23:07 EET``. A value that isn't a timestamp
+    (defensive only -- the column is always agent-written) is shown as-is rather than hidden."""
+    try:
+        moment = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return ts
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 #: The environment variable holding the dashboard password hash. Secrets come from the
 #: environment only (CLAUDE.md); there is no default and no fallback account.
@@ -483,6 +535,8 @@ def build_app(
     ask_panel_factory: Callable[[sqlite3.Connection, Any], Any] | None = None,
     allowed_targets: Any = None,
     queue_order: str = DEFAULT_QUEUE_ORDER,
+    display_timezone: str = DEFAULT_DISPLAY_TIMEZONE,
+    report_dir: Path | None = None,
 ):
     """The FastAPI app.
 
@@ -499,6 +553,11 @@ def build_app(
     # Chosen from the fixed map, never interpolated from caller input -- an unknown value falls back
     # to the triage default rather than reaching SQL.
     order_clause = QUEUE_ORDERS.get(queue_order, QUEUE_ORDERS[DEFAULT_QUEUE_ORDER])
+    display_tz = _resolve_timezone(display_timezone)
+    # Injectable so a TEST never writes into the repository's real `reports/`. Found by doing it:
+    # the first run of the route's own tests left two files there. `ci.sh` writing into the live
+    # `data/soc.db` is the same mistake, and it cost three contaminated cases (10, 13, 15).
+    reports_to = Path(report_dir) if report_dir else REPORT_DIR
     app = FastAPI(title="ADS-TEK Security Agent", docs_url=None, redoc_url=None)
 
     @app.middleware("http")
@@ -562,10 +621,11 @@ def build_app(
             ).fetchall()
             body = [
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
+                '<a class="nav" href="/report">Generate a report →</a> '
                 '<small>read-only questions about what it has stored (§18)</small>'
                 f'<small class="meta" style="margin-left:.6rem">· live — this page reloads '
                 f'every {QUEUE_REFRESH_SECONDS}s</small></p>',
-                _queue_table(conn, rows, overdue, session),
+                _queue_table(conn, rows, overdue, session, display_tz),
             ]
             if overdue:
                 body.insert(
@@ -576,6 +636,108 @@ def build_app(
             return _page("Review queue", "".join(body), refresh_seconds=QUEUE_REFRESH_SECONDS)
         finally:
             conn.close()
+
+    @app.get("/report", response_class=HTMLResponse)
+    async def report_form(request: Request):
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        return _page("Generate a report", _report_picker(session))
+
+    @app.post("/report", response_class=HTMLResponse)
+    async def report_build(request: Request):
+        """Build a period report for the chosen window and tier.
+
+        Read-only with respect to the world AND to the store: it runs SELECTs and writes a copy of
+        the report to `reports/`. Nothing here is a security action, so §16's recommend-only rule
+        is untouched -- but the generation IS recorded in the ledger, because "who generated what,
+        when" is part of the record of everything the agent did (CLAUDE.md).
+        """
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        form = await read_form(request)
+        if not check_csrf(session, str(form.get("csrf") or "")):
+            return HTMLResponse("bad csrf token", status_code=403)
+
+        window = str(form.get("window") or "")
+        tier = str(form.get("tier") or "")
+        # Chosen from the fixed tables, never passed through: an unknown value is refused rather
+        # than reaching a builder or a path.
+        if window not in PERIOD_WINDOWS or tier not in PERIOD_TIERS:
+            return HTMLResponse(
+                _page(
+                    "Generate a report",
+                    '<p class="bad">Pick one of the offered windows and one tier.</p>'
+                    + _report_picker(session),
+                ),
+                status_code=400,
+            )
+
+        def build_in_thread() -> tuple[str, str | None, str | None]:
+            """Report text, the file it was saved to, and an error -- in a worker thread.
+
+            Same reason as the Ask route: this is synchronous sqlite work, and an engineer-tier
+            month over a busy store is not instant. Blocking the event loop would freeze the
+            review queue while a report was being built.
+            """
+            from security_agent.capabilities.soc.reporting.period import build as build_period
+            from security_agent.core.ledger import ResultKind
+
+            conn = conn_factory()
+            try:
+                report = build_period(conn, tier=tier, window=window)
+                text = report.render()
+                saved: str | None = None
+                try:
+                    out_dir = reports_to
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = report.generated_at.replace(":", "").replace("-", "")
+                    path = out_dir / f"period-{window}-{tier}-{stamp}.md"
+                    path.write_text(text, encoding="utf-8")
+                    saved = str(path)
+                except OSError as exc:
+                    saved = None
+                    text += f"\n\n(could not save a copy to disk: {exc})"
+                try:
+                    ledger_factory(conn).append(
+                        actor=f"human/{session.user}",
+                        action="ui_period_report",
+                        input=f"{tier} report for {window}",
+                        result=f"generated{f' and saved to {saved}' if saved else ''}",
+                        result_kind=ResultKind.OK,
+                        at=clock(),
+                        details={"window": window, "tier": tier, "saved_to": saved},
+                    )
+                except Exception:  # noqa: BLE001 - a ledger failure must not lose the report
+                    pass
+                return text, saved, None
+            except Exception as exc:  # noqa: BLE001 - reported on the page, not a 500
+                return "", None, f"{type(exc).__name__}: {exc}"
+            finally:
+                conn.close()
+
+        text, saved, error = await run_in_threadpool(build_in_thread)
+        if error:
+            return HTMLResponse(
+                _page(
+                    "Generate a report",
+                    f'<p class="bad">The report could not be built: {esc(error)}</p>'
+                    + _report_picker(session, window=window, tier=tier),
+                ),
+                status_code=500,
+            )
+
+        body = [_report_picker(session, window=window, tier=tier)]
+        if saved:
+            body.append(
+                f'<p class="hint">A copy was saved to <code>{esc(saved)}</code>.</p>'
+            )
+        # The report is Markdown, shown as text. Deliberately NOT rendered to HTML: it quotes
+        # attacker-written log content, and a Markdown-to-HTML step in the one page that sits next
+        # to an Approve button is exactly the kind of surface §16 exists to avoid.
+        body.append(f"<pre class=\"report\">{esc(text)}</pre>")
+        return _page(f"{tier} report — {PERIOD_WINDOWS[window]}", "".join(body))
 
     @app.post("/case/{case_id}/action")
     async def act(case_id: int, request: Request):
@@ -857,7 +1019,7 @@ def _ask_turn(answer: Any) -> str:
     return '<div class="turn">' + "".join(out) + "</div>"
 
 
-def _queue_table(conn, rows, overdue, session: Session) -> str:
+def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo) -> str:
     if not rows:
         return "<p>No open cases. That is a statement about this queue, not about the network.</p>"
     out = [
@@ -876,11 +1038,44 @@ def _queue_table(conn, rows, overdue, session: Session) -> str:
             f"<td>{esc(row['alert_count'])}"
             + (f" (+{esc(row['suppressed_overflow'])} capped)" if row["suppressed_overflow"] else "")
             + "</td>"
-            f"<td>{esc(row['last_alert_at'])}</td>"
+            f"<td>{esc(_local_time(row['last_alert_at'], tz))}</td>"
             f"<td>{_action_form(row['case_id'], session)}</td></tr>"
         )
     out.append("</table>")
     return "".join(out)
+
+
+def _report_picker(
+    session: Session, *, window: str | None = None, tier: str | None = None
+) -> str:
+    """§24 P3's three tiers over a chosen time window, as a plain form.
+
+    No JavaScript: the CSP is `default-src 'none'` and would run none, so the picker is radio
+    buttons and a submit button. The options come from `period.WINDOWS` and `period.BUILDERS`, so
+    the page cannot offer a window or tier the builder would reject.
+    """
+    windows = "".join(
+        f'<label class="pick"><input type="radio" name="window" value="{esc(token)}"'
+        + (" checked" if token == (window or "24h") else "")
+        + f"> {esc(label)}</label>"
+        for token, label in PERIOD_WINDOWS.items()
+    )
+    tiers = "".join(
+        f'<label class="pick"><input type="radio" name="tier" value="{esc(name)}"'
+        + (" checked" if name == (tier or "summary") else "")
+        + f"> <b>{esc(name)}</b> — {esc(blurb)}</label>"
+        for name, blurb in PERIOD_TIERS.items()
+    )
+    return (
+        '<form method="post" action="/report">'
+        f'<input type="hidden" name="csrf" value="{esc(session.csrf)}">'
+        '<fieldset><legend>Period</legend>' + windows + "</fieldset>"
+        '<fieldset><legend>Level of detail</legend>' + tiers + "</fieldset>"
+        '<button type="submit">Generate a report</button> '
+        '<small class="meta">built from the store when you press it, so it is current to the '
+        "last ingest run — which every report states</small>"
+        "</form>"
+    )
 
 
 def _action_form(case_id: int, session: Session) -> str:
@@ -968,6 +1163,15 @@ def _page(title: str, body: str, *, refresh_seconds: int | None = None) -> str:
         "border:1px solid var(--line);background:var(--panel2);color:var(--ink)}"
         "button:hover{border-color:var(--accent);color:var(--accent)}"
         "button.quiet{color:var(--dim);font-weight:400}form.inline{display:inline;margin:0}"
+        # the report picker and the report itself
+        "fieldset{border:1px solid var(--line);border-radius:9px;background:var(--panel2);"
+        "margin:0 0 .9rem;padding:.7rem .9rem}"
+        "legend{color:var(--dim);font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;"
+        "padding:0 .35rem}"
+        ".pick{display:block;padding:.2rem 0;color:var(--ink)}.pick b{color:var(--accent)}"
+        "pre.report{background:var(--panel2);border:1px solid var(--line);border-radius:9px;"
+        "padding:1rem;overflow-x:auto;white-space:pre-wrap;font-family:var(--mono);"
+        "font-size:12.5px;line-height:1.55;color:#cfdaea;margin-top:1rem}"
         # ask: the question bubble
         ".asked{background:var(--panel2);border:1px solid var(--line);padding:.6rem .8rem;"
         "border-radius:8px;margin:1rem 0 .4rem}"
@@ -1086,5 +1290,9 @@ def run(*, host: str = BIND_HOST, port: int = BIND_PORT) -> None:
         ask_panel_factory=ask_panel_factory,
         allowed_targets=allowed_targets_from(config),
         queue_order=config.get("ui.queue_order", default=DEFAULT_QUEUE_ORDER),
+        display_timezone=config.get("ui.timezone", default=DEFAULT_DISPLAY_TIMEZONE),
+        # The same folder `security-agent period-report --out` and `report` write to, so a report
+        # generated from the button and one generated from the CLI land together.
+        report_dir=config.root / "reports",
     )
     uvicorn.run(app, host=host, port=port, log_level="info")

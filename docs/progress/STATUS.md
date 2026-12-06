@@ -1,9 +1,160 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-05 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
-P0, P2 built · P3 started · **`pytest -m unit`: 1,286 passed** · `./scripts/ci.sh --model-free`:
+**Updated:** 2026-12-06 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
+P0, P2 built · P3 started · **`pytest -m unit`: 1,346 passed** · `./scripts/ci.sh --model-free`:
 **green, and no longer writes to `data/soc.db`** · **`pytest -m staging`: 11 passed against the
 live lab** · 68 rule-test cases
+
+**2026-12-06 — "Generate a report" on the dashboard: any of six windows, in any of the three
+tiers.** Boleka asked for a report he could generate whenever he likes, always current to the last
+log, choosing a period and a level of detail. Built in the order he approved: builder → CLI →
+button.
+
+- **`reporting/period.py`** answers *"what happened in the last 24 hours?"* — the question
+  `incident.py` could not, because every builder there takes a `case_id`. Windows: **1h, 12h, 24h,
+  72h, week, month**. Tiers are §24 P3's existing three, unchanged, so a period report reads like a
+  case report and merges with the pentest capability's at Combine: `summary` (counts, busiest
+  sources, what waits on a person), `engineer` (per-case detail, every claim cited), `remediation`
+  (fix now / fix next / fix later).
+- **Freshness is in the report, not a footnote — this is the part that makes it trustworthy.** A
+  report is only current to the last ingest run, so every tier opens with "How current this is"
+  (last event, last run, runs inside the window, events stored). And an empty window has to say
+  *why* it is empty: **"No ingest run happened inside this window … every count below is 0 because
+  the pipeline was not running, NOT because the window was quiet."** Verified against the real
+  store with the loop down: the last-hour report reports 0 and leads its gaps with exactly that.
+  A window reaching back before the agent's first run is called a **blind spot, not a quiet
+  period**. Malformed lines, allow-list suppressions and the detail cap are all declared.
+- **A case counts as "in the window" when it was ACTIVE in it** — opened in it *or* still taking
+  alerts in it. Filtering on `opened_at` alone would hide exactly the long-running intrusion a
+  reader most needs: opened last week, hit again ten minutes ago. Pinned by a test.
+- **The button.** `GET/POST /report` on the dashboard, linked from the queue. Plain radio buttons
+  and a submit — the CSP is `default-src 'none'` and would run no JavaScript. The report is shown
+  as **text, never rendered from Markdown to HTML**: it quotes attacker-written log content and
+  sits in the same page as an Approve button, which is the surface §16 exists to protect. Windows
+  and tiers come from `period.WINDOWS`/`period.BUILDERS`, so the page cannot offer something the
+  builder would refuse; an unknown value is a 400, never a path or a builder argument. Built on
+  Starlette's threadpool for the same reason the Ask panel is — an engineer-tier month must not
+  freeze the review queue. Each generation writes a copy to `reports/` and is recorded in the
+  ledger as `ui_period_report`.
+- **Verified in a real browser**, on a throwaway instance on :8019 against a COPY of `soc.db` (no
+  loop, gateway, Docker or live dashboard started — Boleka asked for the agents to stay down).
+  Picker renders the six periods and three tiers, an engineer report for the last week generated,
+  saved, and displayed; **no console errors, so no CSP violation**.
+- **A defect this found in its own tests, worth recording:** the first run of the route's tests
+  wrote two real files into the repository's `reports/`. That is `ci.sh` writing into the live
+  `data/soc.db` in a new place — the thing that cost three contaminated cases. `build_app` now
+  takes `report_dir`, the fixture points it at `tmp_path`, and a test pins that the copy lands
+  there and nowhere else. Confirmed: a full suite run now writes **zero** files into `reports/`.
+- **CLI:** `security-agent period-report --window 72h --tier remediation` (or `--all-tiers`,
+  `--out`). Real output on the live store: 635,898 requests and 4,984 alerts in the last month,
+  the five honeytoken cases at the top of "Fix now", and the noisy rules (CRS 949110 at 1,806 hits)
+  flagged as "decide whether this is sustained traffic or a noisy rule".
+
+**2026-12-06 — the log-format work was started and then dropped on Boleka's instruction.** I had
+begun generalising ingest to accept most formats and added four adapters (syslog envelope, CEF/LEEF,
+key=value, delimited). Boleka: *"forget about making the logs types accepted"*. **All four and their
+test module are removed**, and the suite is green — a half-built format family left in the tree
+would be worse than none. What is KEPT is `json_lines` and the `MappedAdapter` base it sits on,
+because those were finished, tested and are what would make a JSON feed readable. Measured before
+dropping it: of twelve common real-world formats, the agent parses **nginx/Apache combined, our
+staging JSON, and any one-JSON-object-per-line producer with a configured `field_map`** (nested keys
+included). syslog-wrapped, CEF, LEEF, logfmt, W3C/IIS, ALB and CSV are **not** accepted.
+
+**2026-12-06 — the SOC-manager review's finding, fixed: triage escalates deterministic hits now.**
+Boleka asked for a senior read on the agent and then for the finding fixed. The finding: **every
+verdict the agent had ever produced was `needs_human`** (17 of 17), so AI triage filtered nothing —
+safe, and useless. Diagnosed in P2-INJECTION-RESULT §3 as prompt framing, not evidence.
+
+**What I did NOT do: tune the Judge's prompt.** The 2026-12-02 decision not to stands, and the
+measurement behind it is why — P2-INJECTION-RESULT §3 already tested the obvious levers and the
+"answer the bars as fields first" variant **reverted to `escalate_bar_met: false` as soon as the
+full shared-rules block was prepended**. Tuning wording against the one or two hand-made examples
+available would produce a prompt that escalates *those*, and still no labelled case set to measure
+on. That remains blocked on Boleka (whether `attack.sh`'s answer file may be P2's truth source).
+
+**What I did instead — widened §11/§13's deterministic floor, which needs no model and cannot
+overfit.** §11: a honeytoken is planted in one known place and *"any touch is malicious by
+design"*; §13: *"you cannot silence, close, or downgrade a deterministic rule hit."* The floor
+previously converted only `dismiss`, and its docstring said `needs_human` was allowed as caution.
+**On a case §11 has already decided, "I don't know" IS a downgrade** — and that reading is exactly
+what left all five honeytoken cases in the live store at `needs_human`. So `dismiss`, `needs_human`
+**and a missing verdict** now become `escalate` on an L0 case.
+
+- **Moved to `_finish`, which is the only choke point.** All five of `triage_case`'s exit paths go
+  through it; three of them (truncated Judge, rejected schema, failed citation check) never reach
+  step 6, where the floor used to run. A honeytoken case whose triage *failed* could therefore come
+  to rest with no verdict at all — indistinguishable from one nobody had looked at. That is the
+  path that mattered most and it now escalates. The duplicate step-6 call is **removed**: one rule,
+  one implementation (this project has been bitten by the other arrangement).
+- **It cites real evidence, mechanically.** `honeytoken_event_ids()` reads the case's honeytoken
+  alert rows in SQL, so the escalation is not the model's claim and needs no citation check.
+  Otherwise it would escalate with nothing cited — the thing `enforce_asymmetric_rule` refuses.
+- **It is L0-only, and it changes no case's status.** `escalate` and `needs_human` both map to
+  status `needs_human`, so nothing is auto-closed, no human step is skipped, and §17's honeytoken
+  ping already fired regardless of verdict. What changes is that the agent **states the truth about
+  these five cases instead of shrugging**, and §22's verdict metric stops reading "100% unsure" by
+  construction. A non-honeytoken case the model leaves at `needs_human` is untouched — a blanket
+  "escalate everything" would be theatre of a different kind, and a test pins that.
+- **Verified on the real model, on two real cases, on a COPY of `soc.db`** (never the live store —
+  `ci.sh` has already contaminated cases 10/13/15; no agent, gateway, loop, dashboard or Docker was
+  started, Ollama was already up). Case 2: Judge said `needs_human` → final `escalate`, citing
+  events 870, 871, 921-924. Case 4: same, citing 7287, 7288, 7313-7316. Status `needs_human` both
+  times, as predicted.
+- **One test reversed deliberately:** `test_a_honeytoken_case_cannot_be_dismissed` asserted the old
+  `dismiss → needs_human` reading. It is now
+  `test_a_honeytoken_case_is_escalated_whatever_the_model_says`, plus three new ones for the
+  undecided case, the failed-triage case and the L0-only limit.
+
+**Still true, and the honest size of this:** the floor fixes the **5 of 18** cases where the answer
+is knowable without a model. The other 13 still come back `needs_human` and still need a labelled
+case set before the §22 verdict bar can be measured or the prompt responsibly changed. **§22's
+integrity pass is now stale**: "0 of 48 flips" was arithmetic while every verdict was `needs_human`,
+and on honeytoken cases the final verdict is now decided by a rail rather than by the model. The
+injection suite should be re-run reporting **raw and final** verdicts separately before that pass is
+quoted again. Not done here — it needs the model and a decision about which store it runs against.
+
+**2026-12-06 — ingest accepts most log formats now, and the transport limit is stated rather than
+papered over.** Boleka: *"shouldn't we make the agent more scalable and design it to accept most
+types of log formats and transport ways?"* — asked while a Confira feed is still undefined.
+
+- **`json_lines`, the adapter §10 deferred.** §10 said *"the JSON app-log adapter waits for a
+  client that has such logs"*; Confira is that client. It reads **any one-JSON-object-per-line**
+  producer, with the producer's key names supplied by `ingest.sources[].options.field_map` —
+  dotted keys walk nested JSON, because AWS/Cloudflare/most app frameworks nest the request. So a
+  new vendor is **a config block, not a new Python file**, which is §10's own standard taken one
+  step further.
+- **The acceptance bar was an ALERT, not a parsed line.** A format we can read but cannot detect on
+  would be worse than no adapter: the pipeline would look healthy while detecting nothing. Checked
+  first, and the architecture holds — the Sigma pipeline only maps field names and detection
+  excludes **only** the canary dataset, so nothing keys on a dataset name or a destination host. A
+  test now runs one SQLi request written in our nginx format and in a third-party format with
+  entirely different keys, and asserts **the same rule titles fire**. Another pins that naming the
+  dataset `confira.waf` changes nothing detected.
+- **Masking is inherited, and now proven for this adapter** rather than assumed: a planted
+  `hunter2` in a mapped query and body appears in no stored column (B9/P0).
+- **It rejects rather than guesses** (§10): a line with no mapped timestamp is counted with an error
+  that names the config key to set; a `field_map` targeting a field that does not exist raises **at
+  startup**, because the alternative is a mapping that silently drops the value.
+- **`options` had to be threaded through `ingest.py` or the adapter would be dead code** — the
+  `handoff.allowed_targets` defect (config read by nothing) in a new place. Declared as its own
+  block so a typo is a visible error. **Found while doing it:** `parse_json_bodies: true` on the
+  coraza source in `config/default.yaml` **is read by nothing** — `CorazaAuditAdapter` has no
+  constructor taking it. Reported, not silently "fixed", because whether bodies are always parsed
+  or that key should go is a decision about committed config.
+- **No transport was added, on purpose.** This runner reads **files on this machine**. That is less
+  narrow than it sounds: a log shipped by rsyslog, vector/fluent-bit, an SFTP pull on a timer or a
+  cloud-API consumer lands in a file, and ingest then gives it rotation handling, persisted offsets,
+  idempotent re-reads, malformed counting, heartbeats and silence detection for free. **A spool
+  file is the seam.** A listener of our own (syslog port, HTTP push) or any outbound pull from an
+  external host is Boleka's call — CLAUDE.md fixes the port list and scopes this agent to the local
+  lab. And a `transport:` key with one implementation is the `BACKEND` mistake this project already
+  made and reverted, so there is no such key until there is a second transport to choose.
+
+**2026-12-06 — the dashboard shows real local time.** `last_alert_at` was rendered as raw UTC
+(`2026-12-06T08:23:07.123456Z`). Storage, correlation and the ledger stay UTC (§9); the **display**
+now follows `ui.timezone` (default `UTC`, this Mac's `local.yaml` sets `Africa/Cairo`), so the queue
+reads `2026-12-06 10:23:07 EET`. An unknown IANA name falls back to UTC instead of taking the page
+down. Two tests.
 
 **2026-12-05 — P1 is signed off, and P2 is next in the build order.** Boleka: *"yes, sign off"*. The
 verdict in [PHASE-P1-REPORT §1](PHASE-P1-REPORT.md) now reads PASSED, with what the sign-off covers

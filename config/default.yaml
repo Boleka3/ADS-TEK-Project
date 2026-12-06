@@ -33,6 +33,30 @@ ingest:
   sources:
     - {type: nginx_access, path: ./staging/logs/nginx/access.log}
     - {type: coraza_audit, path: ./staging/logs/coraza/audit.log, parse_json_bodies: true}
+    # A client's own log, in ANY one-JSON-object-per-line format: `json_lines` reads the producer's
+    # key names from `options.field_map`, so a new vendor is this block rather than a new adapter
+    # (§10's "a client's WAF later = a new adapter, not a rewrite", taken one step further).
+    # Commented out because there is no such log on this machine yet: a configured source whose
+    # file is absent is reported every pass as a coverage gap, which is correct behaviour and
+    # exactly the wrong thing to ship as a default. Uncomment and set `path` + `field_map`.
+    # Transport note: this reads a FILE. Whatever ships the log (rsyslog, vector/fluent-bit, an
+    # SFTP pull on a timer) writes it to disk and ingest tails it; the agent opens no listener and
+    # pulls from no external host without Boleka's say-so. See the module docstring in ingest.py.
+    # - type: json_lines
+    #   path: ./data/incoming/client-waf.log
+    #   name: client-waf
+    #   options:
+    #     strict: true            # use ONLY field_map, so a renamed key is a counted rejection
+    #     dataset: client.waf     # how these events are labelled in the store
+    #     field_map:              # the producer's key -> our event field (dots walk nested JSON)
+    #       ts: "@timestamp"
+    #       cli: source.ip
+    #       vhost: destination.domain
+    #       verb: http.request.method
+    #       target: url.path
+    #       qs: url.query
+    #       rc: http.response.status_code
+    #       ua: user_agent.original
 detection:
   rules_dir: ./rules/sigma
   interval_seconds: 60
@@ -48,6 +72,9 @@ ui:
   queue_order: priority          # review-queue sort. 'priority' = §16 triage order (honeytokens
                                  # and Critical first); 'recent' = most-recently-active first, for
                                  # watching an attack live. Override per machine in local.yaml.
+  timezone: UTC                  # IANA name the dashboard displays times in. Storage/ledger/
+                                 # correlation always use UTC (ingest §9) -- this only changes what
+                                 # the operator reads. Override per machine in local.yaml.
 review_queue:
   approver: boleka
   backup_approver: null

@@ -460,6 +460,53 @@ def _cmd_report(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def _cmd_period_report(args: argparse.Namespace) -> int:
+    """Report everything in a time window, in one or all three tiers.
+
+    Answers "what happened in the last 24 hours?", which `report` cannot: that one takes a case id.
+    Read-only -- it opens the store, reads, and writes nothing to it.
+    """
+    from security_agent.capabilities.soc.reporting.period import BUILDERS, build
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    db_path = config.path("store.path")
+    if not db_path.is_file():
+        print(f"no database at {db_path}", file=sys.stderr)
+        return 1
+
+    tiers = list(BUILDERS) if args.all_tiers else [args.tier]
+    conn = store.connect(db_path, journal_mode=config.get("store.journal_mode", default="wal"))
+    try:
+        for tier in tiers:
+            report = build(conn, tier=tier, window=args.window)
+            text = report.render()
+            if args.out:
+                out_dir = Path(args.out)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                stamp = report.generated_at.replace(":", "").replace("-", "")
+                path = out_dir / f"period-{args.window}-{tier}-{stamp}.md"
+                path.write_text(text, encoding="utf-8")
+                print(path)
+            else:
+                print(text)
+                if tier != tiers[-1]:
+                    print()
+        return 0
+    except (KeyError, ValueError) as exc:
+        print(f"{exc}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as exc:
+        print(f"database error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
 def _cmd_hunt(args: argparse.Namespace) -> int:
     """Run the hunt library, or one named hunt (§24 P3)."""
     from security_agent.capabilities.soc.playbooks.library import HUNTS, run_all_hunts, run_hunt
@@ -990,6 +1037,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report.add_argument("--out", type=Path, default=None, help="output folder (default: ./reports)")
     report.set_defaults(func=_cmd_report)
+
+    from security_agent.capabilities.soc.reporting.period import WINDOWS as _WINDOWS
+
+    period = add(
+        "period-report",
+        "report everything in a time window, in one of the three tiers; states how current the "
+        "data is and says what it does NOT cover",
+    )
+    period.add_argument(
+        "--window",
+        choices=list(_WINDOWS),
+        default="24h",
+        help="the time window (default: 24h)",
+    )
+    period.add_argument(
+        "--tier",
+        choices=["summary", "engineer", "remediation"],
+        default="summary",
+        help="level of detail (default: summary)",
+    )
+    period.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="write to this folder instead of printing (default: print to stdout)",
+    )
+    period.add_argument(
+        "--all-tiers",
+        action="store_true",
+        help="build all three tiers for the window",
+    )
+    period.set_defaults(func=_cmd_period_report)
 
     metrics = add(
         "metrics",

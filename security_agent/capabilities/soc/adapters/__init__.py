@@ -198,7 +198,11 @@ def _iso(value: datetime) -> str:
 
 
 # Importing the concrete adapters registers them.
-from security_agent.capabilities.soc.adapters import coraza_audit, nginx_access  # noqa: E402,F401
+from security_agent.capabilities.soc.adapters import (  # noqa: E402,F401
+    coraza_audit,
+    json_lines,
+    nginx_access,
+)
 
 __all__ = [
     "Adapter",

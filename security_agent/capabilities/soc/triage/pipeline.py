@@ -303,11 +303,9 @@ def triage_case(
     verdict, override = TriagePipeline.enforce_asymmetric_rule(
         str(judged.get("verdict")), tool_calls=outcome.tool_calls, cited=resolved
     )
-    # ...and a deterministic hit is not the model's to downgrade (§13).
-    verdict, floor_override = TriagePipeline.enforce_deterministic_floor(
-        verdict, is_honeytoken=bool(case["is_honeytoken"])
-    )
-    override = override or floor_override
+    # The deterministic floor (§11/§13) is NOT applied here. It runs in `_finish`, which every
+    # exit path goes through -- including the three that never reach this line. One rule, one
+    # implementation: applying it in both places is how two copies drift apart.
     outcome.verdict = verdict
     outcome.evidence_state = judged.get("evidence_state")
     outcome.reason = override or judged.get("reason")
@@ -353,6 +351,23 @@ def _finish(
     what it needed to WRITE, and remembering needs what was triaged.
     """
     at = clock() if clock else None
+
+    # §11/§13's deterministic floor, applied HERE rather than at step 6 because every one of this
+    # function's five callers is an exit path: a truncated Judge, a rejected schema, a failed
+    # citation check and the two normal returns. Applied at step 6 only, a honeytoken case whose
+    # triage FAILED would still come to rest at `needs_human` (or at no verdict at all) -- which is
+    # exactly the case that must not be quietly indistinguishable from an unexamined one.
+    floor_verdict, floor_reason = TriagePipeline.enforce_deterministic_floor(
+        outcome.verdict, is_honeytoken=bool(case.get("is_honeytoken"))
+    )
+    if floor_reason:
+        outcome.verdict = floor_verdict
+        outcome.reason = floor_reason
+        # The escalation cites the honeytoken alerts themselves, read from SQL. Without this the
+        # case would escalate with no evidence -- the thing `enforce_asymmetric_rule` refuses.
+        if not outcome.cited_event_ids:
+            outcome.cited_event_ids = TriagePipeline.honeytoken_event_ids(conn, outcome.case_id)
+        outcome.rejections.append(f"deterministic floor: {floor_reason}")
 
     status_for = {
         "escalate": "needs_human",

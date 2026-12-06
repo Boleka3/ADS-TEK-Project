@@ -12,6 +12,25 @@ events, and record what happened. The honesty rules are implemented here:
   operations alert naming a **coverage gap** (§25 scenario 5).
 
 Positions are persisted, so a restart neither re-reads nor skips.
+
+**The transport is a local file, and that is a deliberate limit, not an oversight.**
+Boleka asked on 2026-12-06 whether the agent could accept "most types of log formats and
+transports". Formats: yes -- see `adapters/`, where `json_lines` reads any one-JSON-object-per-line
+producer from a `field_map` in config, so a new vendor is a config block rather than a new file.
+Transports: this runner reads **files on this machine**, through `FileTailer`, and nothing here
+opens a socket or reaches off the Mac.
+
+That is not as narrow as it sounds: a log shipped in by any means -- rsyslog writing to disk,
+`vector`/`fluent-bit`, an SFTP or rsync pull on a timer, a Kafka or cloud-API consumer -- lands in a
+file, and this runner then gives it rotation handling, persisted offsets, idempotent re-reads,
+malformed-line counting, heartbeats and silence detection for free. A spool file is the seam.
+
+What is deliberately NOT built: a listener of our own (a syslog UDP/TCP port, an HTTP push
+endpoint) and any outbound pull from an external host. Both are Boleka's calls, not mine --
+CLAUDE.md fixes the port list and scopes this agent to the local lab, and §7 names every port we
+bind. A `transport:` config key with exactly one implementation is also the mistake this project
+already made once and reverted (`BACKEND` in `staging/compose.yaml`, which looked like a switch and
+changed nothing), so there is no such key until there is a second transport to choose.
 """
 
 from __future__ import annotations
@@ -125,10 +144,25 @@ class Ingestor:
         self.clock = clock
         self.max_lines_per_read = max_lines_per_read
 
-        # Build every adapter now, so an unknown type fails at startup rather than mid-run.
+        # Build every adapter now, so an unknown type -- or a malformed `options` block -- fails at
+        # startup rather than mid-run.
+        #
+        # `options` is the adapter's own configuration, passed straight through to its constructor.
+        # It is what makes a generic adapter reachable from config: `json_lines` needs a
+        # `field_map` describing the producer's key names, and without this the adapter would exist
+        # and be registered while nothing could ever configure it -- the same dead-config defect as
+        # `handoff.allowed_targets` being read by nothing. Declared as its own block rather than
+        # scooped from the source's top-level keys, so a typo'd key is a visible error instead of
+        # being silently swallowed as an adapter option.
         self._sources: list[dict[str, Any]] = []
         for source in sources:
-            adapter = adapters.get(source["type"])
+            options = source.get("options") or {}
+            if not isinstance(options, Mapping):
+                raise TypeError(
+                    f"ingest source {source.get('name') or source['type']!r}: `options` must be a "
+                    f"mapping of adapter settings, got {type(options).__name__}"
+                )
+            adapter = adapters.get(source["type"], **dict(options))
             path = Path(source["path"])
             name = str(source.get("name") or f"{source['type']}:{path.name}")
             self._sources.append({"adapter": adapter, "path": path, "name": name})
