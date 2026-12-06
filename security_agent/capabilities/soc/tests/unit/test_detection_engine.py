@@ -146,6 +146,73 @@ def test_a_pass_only_examines_new_events(tmp_path: Path) -> None:
     assert second.events_seen == 1, "the second pass must not rescan the first event"
 
 
+# --- a backlog is drained one batch per pass, not all at once ----------------------------------
+#
+# The bug this guards: `run_rules`/`crs_alerts` bind one SQL parameter per event id, SQLite caps a
+# statement at 32766 parameters, and an unbounded pass over a larger backlog raised "too many SQL
+# variables" EVERY pass. The loop swallowed the error and kept ingesting, so detection froze while
+# events stayed current -- nothing new reached the dashboard. A bounded pass can never exceed the
+# cap; these tests pin that the bound holds AND that batching loses no detection.
+
+
+def test_a_pass_never_examines_more_than_its_limit(tmp_path: Path) -> None:
+    _conn, events, _ledger, engine = _engine(tmp_path)
+    for _ in range(5):
+        _add(events, query="q=benign")
+    first = engine.run_once(limit=2)
+    assert first.events_seen == 2, "a bounded pass examines at most `limit` events"
+    second = engine.run_once(limit=2)
+    assert second.events_seen == 2
+    third = engine.run_once(limit=2)
+    assert third.events_seen == 1, "the last batch holds only what remains"
+    fourth = engine.run_once(limit=2)
+    assert fourth.events_seen == 0, "the checkpoint advanced through every batch, nothing rescans"
+
+
+def test_batched_passes_raise_exactly_the_alerts_a_single_pass_would(tmp_path: Path) -> None:
+    """Draining a backlog in small batches must detect the same attacks as one unbounded pass --
+    batching spreads the work across passes, it does not skip events."""
+    conn, events, _ledger, engine = _engine(tmp_path)
+    # A mix: three distinct SQLi attempts and some benign traffic between them.
+    _add(events, query="id=1 UNION SELECT NULL")
+    _add(events, query="q=apple")
+    _add(events, query="id=2 UNION SELECT password FROM users")
+    _add(events, query="q=banana")
+    _add(events, query="id=3' OR '1'='1")
+
+    # Drain two events at a time until caught up.
+    seen = 0
+    while True:
+        result = engine.run_once(limit=2)
+        seen += result.events_seen
+        if result.events_seen == 0:
+            break
+    assert seen == 5, "every event is examined across the batches"
+    batched_alerts = conn.execute("SELECT count(*) FROM alerts").fetchone()[0]
+    assert batched_alerts >= 3, "each distinct SQLi attempt alerted"
+
+    # A fresh store that sees all five at once must raise the same alerts.
+    conn2, events2, _l2, engine2 = _engine(tmp_path)
+    _add(events2, query="id=1 UNION SELECT NULL")
+    _add(events2, query="q=apple")
+    _add(events2, query="id=2 UNION SELECT password FROM users")
+    _add(events2, query="q=banana")
+    _add(events2, query="id=3' OR '1'='1")
+    engine2.run_once()
+    single_pass_alerts = conn2.execute("SELECT count(*) FROM alerts").fetchone()[0]
+    assert batched_alerts == single_pass_alerts, (
+        "draining in batches must raise exactly the alerts one pass would"
+    )
+
+
+def test_full_rescan_ignores_the_batch_limit(tmp_path: Path) -> None:
+    _conn, events, _ledger, engine = _engine(tmp_path)
+    for _ in range(5):
+        _add(events, query="q=benign")
+    result = engine.run_once(full=True, limit=2)
+    assert result.events_seen == 5, "a deliberate whole-store rescan is not bounded by `limit`"
+
+
 # --- suppression is recorded, never silent -----------------------------------------------------
 
 

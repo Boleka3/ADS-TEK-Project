@@ -843,6 +843,8 @@ def _cmd_loop(args: argparse.Namespace) -> int:
             out += f", COVERAGE GAP: {', '.join(missing)} not readable"
         return out
 
+    detect_batch = int(config.get("detection.batch_size", default=5000))
+
     def detect_once() -> str:
         from security_agent.capabilities.soc.detection.engine import DetectionEngine
 
@@ -850,7 +852,10 @@ def _cmd_loop(args: argparse.Namespace) -> int:
             conn, ledger, rules_dir=config.path("detection.rules_dir"), clock=_utc_now
         )
         engine.ensure_schema()
-        outcome = engine.run_once()
+        # A BOUNDED pass. Without the limit, a backlog over SQLite's 32766-parameter cap made
+        # every detect pass raise "too many SQL variables"; the loop kept ingesting and detection
+        # never advanced. The loop drains any backlog one batch per pass. See `run_once`.
+        outcome = engine.run_once(limit=detect_batch)
         with store.transaction(conn):
             cases = builder.build(now=_utc_now())
         opened = len(getattr(cases, "opened", []) or [])

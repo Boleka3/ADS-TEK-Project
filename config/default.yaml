@@ -62,6 +62,12 @@ detection:
   interval_seconds: 60
   baseline_window_days: 7
   baseline_source: benign_labeled
+  # Most unseen events a single detection pass examines. The pass binds one SQL parameter per
+  # event id, and SQLite caps a statement at 32766 parameters, so this MUST stay well under that:
+  # an unbounded pass over a larger backlog raised "too many SQL variables" every pass and froze
+  # detection. The loop drains any backlog one batch at a time; raise it to drain a big backlog
+  # faster (keep it under ~32000), lower it if a pass is too slow.
+  batch_size: 5000
 triage:
   max_tool_calls: {critical: 8, high: 8, medium: 6, low: 4}
 case_merging:

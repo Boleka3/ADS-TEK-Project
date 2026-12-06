@@ -186,16 +186,35 @@ class DetectionEngine:
         ).fetchone()
         return int(row["last_event_id"]) if row else 0
 
-    def run_once(self, *, full: bool = False) -> DetectionResult:
-        """Detect over events newer than the last pass, or over everything with ``full=True``."""
+    def run_once(self, *, full: bool = False, limit: int | None = None) -> DetectionResult:
+        """Detect over events newer than the last pass, or over everything with ``full=True``.
+
+        ``limit`` caps one pass at that many unseen events (oldest id first) so a large backlog
+        is drained over successive passes instead of in a single pass. This is REQUIRED by the
+        60-second loop, not an optimisation: ``run_rules`` and ``crs_alerts`` bind one SQL host
+        parameter per event id (``id IN (?, ?, …)``), and SQLite caps a statement at 32766 host
+        parameters. An unbounded pass over a backlog larger than that raised
+        ``sqlite3.OperationalError: too many SQL variables`` on every pass, the loop swallowed it
+        (one stage must not end the loop), ingest kept advancing, and detection froze — no new
+        alerts or cases reached the dashboard even though events were current. A bounded pass can
+        never exceed the parameter cap, and the loop drains the backlog one batch at a time.
+        ``full`` is a deliberate whole-store rescan and ignores ``limit``.
+        """
         started = self.clock()
         since = 0 if full else self.last_event_id()
 
-        rows = self.conn.execute(
+        sql = (
             "SELECT id, request_id, source_ip FROM events "
-            "WHERE id > ? AND dataset NOT IN ('soc.canary') ORDER BY id",
-            (since,),
-        ).fetchall()
+            "WHERE id > ? AND dataset NOT IN ('soc.canary') ORDER BY id"
+        )
+        params: list[object] = [since]
+        if limit is not None and not full:
+            # A batch bound. `ORDER BY id` already makes this the OLDEST `limit` unseen events, so
+            # `high_water` below is the batch's last id and the next pass continues from exactly
+            # there -- nothing is skipped, it is only spread across passes.
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
         event_ids = [int(r["id"]) for r in rows]
         context = {int(r["id"]): (r["request_id"], r["source_ip"]) for r in rows}
         high_water = max(event_ids) if event_ids else since
