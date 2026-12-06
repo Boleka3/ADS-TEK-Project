@@ -213,6 +213,18 @@ def test_full_rescan_ignores_the_batch_limit(tmp_path: Path) -> None:
     assert result.events_seen == 5, "a deliberate whole-store rescan is not bounded by `limit`"
 
 
+def test_deferring_correlation_still_raises_the_batch_alerts(tmp_path: Path) -> None:
+    """`correlate=False` (used while draining a backlog) skips the slow whole-window L2/L3 pass
+    but MUST still run per-event detection -- the alerts on the batch's own events."""
+    conn, events, _ledger, engine = _engine(tmp_path)
+    _add(events, query="id=1 UNION SELECT NULL")
+    result = engine.run_once(correlate=False)
+    assert result.alerts, "L1 detection runs even when the window analysis is deferred"
+    assert conn.execute("SELECT count(*) FROM alerts").fetchone()[0] == result.new_alerts
+    assert result.correlations == [], "the window correlation pass was deferred"
+    assert result.baseline_gaps == [], "the baseline pass was deferred"
+
+
 # --- suppression is recorded, never silent -----------------------------------------------------
 
 

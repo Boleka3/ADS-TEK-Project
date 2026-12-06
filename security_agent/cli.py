@@ -844,25 +844,48 @@ def _cmd_loop(args: argparse.Namespace) -> int:
         return out
 
     detect_batch = int(config.get("detection.batch_size", default=5000))
+    catchup_seconds = float(config.get("detection.catchup_seconds", default=45))
 
     def detect_once() -> str:
+        import time as _time
+
         from security_agent.capabilities.soc.detection.engine import DetectionEngine
 
         engine = DetectionEngine(
             conn, ledger, rules_dir=config.path("detection.rules_dir"), clock=_utc_now
         )
         engine.ensure_schema()
-        # A BOUNDED pass. Without the limit, a backlog over SQLite's 32766-parameter cap made
-        # every detect pass raise "too many SQL variables"; the loop kept ingesting and detection
-        # never advanced. The loop drains any backlog one batch per pass. See `run_once`.
-        outcome = engine.run_once(limit=detect_batch)
+
+        # DRAIN, then one window pass. Each pass examines at most `detect_batch` events
+        # (`run_once`'s limit keeps the SQL parameter count under SQLite's 32766 cap -- the bug
+        # that silently froze detection). A backlog larger than one batch is drained here across
+        # several bounded batches within `catchup_seconds`, with the ~20s whole-window L2/L3
+        # analysis DEFERRED (`correlate=False`) so it runs once at the end instead of on every
+        # 5000-event batch. Whatever is left after the budget is picked up next pass.
+        new_alerts = 0
+        batches = 0
+        deadline = _time.monotonic() + catchup_seconds
+        while True:
+            outcome = engine.run_once(limit=detect_batch, correlate=False)
+            new_alerts += outcome.new_alerts
+            batches += 1
+            caught_up = outcome.events_seen < detect_batch
+            if caught_up or _time.monotonic() >= deadline:
+                break
+        # A final pass runs the window-wide correlation and baseline analysis once. With the
+        # backlog drained it sees few or no new events; its job is the L2/L3 pass and the ledger.
+        outcome = engine.run_once(limit=detect_batch, correlate=True)
+        new_alerts += outcome.new_alerts
+
         with store.transaction(conn):
             cases = builder.build(now=_utc_now())
         opened = len(getattr(cases, "opened", []) or [])
         joined = len(getattr(cases, "joined", []) or [])
-        out = f"{outcome.new_alerts} new alert(s), {opened} case(s) opened"
+        out = f"{new_alerts} new alert(s), {opened} case(s) opened"
         if joined:
             out += f", {joined} joined"
+        if batches > 1:
+            out += f" (drained {batches} batch(es) of backlog)"
         if outcome.baseline_gaps:
             # §10: a gap is reported as a gap, never as "0 incidents".
             out += f", {len(outcome.baseline_gaps)} endpoint(s) with no usable baseline"

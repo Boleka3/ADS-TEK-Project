@@ -68,6 +68,11 @@ QUEUE_ORDERS = {
     "priority": "priority, case_id DESC",
     "recent": "last_alert_at DESC, case_id DESC",
 }
+#: The two orderings the queue's sort toggle offers, with the plain words a person reads. The link
+#: carries the KEY (?order=priority|recent), which is looked up in the fixed `QUEUE_ORDERS` map, so
+#: nothing a visitor types reaches SQL. "severity" is §16's triage order (honeytokens and Critical
+#: first); "time" is most-recently-active first, for watching an attack unfold.
+QUEUE_ORDER_LABELS = {"priority": "severity", "recent": "time"}
 
 #: The report picker's options, imported from the builder so the page cannot offer a window or a
 #: tier that `period.build` would refuse. ONE list: a page offering "last fortnight" while the
@@ -613,11 +618,20 @@ def build_app(
         if session is None:
             return RedirectResponse("/login", status_code=303)
 
+        # The sort is chosen per request from the fixed map (never from raw input): an unknown or
+        # missing ?order= falls back to the configured default.
+        requested_order = request.query_params.get("order")
+        active_order = requested_order if requested_order in QUEUE_ORDERS else queue_order
+        if active_order not in QUEUE_ORDERS:
+            active_order = DEFAULT_QUEUE_ORDER
+        request_order_clause = QUEUE_ORDERS[active_order]
+
         conn = conn_factory()
         try:
             overdue = {c["case_id"] for c in overdue_cases(conn, now=clock())}
             rows = conn.execute(
-                f"SELECT * FROM cases WHERE status != 'closed' ORDER BY {order_clause} LIMIT 100"
+                f"SELECT * FROM cases WHERE status != 'closed' ORDER BY {request_order_clause} "
+                "LIMIT 100"
             ).fetchall()
             body = [
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
@@ -625,6 +639,7 @@ def build_app(
                 '<small>read-only questions about what it has stored (§18)</small>'
                 f'<small class="meta" style="margin-left:.6rem">· live — this page reloads '
                 f'every {QUEUE_REFRESH_SECONDS}s</small></p>',
+                _sort_toggle(active_order),
                 _queue_table(conn, rows, overdue, session, display_tz),
             ]
             if overdue:
@@ -637,12 +652,38 @@ def build_app(
         finally:
             conn.close()
 
+    @app.get("/case/{case_id}", response_class=HTMLResponse)
+    async def case_detail(request: Request):
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        try:
+            case_id = int(request.path_params["case_id"])
+        except (ValueError, TypeError):
+            return HTMLResponse("bad case id", status_code=400)
+
+        conn = conn_factory()
+        try:
+            body = _case_detail(conn, case_id, session, display_tz)
+        finally:
+            conn.close()
+        if body is None:
+            return HTMLResponse(
+                _page("Case not found", '<p><a class="nav" href="/">← review queue</a></p>'
+                      f"<p>No case {esc(case_id)} is stored.</p>"),
+                status_code=404,
+            )
+        return _page(f"Case {case_id}", body)
+
     @app.get("/report", response_class=HTMLResponse)
     async def report_form(request: Request):
         session = current(request)
         if session is None:
             return RedirectResponse("/login", status_code=303)
-        return _page("Generate a report", _report_picker(session))
+        return _page(
+            "Generate a report",
+            '<p><a class="nav" href="/">← review queue</a></p>' + _report_picker(session),
+        )
 
     @app.post("/report", response_class=HTMLResponse)
     async def report_build(request: Request):
@@ -728,7 +769,11 @@ def build_app(
                 status_code=500,
             )
 
-        body = [_report_picker(session, window=window, tier=tier)]
+        body = [
+            '<p><a class="nav" href="/">← review queue</a> '
+            '<a class="nav" href="/report">↻ new report</a></p>',
+            _report_picker(session, window=window, tier=tier),
+        ]
         if saved:
             body.append(
                 f'<p class="hint">A copy was saved to <code>{esc(saved)}</code>.</p>'
@@ -1019,6 +1064,139 @@ def _ask_turn(answer: Any) -> str:
     return '<div class="turn">' + "".join(out) + "</div>"
 
 
+def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | None:
+    """One case's full journey: its header, the triage/action trail from the ledger, the rules
+    that fired, and a sample of the actual requests behind the alerts.
+
+    Returns None when no such case exists (the route turns that into a 404). All attacker-chosen
+    text (addresses, URLs, decoded payloads) goes through `attacker_controlled`, so it is escaped
+    and labelled — the CSP already forbids any script, so this page adds no new execution surface.
+    """
+    case = conn.execute(
+        "SELECT * FROM cases WHERE case_id = ?", (case_id,)
+    ).fetchone()
+    if case is None:
+        return None
+
+    # --- header ---------------------------------------------------------------------------------
+    honeytoken = " · <b>honeytoken</b>" if case["is_honeytoken"] else ""
+    closed = f" · closed {esc(_local_time(case['closed_at'], tz))}" if case["closed_at"] else ""
+    header = (
+        '<p><a class="nav" href="/">← review queue</a></p>'
+        f"<h2>Case {esc(case['case_id'])} — {esc(case['severity'])}{honeytoken}</h2>"
+        '<table class="kv">'
+        f"<tr><th>status</th><td>{esc(case['status'])} ({esc(case['evidence_state'])})</td></tr>"
+        f"<tr><th>source</th><td>{attacker_controlled(case['source_ip'])}</td></tr>"
+        f"<tr><th>destination</th><td>{attacker_controlled(case['destination'])}</td></tr>"
+        f"<tr><th>alerts</th><td>{esc(case['alert_count'])}"
+        + (f" (+{esc(case['suppressed_overflow'])} capped)" if case["suppressed_overflow"] else "")
+        + "</td></tr>"
+        f"<tr><th>opened</th><td>{esc(_local_time(case['opened_at'], tz))}</td></tr>"
+        f"<tr><th>last alert</th><td>{esc(_local_time(case['last_alert_at'], tz))}{closed}</td></tr>"
+        "</table>"
+    )
+
+    # --- rules that fired (grouped) -------------------------------------------------------------
+    rule_rows = conn.execute(
+        "SELECT a.rule_id, a.rule_title, a.severity, count(*) AS n, "
+        "min(a.detected_at) AS first_at, max(a.detected_at) AS last_at "
+        "FROM case_alerts ca JOIN alerts a ON a.id = ca.alert_id "
+        "WHERE ca.case_id = ? GROUP BY a.rule_id, a.rule_title, a.severity "
+        "ORDER BY n DESC, a.rule_id LIMIT 50",
+        (case_id,),
+    ).fetchall()
+    if rule_rows:
+        rules = ["<h3>Rules that fired</h3>",
+                 "<table><tr><th>rule</th><th>severity</th><th>alerts</th>"
+                 "<th>first</th><th>last</th></tr>"]
+        for r in rule_rows:
+            rules.append(
+                f"<tr><td>{esc(r['rule_title'] or r['rule_id'])} "
+                f"<small class='meta'>{esc(r['rule_id'])}</small></td>"
+                f"<td>{esc(r['severity'])}</td><td>{esc(r['n'])}</td>"
+                f"<td>{esc(_local_time(r['first_at'], tz))}</td>"
+                f"<td>{esc(_local_time(r['last_at'], tz))}</td></tr>"
+            )
+        rules.append("</table>")
+        rules_html = "".join(rules)
+    else:
+        rules_html = "<h3>Rules that fired</h3><p>No alerts are linked to this case.</p>"
+
+    # --- a sample of the real requests behind the alerts ----------------------------------------
+    event_rows = conn.execute(
+        "SELECT DISTINCT e.event_id, e.method, e.url_path, e.url_query, e.decoded, "
+        "e.status_code, e.source_ip, e.timestamp "
+        # alerts.event_id is the events ROWID (events.id), not the text events.event_id.
+        "FROM case_alerts ca JOIN alerts a ON a.id = ca.alert_id "
+        "JOIN events e ON e.id = a.event_id "
+        "WHERE ca.case_id = ? ORDER BY e.timestamp LIMIT 25",
+        (case_id,),
+    ).fetchall()
+    if event_rows:
+        evs = ["<h3>Requests behind the alerts <small class='meta'>(up to 25)</small></h3>",
+               "<table><tr><th>time</th><th>method</th><th>path</th><th>query / decoded</th>"
+               "<th>status</th><th>source</th></tr>"]
+        for e in event_rows:
+            payload = e["decoded"] or e["url_query"]
+            evs.append(
+                f"<tr><td>{esc(_local_time(e['timestamp'], tz))}</td>"
+                f"<td>{esc(e['method'])}</td>"
+                f"<td>{attacker_controlled(e['url_path'])}</td>"
+                f"<td>{attacker_controlled(payload)}</td>"
+                f"<td>{esc(e['status_code'])}</td>"
+                f"<td>{attacker_controlled(e['source_ip'])}</td></tr>"
+            )
+        evs.append("</table>")
+        events_html = "".join(evs)
+    else:
+        events_html = ""
+
+    # --- the journey (ledger trail for this case) -----------------------------------------------
+    trail = conn.execute(
+        "SELECT at, actor, action, result_kind, result FROM ledger "
+        "WHERE case_id = ? ORDER BY seq",
+        (str(case_id),),
+    ).fetchall()
+    if trail:
+        steps = ["<h3>Journey</h3>",
+                 "<table><tr><th>when</th><th>who</th><th>step</th><th>result</th></tr>"]
+        for s in trail:
+            # Ledger result text can quote stored (attacker-written) log content, so it is labelled.
+            steps.append(
+                f"<tr><td>{esc(_local_time(s['at'], tz))}</td>"
+                f"<td>{esc(s['actor'])}</td>"
+                f"<td>{esc(s['action'])} <small class='meta'>{esc(s['result_kind'])}</small></td>"
+                f"<td>{attacker_controlled(s['result'])}</td></tr>"
+            )
+        steps.append("</table>")
+        trail_html = "".join(steps)
+    else:
+        trail_html = ("<h3>Journey</h3><p>No ledger entries reference this case yet "
+                      "(it may be waiting for triage).</p>")
+
+    actions = (
+        "<h3>Record a decision</h3>"
+        + _action_form(case["case_id"], session)
+    )
+    return header + rules_html + events_html + trail_html + actions
+
+
+def _sort_toggle(active_order: str) -> str:
+    """The queue's severity/time sort switch. Plain links (CSP runs no JavaScript), each carrying
+    the order KEY, which `queue` looks up in the fixed `QUEUE_ORDERS` map."""
+    links = []
+    for key, label in QUEUE_ORDER_LABELS.items():
+        if key == active_order:
+            links.append(f'<b class="sort-on">{esc(label)}</b>')
+        else:
+            links.append(f'<a class="nav" href="/?order={esc(key)}">{esc(label)}</a>')
+    return (
+        '<p class="meta">sort by: ' + " · ".join(links)
+        + " <small>— severity = honeytokens &amp; Critical first; time = most recently active "
+        "first</small></p>"
+    )
+
+
 def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo) -> str:
     if not rows:
         return "<p>No open cases. That is a statement about this queue, not about the network.</p>"
@@ -1028,8 +1206,11 @@ def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo) -> str:
     ]
     for row in rows:
         late = ' class="late"' if row["case_id"] in overdue else ""
+        # The case id links to its full journey (GET /case/<id>): the alerts, the events behind
+        # them and the triage trail that the queue row only summarises.
         out.append(
-            f"<tr{late}><td>{esc(row['case_id'])}</td>"
+            f'<tr{late}><td><a class="nav" href="/case/{int(row["case_id"])}">'
+            f'{esc(row["case_id"])}</a></td>'
             f"<td>{esc(row['severity'])}</td>"
             f"<td>{esc(row['status'])}</td>"
             f"<td>{esc(row['evidence_state'])}</td>"

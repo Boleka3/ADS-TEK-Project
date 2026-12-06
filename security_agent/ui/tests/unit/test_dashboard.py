@@ -1044,8 +1044,8 @@ def test_the_review_queue_can_sort_by_recent_activity(lab) -> None:
     conn.close()
 
     def case_order(page_text: str) -> list[int]:
-        # the case id is the first <td> of each row, right after <tr ...>
-        return [int(n) for n in re.findall(r"<tr[^>]*><td>(\d+)</td>", page_text)]
+        # the case id is the first <td> of each row, now a link to the case's detail page
+        return [int(n) for n in re.findall(r'<tr[^>]*><td><a [^>]*>(\d+)</a></td>', page_text)]
 
     _p, _c = _sign_in(client)  # default app = priority order
     priority_ids = case_order(client.get("/").text)
@@ -1257,3 +1257,106 @@ def test_generating_a_report_is_recorded_in_the_ledger(lab) -> None:
     assert "remediation" in rows[0]["input"]
     assert "72h" in rows[0]["input"]
     assert rows[0]["actor"] == "human/boleka"
+
+
+# --- the case detail page, the sort toggle, and the report back link ---------------------------
+
+
+def _seed_case_journey(db) -> None:
+    """Give case 1 a linked alert, the event behind it, and a ledger trail."""
+    conn = store.connect(db)
+    try:
+        ev = conn.execute(
+            "INSERT INTO events (event_id, timestamp, original_time, dataset, request_id, "
+            "source_ip, method, url_path, url_query, decoded, status_code, raw_line, raw_sha256, "
+            "raw_masked, ingest_source, ingest_offset, ingest_time, search_text) VALUES "
+            "('event-1', ?, ?, 'nginx.access', 'req-1', '203.0.113.9', 'GET', '/search', "
+            "'q=1 UNION SELECT NULL', 'q=1 UNION SELECT NULL', 200, '{}', 'h1', 0, 't', 1, ?, "
+            "'/search q=1 union select null')",
+            (NOW, NOW, NOW),
+        )
+        event_rowid = int(ev.lastrowid)
+        # alerts.event_id references events.id (the rowid), not the text event_id.
+        cur = conn.execute(
+            "INSERT INTO alerts (event_id, request_id, source_ip, rule_id, rule_title, "
+            "rule_version, rule_sha256, severity, source, tags, detected_at, run_id) VALUES "
+            "(?, 'req-1', '203.0.113.9', 'crs:942100', 'SQL Injection', '1', 'rs', "
+            "'High', 'crs', '[]', ?, 1)",
+            (event_rowid, NOW),
+        )
+        conn.execute(
+            "INSERT INTO case_alerts (case_id, alert_id, added_at) VALUES (1, ?, ?)",
+            (int(cur.lastrowid), NOW),
+        )
+        conn.execute(
+            "INSERT INTO ledger (seq, at, case_id, actor, action, input, result, result_kind, "
+            "details, prev_hash, hash) VALUES "
+            "(900, ?, '1', 'soc/triage', 'verdict', 'case 1', 'needs_human: looks like SQLi', "
+            "'rows', '{}', 'p', 'hh900')",
+            (NOW,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_the_queue_links_each_case_to_its_detail_page(lab) -> None:
+    client, _db, _tmp = lab
+    page, _csrf = _sign_in(client)
+    assert 'href="/case/1"' in page.text, "a case id must link to its detail page"
+
+
+def test_a_case_detail_page_shows_journey_rules_and_requests(lab) -> None:
+    client, db, _tmp = lab
+    _seed_case_journey(db)
+    _sign_in(client)
+    page = client.get("/case/1")
+    assert page.status_code == 200
+    assert "SQL Injection" in page.text, "the rule that fired is shown"
+    assert "needs_human: looks like SQLi" in page.text, "the triage verdict from the ledger is shown"
+    assert "/search" in page.text, "the request path behind the alert is shown"
+    assert 'href="/"' in page.text, "there is a link back to the queue"
+
+
+def test_a_payload_in_the_case_detail_renders_inert(lab) -> None:
+    client, db, _tmp = lab
+    _seed_case_journey(db)
+    _sign_in(client)
+    page = client.get("/case/1")
+    # case 1's source_ip is a script payload; it must be escaped and labelled on the detail page too
+    assert "<script>alert(1)</script>" not in page.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
+    assert 'class="attacker"' in page.text
+
+
+def test_an_unknown_case_is_404(lab) -> None:
+    client, _db, _tmp = lab
+    _sign_in(client)
+    assert client.get("/case/99999").status_code == 404
+
+
+def test_a_non_numeric_case_id_is_rejected(lab) -> None:
+    client, _db, _tmp = lab
+    _sign_in(client)
+    assert client.get("/case/abc").status_code == 400
+
+
+def test_the_case_detail_needs_a_session(lab) -> None:
+    client, _db, _tmp = lab
+    assert client.get("/case/1", follow_redirects=False).status_code == 303
+
+
+def test_the_queue_sort_toggle_offers_both_orders(lab) -> None:
+    client, _db, _tmp = lab
+    _sign_in(client)
+    page = client.get("/")
+    assert "/?order=recent" in page.text or "/?order=priority" in page.text
+    # an unknown order falls back rather than reaching SQL
+    assert client.get("/?order=; DROP TABLE cases--").status_code == 200
+
+
+def test_the_report_page_links_back_to_the_queue(lab) -> None:
+    client, _db, _tmp = lab
+    _sign_in(client)
+    page = client.get("/report")
+    assert 'href="/"' in page.text, "the report page offers a way back to the queue"

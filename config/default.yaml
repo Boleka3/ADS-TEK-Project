@@ -68,6 +68,11 @@ detection:
   # detection. The loop drains any backlog one batch at a time; raise it to drain a big backlog
   # faster (keep it under ~32000), lower it if a pass is too slow.
   batch_size: 5000
+  # When a backlog exists, how long one loop pass spends draining it in bounded batches before
+  # yielding to the rest of the pass (triage, reminders). The slow whole-window L2/L3 analysis is
+  # deferred during the drain and run once at the end, so a large backlog clears over a handful of
+  # passes instead of one 5000-event batch per 60s.
+  catchup_seconds: 45
 triage:
   max_tool_calls: {critical: 8, high: 8, medium: 6, low: 4}
 case_merging:

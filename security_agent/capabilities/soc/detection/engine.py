@@ -186,7 +186,9 @@ class DetectionEngine:
         ).fetchone()
         return int(row["last_event_id"]) if row else 0
 
-    def run_once(self, *, full: bool = False, limit: int | None = None) -> DetectionResult:
+    def run_once(
+        self, *, full: bool = False, limit: int | None = None, correlate: bool = True
+    ) -> DetectionResult:
         """Detect over events newer than the last pass, or over everything with ``full=True``.
 
         ``limit`` caps one pass at that many unseen events (oldest id first) so a large backlog
@@ -199,6 +201,13 @@ class DetectionEngine:
         alerts or cases reached the dashboard even though events were current. A bounded pass can
         never exceed the parameter cap, and the loop drains the backlog one batch at a time.
         ``full`` is a deliberate whole-store rescan and ignores ``limit``.
+
+        ``correlate`` runs the L2 correlation and L3 baseline analyses, which scan the whole time
+        window (not just this batch) and are the slow part of a pass. While DRAINING a backlog the
+        loop sets this False on the intermediate batches and runs it once on a final pass, so
+        catching up from a large backlog does not repeat a ~20s window scan on every 5000-event
+        batch. The per-event L1/CRS detection (the part that actually raises alerts on the batch's
+        events) always runs; only the window-wide analysis is deferred.
         """
         started = self.clock()
         since = 0 if full else self.last_event_id()
@@ -254,17 +263,24 @@ class DetectionEngine:
 
         new_alerts = self._store(run_id, started, raised, suppressed, context)
 
-        # L2 runs over the WHOLE window, not only the new events: a correlation is by definition a
-        # pattern across requests, and most of those requests arrived in earlier passes.
-        correlations = run_correlations(self.conn, now=started, window=self.window_minutes)
-        new_correlations = self._store_correlations(run_id, started, correlations)
+        correlations: list = []
+        new_correlations = 0
+        deviations: list = []
+        gaps: list = []
+        if correlate:
+            # L2 runs over the WHOLE window, not only the new events: a correlation is by
+            # definition a pattern across requests, and most of those requests arrived in earlier
+            # passes.
+            correlations = run_correlations(self.conn, now=started, window=self.window_minutes)
+            new_correlations = self._store_correlations(run_id, started, correlations)
 
-        # L3 compares the last hour against the learned benign baseline. `gaps` is every endpoint
-        # that could NOT be checked, which is reported rather than counted as "within baseline".
-        benign = baselines_mod.benign_source_ips(self.conn)
-        deviations, gaps = baselines_mod.deviations(
-            self.conn, now=started, exclude_ips=benign
-        )
+            # L3 compares the last hour against the learned benign baseline. `gaps` is every
+            # endpoint that could NOT be checked, which is reported rather than counted as
+            # "within baseline".
+            benign = baselines_mod.benign_source_ips(self.conn)
+            deviations, gaps = baselines_mod.deviations(
+                self.conn, now=started, exclude_ips=benign
+            )
 
         result = DetectionResult(
             run_id=run_id,
