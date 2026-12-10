@@ -1,9 +1,45 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-06 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
-P0, P2 built · P3 started · **`pytest -m unit`: 1,346 passed** · `./scripts/ci.sh --model-free`:
+**Updated:** 2026-12-10 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
+P0, P2 built · P3 started · **`pytest -m unit`: 1,377 passed** · `./scripts/ci.sh --model-free`:
 **green, and no longer writes to `data/soc.db`** · **`pytest -m staging`: 11 passed against the
 live lab** · 68 rule-test cases
+
+**2026-12-10 — GitHub Actions was red on every push; two real bugs fixed; dashboard live feed → 200
+log lines.**
+
+- **GitHub CI failure (the reason all three recent commits showed red).** Not a test failure: the
+  `model-free` job's step 8 (`./scripts/ci.sh --quick`) exited in 0.0s. `ci.sh` hardcodes
+  `$repo_root/.venv/bin/python` and its `environment` stage asserts `".venv" in sys.prefix`, but the
+  workflow installed into the runner's global Python and never created a `.venv`, so the script
+  exited 1 before any stage ran. Fixed in `.github/workflows/ci.yml`: build the same `.venv` a
+  developer has and put it first on `GITHUB_PATH`. Proven green in a runner-like scratchpad replay
+  (no `data/`, WAF at a dead port): `ci: green (model-free subset)`, exit 0. **GitHub stays red
+  until these commits are pushed.**
+- **`detect` crashed with "too many SQL variables" on a large store (REAL bug).** The CLI `detect`
+  command called `engine.run_once(full=args.full)` with no `limit`, so `run_rules`/`crs_alerts`
+  built `id IN (?, …)` over the whole unprocessed set; past SQLite's 32766-parameter cap it raised
+  `sqlite3.OperationalError`. The 60-second loop was already safe (it passes `detect_batch`); the
+  one-shot CLI and `--full` were not. Added `DetectionEngine.run_until_caught_up` (drains in bounded
+  batches, one final window pass; `full` resets the cursor and drains forward) and pointed
+  `_cmd_detect` at it. This only surfaced in the staging suite, which GitHub skips — so it is now
+  guarded **model-free** in `test_detection_engine.py`.
+- **Report language guard over-refused one more uncertainty phrasing (REAL bug).** The engineer
+  report for live case 5 was refused on *"whether the request was legitimate or crafted"* — the same
+  class as the 2026-12-10 "benign or malicious" fix, but `crafted` was not among the threat words
+  that mark a disjunction. Extended the negative-lookahead in `core/reporting/tiers.py`
+  (`crafted|forged|spoofed|fabricated|malformed`); a bare "is legitimate." and "safe or secure"
+  still trip. `scripts/check_reports_render.py` on the live store: 56 rendered, 0 refused.
+- **Not bugs (verified, not assumed):** `scripts/check_b9.py` flagged `admin123` — but every hit is
+  in a URL path (`GET /assets/i18n/en.json/admin123/`, the pentest fuzzer), not a body/header; the
+  real planted credentials (`hunter2`, the card number, the Basic-auth base64, the session ids) are
+  absent, so masking is working. B9's "in a JSON body" text is the static label for the secret, not
+  where it was found; the check is meant for a clean `probe.sh` lab, not the live pentest flood. The
+  two `-m staging` residuals are the live loop writing to `data/soc.db` concurrently (ledger delta =
+  the loop's own `detect`/`ingest`/`canary` rows) and the case builder's flood cap leaving the
+  marker alert unplaced under 26k+ flood alerts — both environmental, neither a code regression.
+- **Dashboard live feed:** `_live_feed` now shows **up to 200** log lines (was 60); the alerts table
+  is left at 60. Confirmed live on :8010 and pinned by the dashboard test.
 
 **2026-12-06 — "Generate a report" on the dashboard: any of six windows, in any of the three
 tiers.** Boleka asked for a report he could generate whenever he likes, always current to the last

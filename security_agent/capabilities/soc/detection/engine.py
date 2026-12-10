@@ -318,6 +318,65 @@ class DetectionEngine:
         self._write_ledger(result, at=started)
         return result
 
+    def run_until_caught_up(
+        self, *, limit: int = 5000, full: bool = False, correlate: bool = True
+    ) -> DetectionResult:
+        """Drain the whole unseen backlog in bounded batches, then one final window pass.
+
+        A one-shot ``detect`` must examine everything that has arrived, but ``run_once`` binds one
+        SQL host parameter per event id (``id IN (?, …)``) and SQLite caps a statement at 32766
+        parameters, so a SINGLE unbounded pass over a backlog larger than that raises
+        ``sqlite3.OperationalError: too many SQL variables``. That is why the 60-second loop
+        batches; a one-shot command must batch for exactly the same reason. This drains the backlog
+        across successive bounded passes (``correlate=False`` on each, so the ~20s whole-window
+        L2/L3 analysis is not repeated per batch), then runs that window analysis once on a final
+        pass. Counts are summed across passes; the correlations and baselines come from the single
+        final pass, because they describe the whole window and summing them would double-count.
+
+        ``full`` is a deliberate whole-store rescan: it resets the incremental cursor to 0 and
+        drains forward, which both respects the parameter cap and leaves the cursor at the end so
+        the next incremental pass continues from there.
+        """
+        if full:
+            with store.transaction(self.conn):
+                self.conn.execute("UPDATE detection_state SET last_event_id = 0 WHERE id = 1")
+
+        alerts: list[Alert] = []
+        suppressed: list[Suppression] = []
+        new_alerts = 0
+        events_seen = 0
+        # Drain: each bounded pass advances the cursor, so the next pass sees the next batch. A
+        # pass that returns fewer than `limit` events has reached the end of the backlog.
+        while True:
+            batch = self.run_once(limit=limit, correlate=False)
+            alerts.extend(batch.alerts)
+            suppressed.extend(batch.suppressed)
+            new_alerts += batch.new_alerts
+            events_seen += batch.events_seen
+            if batch.events_seen < limit:
+                break
+
+        # One final pass runs the window-wide L2/L3 analysis once, over the drained store.
+        final = self.run_once(limit=limit, correlate=correlate)
+        alerts.extend(final.alerts)
+        suppressed.extend(final.suppressed)
+        new_alerts += final.new_alerts
+        events_seen += final.events_seen
+
+        return DetectionResult(
+            run_id=final.run_id,
+            events_seen=events_seen,
+            alerts=alerts,
+            suppressed=suppressed,
+            rules_loaded=final.rules_loaded,
+            broken=final.broken,
+            new_alerts=new_alerts,
+            correlations=final.correlations,
+            new_correlations=final.new_correlations,
+            baseline_deviations=final.baseline_deviations,
+            baseline_gaps=final.baseline_gaps,
+        )
+
     # -- storage -------------------------------------------------------------------------------
 
     def _store(

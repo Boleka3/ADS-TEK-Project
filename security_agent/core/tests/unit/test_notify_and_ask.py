@@ -486,6 +486,11 @@ def test_closing_the_adverb_hole_did_not_flag_an_honest_absence(text: str) -> No
     "whether the traffic is benign or malicious is undetermined",
     "the source may be benign or suspicious; a person must judge",
     "this is benign or an attack — escalating for review",
+    # Case 5, 2026-12-10: the Challenger's "whether the request was legitimate or crafted" was
+    # refused because "crafted" was not among the threat words that mark a disjunction.
+    "the need for further investigation to confirm whether the request was legitimate or crafted",
+    "it is unclear whether the token was legitimate or forged",
+    "the header may be legitimate or spoofed; a person must judge",
 ])
 def test_benign_or_malicious_uncertainty_is_not_a_safety_claim(text: str) -> None:
     """FOUND 2026-12-10 by the report-render check (SOC-FULL-CYCLE-AUDIT-2026-12-10).

@@ -1237,7 +1237,7 @@ def _live_feed(conn, tz: ZoneInfo) -> str:
     ).fetchall()
     event_rows = conn.execute(
         "SELECT timestamp, source_ip, method, url_path, url_query, decoded, status_code, dataset "
-        "FROM events WHERE dataset NOT IN ('soc.canary') ORDER BY id DESC LIMIT 60"
+        "FROM events WHERE dataset NOT IN ('soc.canary') ORDER BY id DESC LIMIT 200"
     ).fetchall()
 
     out = [
@@ -1266,7 +1266,7 @@ def _live_feed(conn, tz: ZoneInfo) -> str:
     else:
         out.append("<p>No alerts raised yet.</p>")
 
-    out.append("<h3>Latest log lines <small class='meta'>(as ingested, up to 60)</small></h3>")
+    out.append("<h3>Latest log lines <small class='meta'>(as ingested, up to 200)</small></h3>")
     if event_rows:
         out.append("<table><tr><th>time</th><th>source</th><th>method</th><th>path</th>"
                    "<th>query / decoded</th><th>status</th><th>log</th></tr>")

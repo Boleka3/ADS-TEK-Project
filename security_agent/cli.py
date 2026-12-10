@@ -218,7 +218,13 @@ def _cmd_detect(args: argparse.Namespace) -> int:
         ledger.ensure_schema()
         engine = DetectionEngine(conn, ledger, rules_dir=rules_dir, clock=clock)
         engine.ensure_schema()
-        result = engine.run_once(full=args.full)
+        # Drain the whole backlog in bounded batches. A single unbounded pass binds one SQL host
+        # parameter per event id and SQLite caps a statement at 32766, so detect over a store
+        # larger than one batch (an operator running it by hand, or `--full` on a busy store) used
+        # to crash with "too many SQL variables". `run_until_caught_up` batches it the same way the
+        # 60-second loop does.
+        detect_batch = int(config.get("detection.batch_size", default=5000))
+        result = engine.run_until_caught_up(limit=detect_batch, full=args.full)
 
         print(f"rules: {result.rules_loaded} loaded, {len(result.broken)} broken")
         for broken in result.broken:

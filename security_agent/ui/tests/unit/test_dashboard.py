@@ -1425,6 +1425,7 @@ def test_the_live_feed_shows_recent_alerts_and_log_lines(lab) -> None:
     assert "Latest alerts" in page.text and "Latest log lines" in page.text
     assert "SQL Injection" in page.text, "a raised alert appears in the feed"
     assert "/search" in page.text, "an ingested log line appears in the feed"
+    assert "up to 200" in page.text, "the log-lines feed shows up to 200 lines"
 
 
 def test_the_live_feed_escapes_attacker_text(lab) -> None:

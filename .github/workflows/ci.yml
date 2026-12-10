@@ -35,12 +35,19 @@ jobs:
 
       - name: Install the Security Agent only
         run: |
-          python -m pip install --upgrade pip
+          # Build the SAME .venv a developer has, not the runner's global Python. The ci.sh step
+          # below runs from `.venv/` on purpose: it hardcodes that interpreter AND its `environment`
+          # stage asserts `".venv" in sys.prefix` (the pentest venv must never be the one running).
+          # With no .venv the script exited 1 before any test ran, so every push went red. Putting
+          # .venv first on PATH makes every step below use it, including ci.sh.
+          python -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --upgrade pip
           # The SOC's own requirements. The pentest code's requirements.txt is deliberately NOT
           # installed: that capability is untouched until Combine, and installing its tools here
           # would also pull GPL software into the runner (see docs/LICENCES.md).
-          pip install -r security_agent/requirements.txt
-          pip install -e .
+          .venv/bin/pip install -r security_agent/requirements.txt
+          .venv/bin/pip install -e .
 
       - name: Unit tests (model-free)
         run: python -m pytest -m unit -q

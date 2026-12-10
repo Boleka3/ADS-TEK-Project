@@ -80,12 +80,16 @@ _FORBIDDEN_LANGUAGE = (
         rf"\b(?:is|are|was|were|looks?|seems?|appears?){_HEDGE}\s+(?:to\s+be\s+)?"
         r"(?:secure|safe|clean|benign|harmless|legitimate|normal|fine)\b"
         # ...but NOT when the safety word is one side of an uncertainty: "benign OR malicious",
-        # "safe vs compromised". A disjunction with a threat word is the opposite of an all-clear --
-        # it is exactly what the Judge says when it hands a case to a person ("is benign or
-        # malicious"), and flagging it refused whole engineer reports (cases 18/21, 2026-12-10).
-        # A bare "is benign." has no such disjunct and still matches.
+        # "safe vs compromised", "legitimate or crafted". A disjunction with a threat word is the
+        # opposite of an all-clear -- it is exactly what the Judge says when it hands a case to a
+        # person ("is benign or malicious", "whether the request was legitimate or crafted"), and
+        # flagging it refused whole engineer reports (cases 18/21 on "benign or malicious", case 5
+        # on "legitimate or crafted", 2026-12-10). A bare "is benign." has no such disjunct and
+        # still matches. The threat word is still REQUIRED after the disjunction, so "safe or
+        # secure" (two safety words) is not let through -- it is still a safety claim.
         r"(?!\s+(?:or|vs\.?|versus)\s+(?:an?\s+)?"
-        r"(?:malicious|suspicious|hostile|anomalous|compromised|attacks?|threats?|intrusions?))\b",
+        r"(?:malicious|suspicious|hostile|anomalous|compromised|attacks?|threats?|intrusions?"
+        r"|crafted|forged|spoofed|fabricated|malformed))\b",
         re.I),
      "calls something safe/secure/clean/benign"),
     # The adjective slot here is a SHORT LIST and not `\w+`, because "no record of threats" and

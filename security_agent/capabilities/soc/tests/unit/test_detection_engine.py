@@ -213,6 +213,56 @@ def test_full_rescan_ignores_the_batch_limit(tmp_path: Path) -> None:
     assert result.events_seen == 5, "a deliberate whole-store rescan is not bounded by `limit`"
 
 
+def test_a_one_shot_detect_drains_a_backlog_in_bounded_batches(tmp_path: Path) -> None:
+    """`run_until_caught_up` is what the CLI `detect` runs. A single unbounded pass binds one SQL
+    host parameter per event id and SQLite caps a statement at 32766, so detect over a backlog
+    larger than the limit used to crash with "too many SQL variables" (it only surfaced in the
+    staging suite, which does not run in GitHub Actions -- so this guards it model-free). The drain
+    must examine EVERY event across several bounded passes and raise exactly the alerts one pass
+    would."""
+    conn, events, _ledger, engine = _engine(tmp_path)
+    _add(events, query="id=1 UNION SELECT NULL")
+    _add(events, query="q=apple")
+    _add(events, query="id=2 UNION SELECT password FROM users")
+    _add(events, query="q=banana")
+    _add(events, query="id=3' OR '1'='1")
+
+    # A limit well below the backlog forces the drain across multiple bounded passes. No single
+    # `run_once` ever binds more than `limit` ids, so the parameter cap is never approached.
+    result = engine.run_until_caught_up(limit=2)
+    assert result.events_seen == 5, "every event is examined across the batches"
+    passes = conn.execute("SELECT count(*) FROM detection_runs").fetchone()[0]
+    assert passes > 1, "a backlog larger than the limit must be drained over several passes"
+    batched_alerts = conn.execute("SELECT count(*) FROM alerts").fetchone()[0]
+
+    conn2, events2, _l2, engine2 = _engine(tmp_path)
+    _add(events2, query="id=1 UNION SELECT NULL")
+    _add(events2, query="q=apple")
+    _add(events2, query="id=2 UNION SELECT password FROM users")
+    _add(events2, query="q=banana")
+    _add(events2, query="id=3' OR '1'='1")
+    engine2.run_once()
+    single_pass_alerts = conn2.execute("SELECT count(*) FROM alerts").fetchone()[0]
+    assert batched_alerts == single_pass_alerts >= 3, (
+        "a batched one-shot detect must raise exactly the alerts a single pass would"
+    )
+
+
+def test_a_full_rescan_drains_in_batches_and_leaves_the_cursor_at_the_end(tmp_path: Path) -> None:
+    """`detect --full` goes through `run_until_caught_up(full=True)`. It must rescan the whole
+    store without exceeding the parameter cap, and leave the incremental cursor at the end so the
+    next ordinary pass continues from there rather than re-examining everything."""
+    conn, events, _ledger, engine = _engine(tmp_path)
+    for _ in range(5):
+        _add(events, query="id=1 UNION SELECT NULL")
+
+    result = engine.run_until_caught_up(limit=2, full=True)
+    assert result.events_seen == 5, "a full rescan examines the whole store"
+    assert engine.last_event_id() > 0, "the cursor advances to the end after a full rescan"
+    # The next ordinary pass sees nothing new -- the backlog was drained, not left behind.
+    assert engine.run_until_caught_up(limit=2).events_seen == 0
+
+
 def test_deferring_correlation_still_raises_the_batch_alerts(tmp_path: Path) -> None:
     """`correlate=False` (used while draining a backlog) skips the slow whole-window L2/L3 pass
     but MUST still run per-event detection -- the alerts on the batch's own events."""
