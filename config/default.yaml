@@ -32,7 +32,7 @@ ingest:
   masking: {hash_before_mask: true}
   sources:
     - {type: nginx_access, path: ./staging/logs/nginx/access.log}
-    - {type: coraza_audit, path: ./staging/logs/coraza/audit.log, parse_json_bodies: true}
+    - {type: coraza_audit, path: ./staging/logs/coraza/audit.log}
     # A client's own log, in ANY one-JSON-object-per-line format: `json_lines` reads the producer's
     # key names from `options.field_map`, so a new vendor is this block rather than a new adapter
     # (§10's "a client's WAF later = a new adapter, not a rewrite", taken one step further).

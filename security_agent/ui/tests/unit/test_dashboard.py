@@ -1360,3 +1360,95 @@ def test_the_report_page_links_back_to_the_queue(lab) -> None:
     _sign_in(client)
     page = client.get("/report")
     assert 'href="/"' in page.text, "the report page offers a way back to the queue"
+
+
+# --- timing: attack time vs detection time -----------------------------------------------------
+
+
+def _seed_case_with_split_times(db) -> None:
+    """Case 1 with an event that ARRIVED at 08:00 but was DETECTED at NOW (12:00) — the backlog
+    situation. The detail page must show both, not conflate them."""
+    attack_time = "2026-12-02T08:00:00.000000Z"  # four hours before NOW/detected_at
+    conn = store.connect(db)
+    try:
+        ev = conn.execute(
+            "INSERT INTO events (event_id, timestamp, original_time, dataset, request_id, "
+            "source_ip, method, url_path, url_query, decoded, status_code, raw_line, raw_sha256, "
+            "raw_masked, ingest_source, ingest_offset, ingest_time, search_text) VALUES "
+            "('event-1', ?, ?, 'nginx.access', 'req-1', '203.0.113.9', 'GET', '/admin', "
+            "'x=1', 'x=1', 404, '{}', 'h1', 0, 't', 1, ?, '/admin x=1')",
+            (attack_time, attack_time, NOW),
+        )
+        event_rowid = int(ev.lastrowid)
+        cur = conn.execute(
+            "INSERT INTO alerts (event_id, request_id, source_ip, rule_id, rule_title, "
+            "rule_version, rule_sha256, severity, source, tags, detected_at, run_id) VALUES "
+            "(?, 'req-1', '203.0.113.9', 'crs:913100', 'Scanner', '1', 'rs', "
+            "'High', 'crs', '[]', ?, 1)",
+            (event_rowid, NOW),
+        )
+        conn.execute(
+            "INSERT INTO case_alerts (case_id, alert_id, added_at) VALUES (1, ?, ?)",
+            (int(cur.lastrowid), NOW),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_the_case_detail_shows_the_real_attack_time_not_only_detection_time(lab) -> None:
+    client, db, _tmp = lab
+    _seed_case_with_split_times(db)
+    _sign_in(client)
+    page = client.get("/case/1").text
+    assert "attack window" in page, "the case shows when the requests actually arrived"
+    assert "08:00" in page, "the real attack time (08:00) is rendered, not only the 12:00 detection"
+    assert "detected" in page, "the detection-time fields are labelled 'detected', not 'opened'"
+
+
+# --- live feed ---------------------------------------------------------------------------------
+
+
+def test_the_queue_links_to_the_live_feed(lab) -> None:
+    client, _db, _tmp = lab
+    _sign_in(client)
+    page = client.get("/").text
+    assert 'href="/feed"' in page, "the queue offers a link to the live feed"
+
+
+def test_the_live_feed_shows_recent_alerts_and_log_lines(lab) -> None:
+    client, db, _tmp = lab
+    _seed_case_journey(db)  # inserts an event + an alert
+    _sign_in(client)
+    page = client.get("/feed")
+    assert page.status_code == 200
+    assert "Latest alerts" in page.text and "Latest log lines" in page.text
+    assert "SQL Injection" in page.text, "a raised alert appears in the feed"
+    assert "/search" in page.text, "an ingested log line appears in the feed"
+
+
+def test_the_live_feed_escapes_attacker_text(lab) -> None:
+    client, db, _tmp = lab
+    conn = store.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO events (event_id, timestamp, original_time, dataset, request_id, "
+            "source_ip, method, url_path, url_query, decoded, status_code, raw_line, raw_sha256, "
+            "raw_masked, ingest_source, ingest_offset, ingest_time, search_text) VALUES "
+            "('event-x', ?, ?, 'nginx.access', 'req-x', '10.0.0.1', 'GET', "
+            "'/<script>alert(1)</script>', '', '', 404, '{}', 'hx', 0, 't', 1, ?, '/x')",
+            (NOW, NOW, NOW),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _sign_in(client)
+    page = client.get("/feed").text
+    assert "<script>alert(1)</script>" not in page, "payload must not render live"
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert 'class="attacker"' in page
+
+
+def test_the_live_feed_needs_a_session(lab) -> None:
+    client, _db, _tmp = lab
+    assert client.get("/feed", follow_redirects=False).status_code == 303

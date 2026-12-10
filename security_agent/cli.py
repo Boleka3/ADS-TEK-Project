@@ -810,13 +810,20 @@ def _cmd_loop(args: argparse.Namespace) -> int:
     # `ingest` does -- the loop must run the same stages the one-off commands run, not its own
     # reimplementation of them.
     try:
-        conn, _events, ledger, ingestor, _retention = _open_soc(config, create=True)
+        conn, events, ledger, ingestor, retention = _open_soc(config, create=True)
     except FileNotFoundError as exc:
         print(f"no database at {exc}; run `security-agent ingest` once first", file=sys.stderr)
         return 1
 
     gateway, _ledger, backend = _gateway(config, conn, _utc_now, via_service=not args.direct_model)
+    # Ensure the SAME schema the `ingest` command does, in the same order. The loop used to ensure
+    # only the ledger and the case tables, so on a FRESH store its first pass failed every stage
+    # with "no such table: events" and never self-healed -- nothing else creates the events/
+    # ingest_runs/retention tables. Found bringing the stack up on an empty store, 2026-12-10.
+    events.ensure_schema()
     ledger.ensure_schema()
+    ingestor.ensure_schema()
+    retention.ensure_schema()
     builder = CaseBuilder(conn)
     builder.ensure_schema()
 
@@ -956,11 +963,29 @@ def _cmd_loop(args: argparse.Namespace) -> int:
         pending_cases=pending,
         brief=send_brief,
         brief_due=notify.brief_due,
+        brief_tz=notify.BRIEF_TIMEZONE,
         reminders=remind,
         interval_seconds=float(config.get("detection.interval_seconds", default=60)),
         triage_batch=args.triage_batch,
         on_pass=lambda result: print(result.render(), flush=True),
     )
+
+    # Seed the once-a-day brief guard from the ledger. `last_brief_date` is otherwise in-memory only,
+    # so a loop restarted after the brief hour would re-send the day's brief on its first pass, every
+    # restart (a duplicate ntfy ping and ledger row). The last `ntfy_brief` row tells us whether one
+    # already went out today, in the brief's own zone.
+    try:
+        from datetime import datetime as _dt
+
+        row = conn.execute(
+            "SELECT at FROM ledger WHERE action = 'ntfy_brief' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row and row[0]:
+            when = _dt.fromisoformat(str(row[0]).replace("Z", "+00:00"))
+            loop.last_brief_date = loop._brief_local(when).strftime("%Y-%m-%d")
+    except (sqlite3.Error, ValueError):
+        pass  # no ledger row, or an unparseable time: fall back to "send on the first due hour"
+
     loop.install_signal_handlers()
 
     where = "§15's gateway on " + str(config.get("gateway.url", default="")) if not args.direct_model else "Ollama directly"

@@ -99,6 +99,7 @@ class SocLoop:
         brief: Callable[[bool, int | None], str] | None = None,
         reminders: Callable[[], str] | None = None,
         brief_due: Callable[[], bool] | None = None,
+        brief_tz: str = "UTC",
         interval_seconds: float = 60.0,
         triage_batch: int = TRIAGE_BATCH,
         clock: Callable[[], datetime] | None = None,
@@ -112,6 +113,7 @@ class SocLoop:
         self._brief = brief
         self._reminders = reminders
         self._brief_due = brief_due
+        self._brief_tz = brief_tz
         self.interval_seconds = float(interval_seconds)
         self.triage_batch = int(triage_batch)
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -180,10 +182,23 @@ class SocLoop:
             if not pending:
                 return "no cases waiting"
             taken = pending[: self.triage_batch]
-            done = [self._triage(case_id) for case_id in taken]
+            # One bad case must not abort the batch. A single case that raises -- a malformed row, a
+            # transient sqlite error -- used to fail the whole triage stage, and because the batch is
+            # capped and `pending` is ordered, the same case would fail first every pass: a permanent
+            # starvation of everything behind it. Each case is now isolated.
+            done: list[str] = []
+            errors: list[str] = []
+            for case_id in taken:
+                try:
+                    done.append(self._triage(case_id))
+                except Exception as exc:  # noqa: BLE001 - one case must not block the rest
+                    errors.append(f"case {case_id} failed: {type(exc).__name__}: {exc}")
+            # Every case failing is systemic (the gateway is down): let the stage fail, as before.
+            if errors and not done:
+                raise RuntimeError("; ".join(errors))
             left = len(pending) - len(taken)
             return (
-                f"{len(taken)} case(s): {'; '.join(done)}"
+                f"{len(taken)} case(s): {'; '.join(done + errors)}"
                 + (f" · {left} still waiting for AI review" if left else "")
             )
 
@@ -200,6 +215,18 @@ class SocLoop:
             self._on_pass(result)
         return result
 
+    def _brief_local(self, now: datetime) -> datetime:
+        """`now` in the brief's zone. Falls back to `now` unchanged if the tz database is absent --
+        the same "be late rather than wrong" fallback `notify.brief_due` makes."""
+        if self._brief_tz in ("", "UTC"):
+            return now
+        try:
+            from zoneinfo import ZoneInfo
+
+            return now.astimezone(ZoneInfo(self._brief_tz))
+        except Exception:  # noqa: BLE001 - no tz database; UTC is the safe fallback
+            return now
+
     def _maybe_brief(self, now: datetime) -> str:
         """§17's 09:00 brief, at most once a day.
 
@@ -209,7 +236,13 @@ class SocLoop:
         If the Mac was asleep through 09:00 the hour is missed entirely, and §17 says to send it
         **on wake, marked late, with the gap reported** -- so a day with no brief yet sends one
         late rather than skipping it.
+
+        The day and the late-hour are computed in the BRIEF's own zone (`brief_tz`), not UTC. The
+        on-time path delegates to `brief_due`, which is Africa/Cairo-local; if the day boundary and
+        the "past 09:00" test here used UTC they would disagree with it -- a missed brief could be
+        sent late an hour early or the once-a-day guard could roll over on the wrong midnight.
         """
+        now = self._brief_local(now)
         today = now.strftime("%Y-%m-%d")
         if self.last_brief_date == today:
             return "already sent today"

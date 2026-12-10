@@ -480,6 +480,27 @@ def test_closing_the_adverb_hole_did_not_flag_an_honest_absence(text: str) -> No
     assert check_language(text) == [], f"an honest absence was flagged as a safety claim: {text!r}"
 
 
+@pytest.mark.parametrize("text", [
+    "requires human review to determine if the activity is benign or malicious",
+    "it is for a human to decide whether these are benign or malicious activities",
+    "whether the traffic is benign or malicious is undetermined",
+    "the source may be benign or suspicious; a person must judge",
+    "this is benign or an attack — escalating for review",
+])
+def test_benign_or_malicious_uncertainty_is_not_a_safety_claim(text: str) -> None:
+    """FOUND 2026-12-10 by the report-render check (SOC-FULL-CYCLE-AUDIT-2026-12-10).
+
+    The Judge's own "is benign or malicious" / "are benign or malicious" -- an explicit statement of
+    UNCERTAINTY, which is the correct and safe thing for it to say -- was read as a safety claim and
+    REFUSED the whole engineer-tier report for cases 18 and 21. A safety word joined to a threat word
+    by "or"/"vs" is the opposite of an all-clear, so it must not trip the guard. A bare assertion
+    ("the traffic is benign.") still must -- pinned by test_the_detector_still_catches_a_real_claim.
+    """
+    from security_agent.core.reporting.tiers import check_language
+
+    assert check_language(text) == [], f"an uncertainty statement was flagged: {text!r}"
+
+
 def test_the_absence_caveat_does_not_trip_the_safety_detector() -> None:
     from security_agent.core.reporting.tiers import Claim, check_language
 

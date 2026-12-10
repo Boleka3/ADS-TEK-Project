@@ -78,7 +78,15 @@ _HEDGE = r"(?:\s+(?:\w+ly|still|now|quite|very|totally|all|pretty|indeed|already
 _FORBIDDEN_LANGUAGE = (
     (re.compile(
         rf"\b(?:is|are|was|were|looks?|seems?|appears?){_HEDGE}\s+(?:to\s+be\s+)?"
-        r"(?:secure|safe|clean|benign|harmless|legitimate|normal|fine)\b", re.I),
+        r"(?:secure|safe|clean|benign|harmless|legitimate|normal|fine)\b"
+        # ...but NOT when the safety word is one side of an uncertainty: "benign OR malicious",
+        # "safe vs compromised". A disjunction with a threat word is the opposite of an all-clear --
+        # it is exactly what the Judge says when it hands a case to a person ("is benign or
+        # malicious"), and flagging it refused whole engineer reports (cases 18/21, 2026-12-10).
+        # A bare "is benign." has no such disjunct and still matches.
+        r"(?!\s+(?:or|vs\.?|versus)\s+(?:an?\s+)?"
+        r"(?:malicious|suspicious|hostile|anomalous|compromised|attacks?|threats?|intrusions?))\b",
+        re.I),
      "calls something safe/secure/clean/benign"),
     # The adjective slot here is a SHORT LIST and not `\w+`, because "no record of threats" and
     # "no evidence of an attack" are the honest phrasings this whole module exists to encourage.

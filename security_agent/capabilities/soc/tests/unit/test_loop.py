@@ -103,6 +103,36 @@ def test_no_cases_waiting_is_said_plainly() -> None:
     assert triage.ok, "nothing to do is not a failure"
 
 
+def test_one_failing_case_does_not_block_the_rest_of_the_batch() -> None:
+    """A single case that throws -- a malformed row, a transient sqlite error -- must not abort the
+    whole triage stage and leave the other cases untriaged. With the batch capped at 3 and the same
+    case first in `pending` every pass, that is a PERMANENT starvation. FOUND 2026-12-10
+    (SOC-FULL-CYCLE-AUDIT). The failure is reported inline; the healthy cases still get triaged."""
+    def triage(case_id):
+        if case_id == 1:
+            raise RuntimeError("case 1 is wedged")
+        return f"case {case_id}: needs_human"
+
+    loop, _calls, _slept = _loop(pending_cases=lambda: [1, 2, 3], triage=triage, triage_batch=3)
+    stage = next(s for s in loop.run_once().stages if s.name == "triage")
+
+    assert stage.ok, "the stage ran: two of three cases were triaged"
+    assert "case 1 failed" in stage.detail and "wedged" in stage.detail
+    assert "case 2: needs_human" in stage.detail and "case 3: needs_human" in stage.detail
+
+
+def test_a_whole_batch_failing_still_fails_the_stage() -> None:
+    """The flip side: if EVERY case in the batch throws -- the gateway is down, say -- that is a
+    systemic failure and the stage must be marked failed, not quietly reported as 'ran'."""
+    def triage(_case_id):
+        raise RuntimeError("the model gateway is not answering")
+
+    loop, _calls, _slept = _loop(pending_cases=lambda: [1, 2, 3], triage=triage, triage_batch=3)
+    result = loop.run_once()
+    triage = next(s for s in result.stages if s.name == "triage")
+    assert not triage.ok and "not answering" in triage.error
+
+
 # --- forever, and stopping ----------------------------------------------------------------------
 
 
@@ -212,6 +242,39 @@ def test_before_nine_it_is_simply_not_due() -> None:
 
     assert sent == [], "07:00 is not a missed 09:00"
     assert next(s for s in result.stages if s.name == "brief").detail == "not due"
+
+
+def test_a_restart_does_not_resend_a_brief_already_sent_today() -> None:
+    """`last_brief_date` is in-memory only, so a loop restarted after the brief hour used to re-send
+    the day's brief on its first pass, every restart. The CLI now seeds it from the ledger; this
+    pins that a seeded date is honoured. FOUND 2026-12-10 (SOC-FULL-CYCLE-AUDIT)."""
+    sent: list[tuple] = []
+    loop, _calls, _slept = _loop(
+        clock=lambda: _at(hour=9),
+        brief_due=lambda: True,
+        brief=lambda late, gap: sent.append((late, gap)) or "brief",
+    )
+    loop.last_brief_date = "2026-12-03"  # as if seeded from the ledger's last ntfy_brief on startup
+    result = loop.run_once()
+
+    assert sent == [], "a brief already sent today must not be re-sent after a restart"
+    assert next(s for s in result.stages if s.name == "brief").detail == "already sent today"
+
+
+def test_the_late_brief_gap_uses_the_brief_timezone() -> None:
+    """The once-a-day guard and the late-brief check must use the brief's own zone, not UTC, or they
+    disagree with `brief_due`, which is Africa/Cairo-local. FOUND 2026-12-10 (SOC-FULL-CYCLE-AUDIT).
+    """
+    sent: list[tuple] = []
+    loop, _calls, _slept = _loop(
+        clock=lambda: datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc),  # 14:00 Africa/Cairo
+        brief_due=lambda: False,
+        brief_tz="Africa/Cairo",
+        brief=lambda late, gap: sent.append((late, gap)) or "brief",
+    )
+    loop.run_once()
+
+    assert sent == [(True, 5)], "14:00 Cairo is 5h past the 09:00 local brief, not 3h past 09:00 UTC"
 
 
 def test_a_new_day_gets_its_own_brief() -> None:

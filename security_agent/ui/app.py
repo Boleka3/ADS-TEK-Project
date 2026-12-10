@@ -635,6 +635,7 @@ def build_app(
             ).fetchall()
             body = [
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
+                '<a class="nav" href="/feed">Live feed →</a> '
                 '<a class="nav" href="/report">Generate a report →</a> '
                 '<small>read-only questions about what it has stored (§18)</small>'
                 f'<small class="meta" style="margin-left:.6rem">· live — this page reloads '
@@ -674,6 +675,18 @@ def build_app(
                 status_code=404,
             )
         return _page(f"Case {case_id}", body)
+
+    @app.get("/feed", response_class=HTMLResponse)
+    async def live_feed(request: Request):
+        session = current(request)
+        if session is None:
+            return RedirectResponse("/login", status_code=303)
+        conn = conn_factory()
+        try:
+            body = _live_feed(conn, display_tz)
+        finally:
+            conn.close()
+        return _page("Live feed", body, refresh_seconds=QUEUE_REFRESH_SECONDS)
 
     @app.get("/report", response_class=HTMLResponse)
     async def report_form(request: Request):
@@ -1081,6 +1094,28 @@ def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | No
     # --- header ---------------------------------------------------------------------------------
     honeytoken = " · <b>honeytoken</b>" if case["is_honeytoken"] else ""
     closed = f" · closed {esc(_local_time(case['closed_at'], tz))}" if case["closed_at"] else ""
+    # TWO different clocks, shown separately so neither is mistaken for the other:
+    #   * opened_at / last_alert_at come from alerts.detected_at -- when the SOC NOTICED. A backlog
+    #     detected in one pass stamps every alert with that one instant, so these are "detected"
+    #     times, not attack times.
+    #   * the attack window below is min/max of events.timestamp -- when the requests ACTUALLY
+    #     arrived at the WAF. This is what an analyst means by "when did it happen".
+    span = conn.execute(
+        "SELECT min(e.timestamp) AS first_attack, max(e.timestamp) AS last_attack "
+        "FROM case_alerts ca JOIN alerts a ON a.id = ca.alert_id "
+        "JOIN events e ON e.id = a.event_id WHERE ca.case_id = ?",
+        (case_id,),
+    ).fetchone()
+    if span and span["first_attack"]:
+        attack_row = (
+            "<tr><th>attack window</th><td>"
+            f"{esc(_local_time(span['first_attack'], tz))} → "
+            f"{esc(_local_time(span['last_attack'], tz))} "
+            "<small class='meta'>(when the requests actually arrived at the WAF)</small>"
+            "</td></tr>"
+        )
+    else:
+        attack_row = ""
     header = (
         '<p><a class="nav" href="/">← review queue</a></p>'
         f"<h2>Case {esc(case['case_id'])} — {esc(case['severity'])}{honeytoken}</h2>"
@@ -1091,16 +1126,21 @@ def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | No
         f"<tr><th>alerts</th><td>{esc(case['alert_count'])}"
         + (f" (+{esc(case['suppressed_overflow'])} capped)" if case["suppressed_overflow"] else "")
         + "</td></tr>"
-        f"<tr><th>opened</th><td>{esc(_local_time(case['opened_at'], tz))}</td></tr>"
-        f"<tr><th>last alert</th><td>{esc(_local_time(case['last_alert_at'], tz))}{closed}</td></tr>"
+        + attack_row
+        + f"<tr><th>first detected</th><td>{esc(_local_time(case['opened_at'], tz))} "
+        "<small class='meta'>(when the SOC noticed)</small></td></tr>"
+        f"<tr><th>last detected</th><td>{esc(_local_time(case['last_alert_at'], tz))}{closed}</td></tr>"
         "</table>"
     )
 
     # --- rules that fired (grouped) -------------------------------------------------------------
+    # first/last are the real request times (events.timestamp), not detected_at, for the same
+    # reason the header shows an attack window: a one-pass backlog would otherwise collapse them.
     rule_rows = conn.execute(
         "SELECT a.rule_id, a.rule_title, a.severity, count(*) AS n, "
-        "min(a.detected_at) AS first_at, max(a.detected_at) AS last_at "
+        "min(e.timestamp) AS first_at, max(e.timestamp) AS last_at "
         "FROM case_alerts ca JOIN alerts a ON a.id = ca.alert_id "
+        "JOIN events e ON e.id = a.event_id "
         "WHERE ca.case_id = ? GROUP BY a.rule_id, a.rule_title, a.severity "
         "ORDER BY n DESC, a.rule_id LIMIT 50",
         (case_id,),
@@ -1108,7 +1148,7 @@ def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | No
     if rule_rows:
         rules = ["<h3>Rules that fired</h3>",
                  "<table><tr><th>rule</th><th>severity</th><th>alerts</th>"
-                 "<th>first</th><th>last</th></tr>"]
+                 "<th>first seen</th><th>last seen</th></tr>"]
         for r in rule_rows:
             rules.append(
                 f"<tr><td>{esc(r['rule_title'] or r['rule_id'])} "
@@ -1179,6 +1219,72 @@ def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | No
         + _action_form(case["case_id"], session)
     )
     return header + rules_html + events_html + trail_html + actions
+
+
+def _live_feed(conn, tz: ZoneInfo) -> str:
+    """A read-only window on the raw stream: the most recent alerts raised and the most recent log
+    lines as ingested. This is the "show me the logs, not just the finished cases" view.
+
+    Ordered by rowid DESC (newest first). Like every page here, every attacker-written field goes
+    through `attacker_controlled`, and there are NO action buttons — nothing on this page changes
+    state. The page reloads itself with the same meta-refresh the queue uses (no JavaScript; the
+    CSP forbids it)."""
+    alert_rows = conn.execute(
+        "SELECT a.detected_at, a.severity, a.rule_id, a.rule_title, a.source_ip, "
+        "e.method, e.url_path, e.url_query, e.decoded, e.status_code "
+        "FROM alerts a LEFT JOIN events e ON e.id = a.event_id "
+        "ORDER BY a.id DESC LIMIT 60"
+    ).fetchall()
+    event_rows = conn.execute(
+        "SELECT timestamp, source_ip, method, url_path, url_query, decoded, status_code, dataset "
+        "FROM events WHERE dataset NOT IN ('soc.canary') ORDER BY id DESC LIMIT 60"
+    ).fetchall()
+
+    out = [
+        '<p><a class="nav" href="/">← review queue</a></p>',
+        f'<p class="meta">live — this page reloads every {QUEUE_REFRESH_SECONDS}s, newest first. '
+        "Read-only: nothing here changes state.</p>",
+        "<h3>Latest alerts <small class='meta'>(up to 60)</small></h3>",
+    ]
+    if alert_rows:
+        out.append("<table><tr><th>detected</th><th>severity</th><th>rule</th><th>method</th>"
+                   "<th>path</th><th>query / decoded</th><th>status</th><th>source</th></tr>")
+        for a in alert_rows:
+            payload = a["decoded"] or a["url_query"]
+            out.append(
+                f"<tr><td>{esc(_local_time(a['detected_at'], tz))}</td>"
+                f"<td>{esc(a['severity'])}</td>"
+                f"<td>{esc(a['rule_title'] or a['rule_id'])} "
+                f"<small class='meta'>{esc(a['rule_id'])}</small></td>"
+                f"<td>{esc(a['method'])}</td>"
+                f"<td>{attacker_controlled(a['url_path'])}</td>"
+                f"<td>{attacker_controlled(payload)}</td>"
+                f"<td>{esc(a['status_code'])}</td>"
+                f"<td>{attacker_controlled(a['source_ip'])}</td></tr>"
+            )
+        out.append("</table>")
+    else:
+        out.append("<p>No alerts raised yet.</p>")
+
+    out.append("<h3>Latest log lines <small class='meta'>(as ingested, up to 60)</small></h3>")
+    if event_rows:
+        out.append("<table><tr><th>time</th><th>source</th><th>method</th><th>path</th>"
+                   "<th>query / decoded</th><th>status</th><th>log</th></tr>")
+        for e in event_rows:
+            payload = e["decoded"] or e["url_query"]
+            out.append(
+                f"<tr><td>{esc(_local_time(e['timestamp'], tz))}</td>"
+                f"<td>{attacker_controlled(e['source_ip'])}</td>"
+                f"<td>{esc(e['method'])}</td>"
+                f"<td>{attacker_controlled(e['url_path'])}</td>"
+                f"<td>{attacker_controlled(payload)}</td>"
+                f"<td>{esc(e['status_code'])}</td>"
+                f"<td>{esc(e['dataset'])}</td></tr>"
+            )
+        out.append("</table>")
+    else:
+        out.append("<p>No log lines ingested yet.</p>")
+    return "".join(out)
 
 
 def _sort_toggle(active_order: str) -> str:
