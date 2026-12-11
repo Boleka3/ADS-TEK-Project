@@ -1,9 +1,20 @@
 # STATUS — ADS-TEK Security Agent
 
 **Updated:** 2026-12-12 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
-P0, P2 built · P3 started · **`pytest -m unit`: 1,391 passed** · `./scripts/ci.sh --model-free`:
+P0, P2 built · P3 started · **`pytest -m unit`: 1,396 passed** · `./scripts/ci.sh --model-free`:
 **green, and no longer writes to `data/soc.db`** · **`pytest -m staging`: 11 passed against the
 live lab** · 68 rule-test cases
+
+**2026-12-12 (later) — ntfy now also pings HIGH cases, and carries safe context.** Boleka-approved
+§17 amendment. `reason_for` adds a `high` trigger (checked after `critical`, so a Critical case
+still reads "critical"; the floor is High — Medium/Low/Info still never ping unless the evidence
+says the attack succeeded). High pings at "default" ntfy priority, below honeytoken/Critical's
+"high", so the phone still ranks them. Each ping now carries the **technique** (a FIXED label from a
+closed set — "SQL injection", "XSS", "WAF rule hit", … — never attacker text) and the **alert
+count**, e.g. *"A High case opened. Case 41 (High). XSS, 5 alerts. Details on the dashboard."* IPs,
+URLs, payloads, usernames and log text still never leave the Mac (§17), and `assert_safe` re-checks
+every finished message — a test asserts every technique label passes it. `pytest -m unit`: 1,396
+passed (+5).
 
 **2026-12-12 — the four fixes Boleka asked for: real-time ntfy, per-technique cases, richer case
 detail, a reworked dashboard. `pytest -m unit`: 1,391 passed (+14). Verified live on a clone of the

@@ -38,10 +38,34 @@ from typing import Any
 #: `handoff_reproduced` is the fourth reason `core/notify` knows and is deliberately NOT here:
 #: §17 marks it "from Combine on", and nothing can reproduce anything until the pentest capability
 #: answers tasks.
-TRIGGERS = ("honeytoken", "critical", "likely_succeeded")
+#: `high` is Boleka's amendment (2026-12-12): §17 as written triggers on honeytoken, Critical and
+#: likely-succeeded only. He asked for High-severity cases to ping too, so a High case now earns a
+#: (lower-priority) ping. It is checked AFTER critical so a Critical case still reads "Critical".
+TRIGGERS = ("honeytoken", "critical", "high", "likely_succeeded")
 
 #: Evidence states that mean an attack likely succeeded (§11's vocabulary, §17's trigger).
 SUCCEEDED_STATES = frozenset({"corroborated", "verified"})
+
+#: Short, FIXED technique labels for the phone. These are classifications from a closed set, never
+#: attacker-written text, so they carry nothing §17 forbids -- and `notify.assert_safe` still checks
+#: the finished message. Deliberately plain words: no slashes, paths or payload shapes that a
+#: forbidden-pattern would (rightly) stop. Anything unmapped falls back to "activity".
+PING_TECHNIQUE_LABELS = {
+    "sql-injection": "SQL injection",
+    "xss": "XSS",
+    "path-traversal": "path traversal",
+    "command-injection": "command injection",
+    "prompt-injection": "prompt injection",
+    "scanner": "scanner activity",
+    "session-fixation": "session fixation",
+    "crs": "WAF rule hit",
+    "honeytoken": "honeytoken",
+    "other": "activity",
+}
+
+
+def ping_technique_label(slug: str | None) -> str:
+    return PING_TECHNIQUE_LABELS.get(str(slug or ""), "activity")
 
 
 def reason_for(case: dict[str, Any], *, verdict: str | None = None) -> str | None:
@@ -57,6 +81,8 @@ def reason_for(case: dict[str, Any], *, verdict: str | None = None) -> str | Non
         return "honeytoken"
     if str(case.get("severity")) == "Critical":
         return "critical"
+    if str(case.get("severity")) == "High":
+        return "high"
     if str(case.get("evidence_state")) in SUCCEEDED_STATES:
         return "likely_succeeded"
     return None
@@ -104,11 +130,23 @@ def ping_for_case(
     if already_pinged(conn, case_id):
         return {"pinged": False, "reason": reason, "why": "§17: one ping per case, already sent"}
 
+    # A little SAFE context for the phone (Boleka, 2026-12-12): the technique (a fixed label, not
+    # attacker text) and the alert count (a number). Enough to triage "SQLi, 12 alerts" without
+    # opening the dashboard; still no IP, URL, payload or log text -- those stay local (§17), and
+    # `notify.assert_safe` re-checks the finished message.
+    alert_count = case.get("alert_count")
+    try:
+        alert_count = int(alert_count) if alert_count is not None else None
+    except (TypeError, ValueError):
+        alert_count = None
+
     send_ping = pinger if pinger is not None else notify.ping
     sent = send_ping(
         case_id,
         reason=reason,
         severity=str(case.get("severity") or "unknown"),
+        technique=ping_technique_label(case.get("technique")),
+        alert_count=alert_count,
         ledger=ledger,
         at=at,
     )

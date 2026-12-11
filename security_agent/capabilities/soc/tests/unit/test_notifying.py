@@ -68,8 +68,10 @@ class Spy:
         self.calls: list[dict] = []
         self.sent = sent
 
-    def __call__(self, case_id, *, reason, severity, ledger=None, at=None):
-        self.calls.append({"case_id": case_id, "reason": reason, "severity": severity})
+    def __call__(self, case_id, *, reason, severity, technique=None, alert_count=None,
+                 ledger=None, at=None):
+        self.calls.append({"case_id": case_id, "reason": reason, "severity": severity,
+                           "technique": technique, "alert_count": alert_count})
         return self.sent
 
 
@@ -89,6 +91,51 @@ def test_a_critical_case_pings() -> None:
     assert N.reason_for(_case(severity="Critical")) == "critical"
 
 
+def test_a_high_case_pings(tmp_path) -> None:
+    """Boleka's 2026-12-12 amendment: High-severity cases ping too, not only Critical."""
+    assert N.reason_for(_case(severity="High")) == "high"
+    assert "high" in N.TRIGGERS
+
+
+def test_critical_still_wins_over_high() -> None:
+    """High is checked AFTER Critical, so a Critical case still reads 'critical', not 'high'."""
+    assert N.reason_for(_case(severity="Critical")) == "critical"
+
+
+def test_a_medium_case_still_does_not_ping() -> None:
+    """The floor stays at High: Medium/Low/Info do not ping (unless the evidence says it succeeded)."""
+    assert N.reason_for(_case(severity="Medium")) is None
+    assert N.reason_for(_case(severity="Low")) is None
+
+
+def test_the_ping_carries_a_safe_technique_label_and_count(tmp_path) -> None:
+    """The enrichment Boleka asked for: a FIXED technique label and the alert count reach the
+    pinger, so a ping reads 'SQL injection, N alerts' -- but still no IP/URL/payload (§17)."""
+    conn, ledger = _lab(tmp_path)
+    case = _case(severity="High", technique="sql-injection", alert_count=12)
+    _insert_case(conn, case)
+    spy = Spy()
+    N.ping_for_case(conn, case=case, verdict=None, ledger=ledger, at=NOW, pinger=spy)
+    assert spy.calls[0]["technique"] == "SQL injection"
+    assert spy.calls[0]["alert_count"] == 12
+
+    # And the real rendered message carries them while staying safe.
+    from security_agent.core.notify import Ping, assert_safe
+    text = Ping(reason="high", case_id=3, severity="High",
+                technique="SQL injection", alert_count=12).render()
+    assert "A High case opened" in text and "SQL injection" in text and "12 alerts" in text
+    assert_safe(text)  # must not trip §17's forbidden patterns
+
+
+def test_every_ping_technique_label_is_safe() -> None:
+    """None of the fixed labels may trip a §17 forbidden-pattern (no slashes, paths, payloads)."""
+    from security_agent.core.notify import Ping, assert_safe
+    for slug in N.PING_TECHNIQUE_LABELS:
+        label = N.ping_technique_label(slug)
+        assert_safe(Ping(reason="high", case_id=1, severity="High",
+                         technique=label, alert_count=3).render())
+
+
 def test_a_likely_successful_attack_pings() -> None:
     """§17's third trigger: "an attack LIKELY SUCCEEDED (success corroborated or verified)"."""
     for state in ("corroborated", "verified"):
@@ -96,7 +143,9 @@ def test_a_likely_successful_attack_pings() -> None:
 
 
 def test_an_ordinary_case_does_not_ping() -> None:
-    assert N.reason_for(_case()) is None
+    """"Ordinary" now means below High: since Boleka's amendment, High and above ping, so an
+    ordinary case is Medium or lower with no succeeded-evidence."""
+    assert N.reason_for(_case(severity="Medium")) is None
 
 
 def test_a_dismissed_case_does_not_ping_whatever_its_severity() -> None:

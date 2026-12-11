@@ -60,8 +60,9 @@ _FORBIDDEN = (
      "a user agent"),
 )
 
-#: §17's instant-ping reasons, each once per case.
-PING_REASONS = ("honeytoken", "critical", "likely_succeeded", "handoff_reproduced")
+#: §17's instant-ping reasons, each once per case. `high` is Boleka's 2026-12-12 amendment (he
+#: asked for High-severity cases to ping, not only Critical); the SOC layer decides when it applies.
+PING_REASONS = ("honeytoken", "critical", "high", "likely_succeeded", "handoff_reproduced")
 
 
 class UnsafeNotification(RuntimeError):
@@ -96,11 +97,19 @@ def assert_safe(text: str) -> None:
 
 @dataclass(frozen=True)
 class Ping:
-    """One instant ping. Counts and a reason, never a detail."""
+    """One instant ping. Counts, a reason, and a little FIXED context -- never a detail.
+
+    ``technique`` and ``alert_count`` are the 2026-12-12 enrichment: a classification label from a
+    closed set (not attacker text) and a number. They make a ping triageable on the lock screen
+    ("SQL injection, 12 alerts") while carrying nothing §17 forbids. ``assert_safe`` still runs over
+    the finished text, so even these can never smuggle a payload through.
+    """
 
     reason: str
     case_id: int
     severity: str
+    technique: str | None = None
+    alert_count: int | None = None
 
     def render(self) -> str:
         if self.reason not in PING_REASONS:
@@ -108,12 +117,21 @@ class Ping:
         what = {
             "honeytoken": "A honeytoken was touched",
             "critical": "A Critical case opened",
+            "high": "A High case opened",
             "likely_succeeded": "An attack likely succeeded",
             "handoff_reproduced": "A hand-off reproduced a vulnerability",
         }[self.reason]
         # The case id is a small integer, not an identifier that leaks anything, and it is the one
         # thing that makes the dashboard reachable: "open case 41".
-        return f"{what}. Case {self.case_id} ({self.severity}). Details on the dashboard."
+        context = ""
+        if self.technique:
+            context = f" {self.technique}"
+            if self.alert_count is not None:
+                context += f", {self.alert_count} alert" + ("s" if self.alert_count != 1 else "")
+            context += "."
+        elif self.alert_count is not None:
+            context = f" {self.alert_count} alert" + ("s" if self.alert_count != 1 else "") + "."
+        return f"{what}. Case {self.case_id} ({self.severity}).{context} Details on the dashboard."
 
 
 @dataclass(frozen=True)
@@ -181,9 +199,16 @@ def send(text: str, *, title: str = "ADS-TEK Security Agent", priority: str = "d
         return False
 
 
-def ping(case_id: int, *, reason: str, severity: str, ledger=None, at: str | None = None) -> bool:
-    """§17: one instant ping per case, for the four reasons it lists."""
-    message = Ping(reason=reason, case_id=case_id, severity=severity).render()
+def ping(case_id: int, *, reason: str, severity: str, technique: str | None = None,
+         alert_count: int | None = None, ledger=None, at: str | None = None) -> bool:
+    """§17: one instant ping per case, for the reasons it lists.
+
+    `technique`/`alert_count` are optional SAFE context (a fixed label and a number). A High case
+    pings at "default" priority, below honeytoken/Critical, so the phone still ranks them."""
+    message = Ping(
+        reason=reason, case_id=case_id, severity=severity,
+        technique=technique, alert_count=alert_count,
+    ).render()
     sent = send(message, priority="high" if reason in ("honeytoken", "critical") else "default")
     if ledger is not None:
         from security_agent.core.ledger import ResultKind
