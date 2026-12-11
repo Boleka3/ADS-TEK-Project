@@ -117,6 +117,44 @@ def test_a_different_destination_is_a_different_case() -> None:
     assert conn.execute("SELECT count(*) FROM cases").fetchone()[0] == 2
 
 
+def test_a_different_technique_is_a_different_case() -> None:
+    """Boleka's §12 amendment (2026-12-10): the key includes the technique, so SQLi and a scanner
+    from the same address within the window are SEPARATE cases — not one case holding both. This is
+    what stops a whole pentest scan from one IP collapsing into a single 500-alert case."""
+    conn, events, builder = _lab()
+    _alert(conn, events, at="2026-12-02T12:00:00.000000Z",
+           rule_id="rule-sqli", title="SQL injection strings in the URI")
+    _alert(conn, events, at="2026-12-02T12:01:00.000000Z",
+           rule_id="rule-scanner", title="Scanner user agent seen")
+    _build(conn, builder, "2026-12-02T12:02:00.000000Z")
+    assert conn.execute("SELECT count(*) FROM cases").fetchone()[0] == 2
+    techniques = {
+        r["technique"] for r in conn.execute("SELECT technique FROM cases").fetchall()
+    }
+    assert techniques == {"sql-injection", "scanner"}
+
+
+def test_same_technique_from_one_source_still_joins_one_case() -> None:
+    conn, events, builder = _lab()
+    _alert(conn, events, at="2026-12-02T12:00:00.000000Z", title="SQL injection strings in the URI")
+    _alert(conn, events, at="2026-12-02T12:05:00.000000Z", title="SQL injection boolean tautology")
+    _build(conn, builder, "2026-12-02T12:06:00.000000Z")
+    assert conn.execute("SELECT count(*) FROM cases").fetchone()[0] == 1
+
+
+def test_technique_of_maps_titles_and_crs_ids() -> None:
+    from security_agent.capabilities.soc.cases.builder import technique_of
+
+    assert technique_of("rule-sqli", "SQL injection in the URI") == "sql-injection"
+    assert technique_of("rule-xss", "Reflected XSS in query") == "xss"
+    assert technique_of("r", "Path traversal to /etc/passwd") == "path-traversal"
+    assert technique_of("r", "Command injection via shell metacharacters") == "command-injection"
+    assert technique_of("r", "Honeytoken touched") == "honeytoken"
+    assert technique_of("942100", "CRS anomaly") == "sql-injection"   # CRS SQLi range
+    assert technique_of("930100", "CRS anomaly") == "path-traversal"  # CRS LFI range
+    assert technique_of("", "Something unrecognised") == "other"
+
+
 def test_a_gap_longer_than_the_window_opens_a_new_case_linked_to_the_quiet_one() -> None:
     """§12: no new alert for 30 minutes and the case goes quiet; a later alert opens a NEW case,
     linked to it. Linking keeps the history visible without pretending one case ran for hours."""

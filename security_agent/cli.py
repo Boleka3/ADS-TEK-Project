@@ -892,11 +892,33 @@ def _cmd_loop(args: argparse.Namespace) -> int:
 
         with store.transaction(conn):
             cases = builder.build(now=_utc_now())
+
+        # §17 real-time: a honeytoken touch and a Critical case are known the INSTANT the case
+        # opens — `reason_for` decides them from the case's own fields, no model needed. They used
+        # to be pinged only inside triage, which is model-paced and handles 3 cases a pass, so under
+        # a flood a Critical ping arrived minutes late or never. Ping them here, as cases open. The
+        # once-per-case dedup lives in `ping_for_case` (it asks the ledger), so when triage later
+        # reaches the case it will not ping a second time. `likely_succeeded` still waits for triage
+        # because only the model's verdict can set that evidence state.
+        from security_agent.capabilities.soc.notifying import ping_for_case
+
+        pinged = 0
+        for case_id in sorted(getattr(cases, "touched", set())):
+            case = builder.case(case_id)
+            if case is None:
+                continue
+            if ping_for_case(
+                conn, case=case, verdict=None, ledger=ledger, at=_utc_now()
+            ).get("pinged"):
+                pinged += 1
+
         opened = len(getattr(cases, "opened", []) or [])
         joined = len(getattr(cases, "joined", []) or [])
         out = f"{new_alerts} new alert(s), {opened} case(s) opened"
         if joined:
             out += f", {joined} joined"
+        if pinged:
+            out += f", {pinged} ntfy alert(s) sent"
         if batches > 1:
             out += f" (drained {batches} batch(es) of backlog)"
         if outcome.baseline_gaps:

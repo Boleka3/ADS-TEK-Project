@@ -11,12 +11,15 @@ notifications off").
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
 from security_agent.capabilities.soc import notifying as N
 from security_agent.capabilities.soc.cases.builder import CaseBuilder
 from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
-from security_agent.capabilities.soc.event_store import EventStore
+from security_agent.capabilities.soc.event_store import Event, EventStore
 from security_agent.core import store
 from security_agent.core.ledger import Ledger, ResultKind
 from security_agent.core.notify import PING_REASONS, UnsafeNotification, assert_safe
@@ -151,6 +154,75 @@ def test_the_ping_is_keyed_on_the_ledgers_case_column(tmp_path) -> None:
     ledger.append(actor="core/notify", action="ntfy_ping", input="case 3 (honeytoken)",
                   case="3", result="sent", result_kind=ResultKind.OK, at=NOW)
     assert N.already_pinged(conn, 3) is True
+
+
+# --- §17 real-time: the ping fires as the case OPENS, not only in model-paced triage ------------
+
+
+def _alert(conn, events: EventStore, *, at: str, ip: str, rule_id: str, title: str,
+           severity: str) -> None:
+    """One real alert+event, so `builder.build` opens a real case we can ping (not a hand-inserted
+    row). Mirrors the proven helper in test_case_builder."""
+    raw = json.dumps({"at": at, "ip": ip})
+    rid = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    events.insert(Event.model_validate({
+        "@timestamp": at, "event.original_time": at, "event.dataset": "nginx.access",
+        "http.request.id": rid, "source.ip": ip, "destination.domain": "staging",
+        "url.path": "/search", "raw.line": raw,
+        "raw.sha256": hashlib.sha256(raw.encode()).hexdigest(), "raw.masked": False,
+        "ingest.source": "t", "ingest.offset": 1, "ingest.time": at,
+    }))
+    event_id = conn.execute("SELECT id FROM events WHERE request_id = ?", (rid,)).fetchone()["id"]
+    conn.execute(
+        "INSERT INTO alerts (event_id, request_id, source_ip, rule_id, rule_title, rule_version, "
+        "rule_sha256, severity, source, detected_at, run_id) "
+        "VALUES (?, ?, ?, ?, ?, 'v1', 'x', ?, 'sigma', ?, 1)",
+        (event_id, rid, ip, rule_id, title, severity, at),
+    )
+    conn.commit()
+
+
+def test_a_critical_case_pings_the_instant_it_opens(tmp_path) -> None:
+    """The fix §17 needed: a Critical case used to ping only inside triage (model-paced, 3 cases a
+    pass), so under a flood a Critical ping arrived minutes late or never. detect_once now pings as
+    the case OPENS. This exercises the REAL builder, so it also proves a freshly opened case already
+    carries its Critical severity (open-then-attach) by the time we read it — the gap the advisor
+    flagged."""
+    conn, ledger = _lab(tmp_path)
+    events = EventStore(conn)
+    _alert(conn, events, at=NOW, ip="203.0.113.5", rule_id="rule-sqli",
+           title="SQL injection strings in the URI", severity="Critical")
+
+    builder = CaseBuilder(conn)
+    with store.transaction(conn):
+        cases = builder.build(now=NOW)
+    assert cases.touched, "the Critical alert must open a case"
+
+    spy = Spy()
+    pinged = 0
+    for case_id in sorted(cases.touched):
+        case = builder.case(case_id)
+        assert case["severity"] == "Critical", "severity must be set at open, before any triage"
+        if N.ping_for_case(conn, case=case, verdict=None, ledger=ledger, at=NOW,
+                           pinger=spy).get("pinged"):
+            pinged += 1
+            # Stand in for the ledger row `notify.ping` writes (the spy does not touch the ledger).
+            ledger.append(actor="core/notify", action="ntfy_ping", input=f"case {case_id}",
+                          case=str(case_id), result="sent", result_kind=ResultKind.OK, at=NOW)
+
+    assert pinged == 1, "one Critical case opened → exactly one ping"
+    assert spy.calls[0]["reason"] == "critical"
+
+    # A SECOND pass (re-ingest, re-build) must not ping again: the dedup is the ledger.
+    with store.transaction(conn):
+        builder.build(now=NOW)
+    again = 0
+    for case_id in sorted(cases.touched):
+        if N.ping_for_case(conn, case=builder.case(case_id), verdict=None, ledger=ledger, at=NOW,
+                           pinger=spy).get("pinged"):
+            again += 1
+    assert again == 0, "§17: one ping per case, even across passes"
+    assert len(spy.calls) == 1
 
 
 def test_an_unreadable_ledger_suppresses_the_ping(tmp_path) -> None:

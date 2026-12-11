@@ -1453,3 +1453,165 @@ def test_the_live_feed_escapes_attacker_text(lab) -> None:
 def test_the_live_feed_needs_a_session(lab) -> None:
     client, _db, _tmp = lab
     assert client.get("/feed", follow_redirects=False).status_code == 303
+
+
+# --- the dashboard rework (2026-12-11): status bar, technique/age queue, filters, -----------------
+# --- the agent verdict panel, linked cases, and front-and-centre decision buttons. ----------------
+
+
+def _add_case(db, case_id: int, *, technique: str = "other", severity: str = "High",
+              status: str = "needs_human", source_ip: str = "198.51.100.9",
+              is_honeytoken: int = 0, alert_count: int = 4) -> None:
+    """Insert one open case straight into the store, so a test can set its technique/severity."""
+    conn = store.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO cases (case_id, source_ip, destination, technique, opened_at, "
+            "last_alert_at, status, evidence_state, severity, priority, alert_count, "
+            "is_honeytoken) VALUES (?, ?, 'staging', ?, ?, ?, ?, 'observed', ?, 3, ?, ?)",
+            (case_id, source_ip, technique, NOW, NOW, status, severity, alert_count,
+             is_honeytoken),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _add_verdict(db, case_id: int, *, verdict: str = "likely_malicious",
+                 reason: str = "sqlmap fingerprint in the query string",
+                 evidence_state: str = "corroborated", searches_run: int = 3,
+                 searches_empty: int = 1, recommendations=None) -> None:
+    """Write a `verdict` ledger row the detail page reads. Inserted directly (dummy hashes): the UI
+    only ever SELECTs at/result/details, never re-verifies the chain here."""
+    recommendations = recommendations if recommendations is not None else [
+        "Keep watching 198.51.100.9", "Confirm the WAF blocked the payload"
+    ]
+    details = json.dumps({
+        "verdict": verdict,
+        "evidence_state": evidence_state,
+        "searches_run": searches_run,
+        "searches_empty": searches_empty,
+        "recommended_actions": recommendations,
+    })
+    conn = store.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO ledger (at, case_id, actor, action, input, result, result_kind, "
+            "details, prev_hash, hash) VALUES (?, ?, 'triage', 'verdict', '{}', ?, 'ok', ?, "
+            "'prev', ?)",
+            (NOW, str(case_id), f"{verdict}: {reason}", details, f"hash-{case_id}"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_the_status_bar_reports_live_counts(lab) -> None:
+    """§16 rework: the queue opens with a strip of counts, not just a table."""
+    client, db, _tmp = lab  # fixture already holds case 1 (open, High)
+    _add_case(db, 2, severity="Critical")
+    _add_case(db, 3, is_honeytoken=1)
+    page, _ = _sign_in(client)
+    assert 'class="statbar"' in page.text
+    for label in ("open cases", "Critical open", "honeytokens", "waiting for you",
+                  "alerts stored", "ntfy", "last ingest"):
+        assert label in page.text, f"status bar is missing the {label!r} tile"
+
+
+def test_the_queue_has_technique_and_age_columns(lab) -> None:
+    client, db, _tmp = lab
+    _add_case(db, 2, technique="sql-injection")
+    page, _ = _sign_in(client)
+    assert "<th>technique</th>" in page.text
+    assert "<th>age</th>" in page.text
+    assert "SQL injection" in page.text, "the technique label must render, not the raw slug"
+
+
+def test_the_queue_filters_by_technique(lab) -> None:
+    client, db, _tmp = lab
+    _add_case(db, 2, technique="sql-injection", source_ip="203.0.113.7")
+    _add_case(db, 3, technique="xss", source_ip="203.0.113.8")
+    _sign_in(client)
+    only_sqli = client.get("/?technique=sql-injection").text
+    assert "203.0.113.7" in only_sqli
+    assert "203.0.113.8" not in only_sqli, "the XSS case must be filtered out"
+    assert "SQL injection" in only_sqli
+
+
+def test_an_unknown_technique_filter_is_ignored_not_injected(lab) -> None:
+    """A bogus ?technique= must neither reach SQL nor hide every case — it just means no filter."""
+    client, db, _tmp = lab
+    _add_case(db, 2, technique="sql-injection", source_ip="203.0.113.7")
+    _sign_in(client)
+    page = client.get("/?technique=' OR 1=1 --")
+    assert page.status_code == 200
+    assert "203.0.113.7" in page.text, "an invalid filter must fall back to showing all cases"
+
+
+def test_the_filter_bar_only_offers_techniques_with_open_cases(lab) -> None:
+    client, db, _tmp = lab  # case 1 is 'other'
+    _add_case(db, 2, technique="sql-injection")
+    page, _ = _sign_in(client)
+    assert "SQL injection (1)" in page.text
+    assert "Command injection" not in page.text, "a technique with no open case must not be offered"
+
+
+def test_the_case_page_shows_the_agent_verdict_and_recommendations(lab) -> None:
+    client, db, _tmp = lab
+    _add_verdict(db, 1)
+    _sign_in(client)
+    page = client.get("/case/1").text
+    assert "Agent verdict" in page
+    assert "likely_malicious" in page
+    assert "corroborated" in page
+    assert "3 run" in page and "1 returned nothing" in page
+    assert "Recommended actions" in page
+    assert "Confirm the WAF blocked the payload" in page
+
+
+def test_a_verdict_reason_is_escaped_and_labelled_attacker_text(lab) -> None:
+    """The model's 'why' is ABOUT attacker input, so it must be inert and marked, like §18 answers."""
+    client, db, _tmp = lab
+    _add_verdict(db, 1, reason="<img src=x onerror=alert(1)> looks crafted")
+    _sign_in(client)
+    page = client.get("/case/1").text
+    assert "<img src=x onerror=alert(1)>" not in page
+    assert "&lt;img" in page
+    assert 'class="attacker"' in page
+
+
+def test_an_untriaged_case_says_the_verdict_is_pending(lab) -> None:
+    client, _db, _tmp = lab  # fixture case 1 has no verdict row
+    _sign_in(client)
+    page = client.get("/case/1").text
+    assert "Agent verdict" in page
+    assert "Not triaged yet" in page
+
+
+def test_the_case_page_links_related_cases(lab) -> None:
+    client, db, _tmp = lab
+    _add_case(db, 2, technique="sql-injection")
+    conn = store.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO case_links (from_case, to_case, reason, linked_at) VALUES "
+            "(1, 2, 'same_source_honeytoken', ?)",
+            (NOW,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _sign_in(client)
+    page = client.get("/case/1").text
+    assert 'href="/case/2"' in page, "a linked case must be one click away"
+
+
+def test_the_case_page_has_a_button_per_decision(lab) -> None:
+    """compact=False: each action is its own front-and-centre button, not a dropdown."""
+    client, _db, _tmp = lab
+    _sign_in(client)
+    page = client.get("/case/1").text
+    for action in ACTIONS:
+        assert f'name="action" value="{action}"' in page, f"{action} needs its own button"
+    assert 'class="actions"' in page
+    assert "Benign evidence" in page, "dismiss still needs its evidence input (§16)"

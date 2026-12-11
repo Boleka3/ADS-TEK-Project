@@ -316,20 +316,21 @@ def test_a_summary_rule_proposes_nothing() -> None:
 
 def test_the_crs_family_wording_is_understood() -> None:
     """A CRS alert's title says "local file inclusion", not "traversal". Without the mapping,
-    thirteen CRS rules each produced a generic "review the detection X" line."""
+    thirteen CRS rules each produced a generic "review the detection X" line.
+
+    Since 2026-12-10 the case key includes the technique, so an LFI alert and an RCE alert from the
+    same address are SEPARATE cases (path-traversal vs command-injection). This renders every case
+    and checks that each family's wording is produced across them."""
     conn, builder = _lab()
-    case_id = _case_with(
-        conn,
-        builder,
-        [
-            ("CRS 930100: local file inclusion", "High"),
-            ("CRS 932160: remote command execution", "Critical"),
-        ],
+    _case_with(conn, builder, [("CRS 930100: local file inclusion", "High")])
+    _case_with(conn, builder, [("CRS 932160: remote command execution", "Critical")])
+    blob = "\n".join(
+        remediation_report(conn, row["case_id"]).render()
+        for row in conn.execute("SELECT case_id FROM cases ORDER BY case_id").fetchall()
     )
-    text = remediation_report(conn, case_id).render()
-    assert "allow-list, not a path join" in text
-    assert "reaches a shell" in text
-    assert "decide whether it needs an application change" not in text
+    assert "allow-list, not a path join" in blob
+    assert "reaches a shell" in blob
+    assert "decide whether it needs an application change" not in blob
 
 
 def test_the_summary_explains_what_needs_human_means() -> None:

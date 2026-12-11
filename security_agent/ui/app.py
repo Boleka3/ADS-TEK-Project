@@ -23,6 +23,7 @@ And two rules about what the page may do:
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -73,6 +74,42 @@ QUEUE_ORDERS = {
 #: nothing a visitor types reaches SQL. "severity" is §16's triage order (honeytokens and Critical
 #: first); "time" is most-recently-active first, for watching an attack unfold.
 QUEUE_ORDER_LABELS = {"priority": "severity", "recent": "time"}
+
+#: Human-readable names for the case technique (the third part of the case key, §12 amendment
+#: 2026-12-10). Only presentation; the stored value is the slug. An unknown slug is shown as-is.
+TECHNIQUE_LABELS = {
+    "sql-injection": "SQL injection",
+    "xss": "XSS",
+    "path-traversal": "Path traversal",
+    "command-injection": "Command injection",
+    "prompt-injection": "Prompt injection",
+    "scanner": "Scanner",
+    "session-fixation": "Session fixation",
+    "crs": "WAF / CRS",
+    "honeytoken": "Honeytoken",
+    "other": "Other",
+}
+
+
+def _technique_label(slug: str | None) -> str:
+    return TECHNIQUE_LABELS.get(str(slug or ""), str(slug or "—"))
+
+
+def _age(from_ts: str | None, now: str) -> str:
+    """A short 'how long ago' for the queue: 3m, 2h, 4d. Robust to odd timestamps."""
+    try:
+        a = datetime.strptime(str(from_ts)[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
+        b = datetime.strptime(str(now)[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return "—"
+    secs = max(0, int((b - a).total_seconds()))
+    if secs < 90:
+        return f"{secs}s"
+    if secs < 5400:
+        return f"{secs // 60}m"
+    if secs < 172800:
+        return f"{secs // 3600}h"
+    return f"{secs // 86400}d"
 
 #: The report picker's options, imported from the builder so the page cannot offer a window or a
 #: tier that `period.build` would refuse. ONE list: a page offering "last fortnight" while the
@@ -626,14 +663,37 @@ def build_app(
             active_order = DEFAULT_QUEUE_ORDER
         request_order_clause = QUEUE_ORDERS[active_order]
 
+        # Filters: technique and severity, each chosen from a fixed allow-list and bound as a
+        # parameter — never interpolated from raw input. An unknown value means "no filter".
+        from security_agent.capabilities.soc.cases.builder import TECHNIQUES
+        from security_agent.core.scoring import SEVERITIES
+
+        want_technique = request.query_params.get("technique")
+        if want_technique not in TECHNIQUES:
+            want_technique = None
+        want_severity = request.query_params.get("severity")
+        if want_severity not in SEVERITIES:
+            want_severity = None
+
         conn = conn_factory()
         try:
             overdue = {c["case_id"] for c in overdue_cases(conn, now=clock())}
+            where = ["status != 'closed'"]
+            params: list[object] = []
+            if want_technique:
+                where.append("technique = ?")
+                params.append(want_technique)
+            if want_severity:
+                where.append("severity = ?")
+                params.append(want_severity)
             rows = conn.execute(
-                f"SELECT * FROM cases WHERE status != 'closed' ORDER BY {request_order_clause} "
-                "LIMIT 100"
+                f"SELECT * FROM cases WHERE {' AND '.join(where)} "
+                f"ORDER BY {request_order_clause} LIMIT 100",
+                params,
             ).fetchall()
+            now = clock()
             body = [
+                _status_bar(conn, now, display_tz),
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
                 '<a class="nav" href="/feed">Live feed →</a> '
                 '<a class="nav" href="/report">Generate a report →</a> '
@@ -641,11 +701,12 @@ def build_app(
                 f'<small class="meta" style="margin-left:.6rem">· live — this page reloads '
                 f'every {QUEUE_REFRESH_SECONDS}s</small></p>',
                 _sort_toggle(active_order),
-                _queue_table(conn, rows, overdue, session, display_tz),
+                _filter_bar(conn, want_technique, want_severity, active_order),
+                _queue_table(conn, rows, overdue, session, display_tz, now=now),
             ]
             if overdue:
                 body.insert(
-                    0,
+                    1,
                     f'<p class="warn">{len(overdue)} case(s) have been waiting over '
                     f"{REMINDER_AFTER_HOURS} h. Silence never closes a case.</p>",
                 )
@@ -1116,10 +1177,15 @@ def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | No
         )
     else:
         attack_row = ""
+    keys = case.keys() if hasattr(case, "keys") else []
+    technique = case["technique"] if "technique" in keys else "other"
     header = (
         '<p><a class="nav" href="/">← review queue</a></p>'
-        f"<h2>Case {esc(case['case_id'])} — {esc(case['severity'])}{honeytoken}</h2>"
+        f"<h2>Case {esc(case['case_id'])} — {esc(_technique_label(technique))} — "
+        f"{esc(case['severity'])}{honeytoken}</h2>"
         '<table class="kv">'
+        f"<tr><th>technique</th><td>{esc(_technique_label(technique))} "
+        f"<small class='meta'>({esc(technique)})</small></td></tr>"
         f"<tr><th>status</th><td>{esc(case['status'])} ({esc(case['evidence_state'])})</td></tr>"
         f"<tr><th>source</th><td>{attacker_controlled(case['source_ip'])}</td></tr>"
         f"<tr><th>destination</th><td>{attacker_controlled(case['destination'])}</td></tr>"
@@ -1214,11 +1280,99 @@ def _case_detail(conn, case_id: int, session: Session, tz: ZoneInfo) -> str | No
         trail_html = ("<h3>Journey</h3><p>No ledger entries reference this case yet "
                       "(it may be waiting for triage).</p>")
 
+    verdict_html = _verdict_section(conn, case_id, tz)
+    links_html = _links_section(conn, case_id)
+
     actions = (
         "<h3>Record a decision</h3>"
-        + _action_form(case["case_id"], session)
+        + _action_form(case["case_id"], session, compact=False)
     )
-    return header + rules_html + events_html + trail_html + actions
+    return (header + verdict_html + links_html + rules_html + events_html
+            + trail_html + actions)
+
+
+def _verdict_section(conn, case_id: int, tz: ZoneInfo) -> str:
+    """The agent's own conclusion, read out of the latest `verdict` ledger row for this case and
+    shown as a readable panel — the verdict, why, what it recommends, how well the evidence is
+    known, and how hard it looked — instead of leaving it as one cryptic line in the Journey.
+
+    The reason and recommendations are model-written text ABOUT attacker input, so they go through
+    `attacker_controlled` (escaped and labelled), exactly like every other stored string here."""
+    row = conn.execute(
+        "SELECT at, result, details FROM ledger WHERE case_id = ? AND action = 'verdict' "
+        "ORDER BY seq DESC LIMIT 1",
+        (str(case_id),),
+    ).fetchone()
+    if row is None:
+        return ("<h3>Agent verdict</h3><p class='meta'>Not triaged yet — this case is still queued "
+                "for the AI. Alerts and evidence below are already stored; the verdict is what is "
+                "pending.</p>")
+    try:
+        details = json.loads(row["details"] or "{}")
+    except (ValueError, TypeError):
+        details = {}
+
+    verdict = str(details.get("verdict") or "—")
+    evidence = str(details.get("evidence_state") or "—")
+    reason = str(row["result"] or "")
+    # `result` is stored as "<verdict>: <reason>"; show the reason part on its own.
+    if ": " in reason:
+        reason = reason.split(": ", 1)[1]
+    searches = details.get("searches_run")
+    empties = details.get("searches_empty")
+    recs = details.get("recommended_actions") or []
+
+    parts = [
+        "<h3>Agent verdict</h3>",
+        '<table class="kv">',
+        f"<tr><th>verdict</th><td><b>{esc(verdict)}</b> "
+        f"<small class='meta'>decided {esc(_local_time(row['at'], tz))}</small></td></tr>",
+        f"<tr><th>evidence</th><td>{esc(evidence)}</td></tr>",
+    ]
+    if searches is not None:
+        parts.append(
+            f"<tr><th>searches</th><td>{esc(searches)} run"
+            + (f", {esc(empties)} returned nothing" if empties is not None else "")
+            + "</td></tr>"
+        )
+    parts.append(f"<tr><th>why</th><td>{attacker_controlled(reason)}</td></tr>")
+    parts.append("</table>")
+
+    if recs:
+        parts.append("<h4>Recommended actions <small class='meta'>(recommend-only — the agent "
+                     "never acts)</small></h4><ul>")
+        for rec in recs:
+            parts.append(f"<li>{attacker_controlled(str(rec))}</li>")
+        parts.append("</ul>")
+    return "".join(parts)
+
+
+def _links_section(conn, case_id: int) -> str:
+    """Cases linked to this one — a honeytoken from the same address, a scan→exploit kill chain, or
+    the quiet predecessor a 30-minute gap split off. Linking never merges, so this is how the whole
+    story stays one click away without pretending separate cases were one."""
+    try:
+        rows = conn.execute(
+            "SELECT to_case AS other, reason FROM case_links WHERE from_case = ? "
+            "UNION SELECT from_case AS other, reason FROM case_links WHERE to_case = ? "
+            "ORDER BY other",
+            (case_id, case_id),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    if not rows:
+        return ""
+    label = {
+        "quiet_predecessor": "earlier activity (same key, after a quiet gap)",
+        "same_source_honeytoken": "honeytoken from the same address",
+        "kill_chain": "part of the same kill chain",
+    }
+    items = "".join(
+        f'<li><a class="nav" href="/case/{int(r["other"])}">Case {esc(r["other"])}</a> — '
+        f'{esc(label.get(r["reason"], r["reason"]))}</li>'
+        for r in rows
+    )
+    return f"<h3>Linked cases</h3><ul>{items}</ul>"
 
 
 def _live_feed(conn, tz: ZoneInfo) -> str:
@@ -1303,20 +1457,26 @@ def _sort_toggle(active_order: str) -> str:
     )
 
 
-def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo) -> str:
+def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo, *, now: str = "") -> str:
     if not rows:
-        return "<p>No open cases. That is a statement about this queue, not about the network.</p>"
+        return ("<p>No open cases match this view. That is a statement about this queue, "
+                "not about the network.</p>")
     out = [
-        "<table><tr><th>case</th><th>severity</th><th>status</th><th>evidence</th>"
-        "<th>source</th><th>alerts</th><th>last alert</th><th>actions</th></tr>"
+        "<table><tr><th>case</th><th>technique</th><th>severity</th><th>status</th>"
+        "<th>evidence</th><th>source</th><th>alerts</th><th>age</th><th>last alert</th>"
+        "<th>actions</th></tr>"
     ]
     for row in rows:
         late = ' class="late"' if row["case_id"] in overdue else ""
+        keys = row.keys() if hasattr(row, "keys") else []
+        technique = row["technique"] if "technique" in keys else "other"
+        honey = " 🍯" if row["is_honeytoken"] else ""
         # The case id links to its full journey (GET /case/<id>): the alerts, the events behind
         # them and the triage trail that the queue row only summarises.
         out.append(
             f'<tr{late}><td><a class="nav" href="/case/{int(row["case_id"])}">'
             f'{esc(row["case_id"])}</a></td>'
+            f"<td>{esc(_technique_label(technique))}{honey}</td>"
             f"<td>{esc(row['severity'])}</td>"
             f"<td>{esc(row['status'])}</td>"
             f"<td>{esc(row['evidence_state'])}</td>"
@@ -1325,11 +1485,128 @@ def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo) -> str:
             f"<td>{esc(row['alert_count'])}"
             + (f" (+{esc(row['suppressed_overflow'])} capped)" if row["suppressed_overflow"] else "")
             + "</td>"
+            f"<td>{esc(_age(row['last_alert_at'], now)) if now else ''}</td>"
             f"<td>{esc(_local_time(row['last_alert_at'], tz))}</td>"
             f"<td>{_action_form(row['case_id'], session)}</td></tr>"
         )
     out.append("</table>")
     return "".join(out)
+
+
+def _status_bar(conn, now: str, tz: ZoneInfo) -> str:
+    """A compact live strip at the top of the queue: how much is open, how much waits on a person,
+    whether the phone is wired, and when the pipeline last ran. Every value is a count or a time —
+    no attacker-written text — so it is plain `esc`, not `attacker_controlled`."""
+    def one(sql: str, params: tuple = ()) -> int:
+        try:
+            return int(conn.execute(sql, params).fetchone()[0] or 0)
+        except sqlite3.Error:
+            return 0
+
+    open_cases = one("SELECT count(*) FROM cases WHERE status != 'closed'")
+    backlog = one("SELECT count(*) FROM cases WHERE status = 'new'")
+    waiting = one("SELECT count(*) FROM cases WHERE status IN ('needs_human', 'triaging')")
+    crit = one("SELECT count(*) FROM cases WHERE status != 'closed' AND severity = 'Critical'")
+    honey = one("SELECT count(*) FROM cases WHERE status != 'closed' AND is_honeytoken = 1")
+    alerts = one("SELECT count(*) FROM alerts")
+    try:
+        last_ingest = conn.execute(
+            "SELECT max(at) FROM ledger WHERE action = 'ingest'"
+        ).fetchone()[0]
+    except sqlite3.Error:
+        last_ingest = None
+
+    # ntfy is driven by the LOOP's environment (NTFY_TOPIC), a different process from this
+    # dashboard -- so `notify.enabled()` here would report the dashboard's own env, which is
+    # usually unset, and wrongly say "off" while the loop is pinging. Read the fact the loop
+    # actually writes instead: a `ntfy_ping` ledger row with result_kind 'ok' is a ping that was
+    # sent; 'empty' is a ping the loop WANTED to send but could not (topic unset / unreachable).
+    try:
+        sent_ping = conn.execute(
+            "SELECT max(at) FROM ledger WHERE action = 'ntfy_ping' AND result_kind = 'ok'"
+        ).fetchone()[0]
+        wanted_ping = conn.execute(
+            "SELECT max(at) FROM ledger WHERE action = 'ntfy_ping'"
+        ).fetchone()[0]
+    except sqlite3.Error:
+        sent_ping = wanted_ping = None
+    if sent_ping:
+        ntfy_label, ntfy_value, ntfy_good, ntfy_warn = "last ntfy ping", _local_time(sent_ping, tz), True, False
+    elif wanted_ping:
+        ntfy_label, ntfy_value, ntfy_good, ntfy_warn = "ntfy", "off (wanted)", False, True
+    else:
+        ntfy_label, ntfy_value, ntfy_good, ntfy_warn = "ntfy", "no pings yet", False, False
+
+    def tile(label: str, value: str, *, warn: bool = False, good: bool = False) -> str:
+        cls = " t-warn" if warn else (" t-good" if good else "")
+        return (f'<div class="tile"><div class="tile-v{cls}">{esc(value)}</div>'
+                f'<div class="tile-l">{esc(label)}</div></div>')
+
+    tiles = [
+        tile("open cases", str(open_cases)),
+        tile("Critical open", str(crit), warn=crit > 0),
+        tile("honeytokens", str(honey), warn=honey > 0),
+        tile("AI backlog", str(backlog)),
+        tile("waiting for you", str(waiting), warn=waiting > 0),
+        tile("alerts stored", f"{alerts:,}"),
+        tile(ntfy_label, ntfy_value, good=ntfy_good, warn=ntfy_warn),
+        tile("last ingest", _local_time(last_ingest, tz) if last_ingest else "never",
+             warn=not last_ingest),
+    ]
+    return '<div class="statbar">' + "".join(tiles) + "</div>"
+
+
+def _filter_bar(conn, active_technique: str | None, active_severity: str | None,
+                active_order: str) -> str:
+    """Filter the queue by technique and severity. Plain links (no JavaScript): each carries
+    ?technique= / ?severity= which the route validates against a fixed allow-list before it ever
+    reaches SQL. Only techniques that actually have an open case are offered."""
+    from security_agent.core.scoring import SEVERITIES
+
+    def q(technique: str | None, severity: str | None) -> str:
+        parts = [f"order={esc(active_order)}"]
+        if technique:
+            parts.append(f"technique={esc(technique)}")
+        if severity:
+            parts.append(f"severity={esc(severity)}")
+        return "/?" + "&amp;".join(parts)
+
+    try:
+        present = [
+            (r["technique"], int(r["n"]))
+            for r in conn.execute(
+                "SELECT technique, count(*) AS n FROM cases WHERE status != 'closed' "
+                "GROUP BY technique ORDER BY n DESC"
+            ).fetchall()
+        ]
+    except sqlite3.Error:
+        present = []
+
+    tech_links = [
+        (f'<b class="sort-on">all techniques</b>' if active_technique is None
+         else f'<a class="nav" href="{q(None, active_severity)}">all techniques</a>')
+    ]
+    for slug, n in present:
+        label = f"{_technique_label(slug)} ({n})"
+        if slug == active_technique:
+            tech_links.append(f'<b class="sort-on">{esc(label)}</b>')
+        else:
+            tech_links.append(f'<a class="nav" href="{q(slug, active_severity)}">{esc(label)}</a>')
+
+    sev_links = [
+        (f'<b class="sort-on">any severity</b>' if active_severity is None
+         else f'<a class="nav" href="{q(active_technique, None)}">any severity</a>')
+    ]
+    for sev in SEVERITIES:
+        if sev == active_severity:
+            sev_links.append(f'<b class="sort-on">{esc(sev)}</b>')
+        else:
+            sev_links.append(f'<a class="nav" href="{q(active_technique, sev)}">{esc(sev)}</a>')
+
+    return (
+        '<p class="meta">technique: ' + " · ".join(tech_links) + "</p>"
+        '<p class="meta">severity: ' + " · ".join(sev_links) + "</p>"
+    )
 
 
 def _report_picker(
@@ -1365,15 +1642,61 @@ def _report_picker(
     )
 
 
-def _action_form(case_id: int, session: Session) -> str:
-    options = "".join(f'<option value="{esc(a)}">{esc(a)}</option>' for a in ACTIONS)
+#: Plain-English labels for the decision buttons, and which are reassuring vs weighty, so the
+#: detail page can colour them. The action VALUES are unchanged — only how they are shown.
+ACTION_LABELS = {
+    "approve_recommendation": "Approve recommendation",
+    "approve_pentest_check": "Approve pentest check",
+    "one_more_round": "Ask one more round",
+    "promote_tier2": "Escalate (tier 2)",
+    "decline": "Decline",
+    "dismiss": "Dismiss (benign)",
+}
+
+
+def _action_form(case_id: int, session: Session, *, compact: bool = True) -> str:
+    """Record a decision on a case (§16). POSTs action/reason/evidence to /case/<id>/action.
+
+    compact=True (the queue rows): a dropdown + one button, to stay in a table cell.
+    compact=False (the case page): each action is its own button, front-and-centre, so a decision
+    is one obvious click — plus the reason/evidence inputs §16 requires for some of them."""
+    if compact:
+        options = "".join(
+            f'<option value="{esc(a)}">{esc(ACTION_LABELS.get(a, a))}</option>' for a in ACTIONS
+        )
+        return (
+            f'<form method="post" action="/case/{int(case_id)}/action">'
+            f'<input type="hidden" name="csrf" value="{esc(session.csrf)}">'
+            f'<select name="action">{options}</select>'
+            '<input name="reason" placeholder="reason">'
+            '<input name="evidence" placeholder="evidence (dismiss)">'
+            '<button type="submit">record</button></form>'
+        )
+
+    # Front-and-centre: a button per action (same name="action", so the clicked one is submitted).
+    buttons = []
+    for a in ACTIONS:
+        kind = ("primary" if a.startswith("approve")
+                else "danger" if a in ("dismiss", "decline")
+                else "")
+        buttons.append(
+            f'<button type="submit" name="action" value="{esc(a)}" class="act {kind}">'
+            f"{esc(ACTION_LABELS.get(a, a))}</button>"
+        )
     return (
-        f'<form method="post" action="/case/{int(case_id)}/action">'
+        f'<form method="post" action="/case/{int(case_id)}/action" class="actions">'
         f'<input type="hidden" name="csrf" value="{esc(session.csrf)}">'
-        f"<select name=\"action\">{options}</select>"
-        '<input name="reason" placeholder="reason (required for some)">'
-        '<input name="evidence" placeholder="benign evidence (dismiss only)">'
-        '<button type="submit">record</button></form>'
+        '<div class="act-inputs">'
+        '<label>Reason <input name="reason" placeholder="required to decline / dismiss / escalate">'
+        "</label>"
+        '<label>Benign evidence <input name="evidence" '
+        'placeholder="required to dismiss — what proves it benign"></label>'
+        "</div>"
+        '<div class="act-row">' + "".join(buttons) + "</div>"
+        '<p class="meta">The agent only ever recommends — these buttons are where a person decides. '
+        "Decline, dismiss and escalate need a reason; dismiss also needs the evidence that it is "
+        "benign (§16).</p>"
+        "</form>"
     )
 
 
@@ -1431,6 +1754,23 @@ def _page(title: str, body: str, *, refresh_seconds: int | None = None) -> str:
         "th{color:var(--faint);font-weight:600;font-size:11px;text-transform:uppercase;"
         "letter-spacing:.4px;background:var(--panel2)}tr:last-child td{border-bottom:0}"
         ".late{background:#1a150a}"
+        # status bar: a row of small stat tiles
+        ".statbar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}"
+        ".tile{flex:1 1 auto;min-width:92px;background:var(--panel);border:1px solid var(--line);"
+        "border-radius:10px;padding:8px 12px}"
+        ".tile-v{font-size:19px;font-weight:600;font-family:var(--mono);color:var(--ink)}"
+        ".tile-v.t-warn{color:var(--warn)}.tile-v.t-good{color:var(--good)}"
+        ".tile-l{font-size:11px;color:var(--dim);margin-top:2px}"
+        # decision buttons on the case page
+        ".actions{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}"
+        ".act-inputs{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:10px}"
+        ".act-inputs label{font-size:12px;color:var(--dim);display:flex;flex-direction:column;gap:3px;flex:1 1 240px}"
+        ".act-row{display:flex;flex-wrap:wrap;gap:8px}"
+        ".act{font-family:var(--sans);font-size:13px;padding:.5rem .9rem;border-radius:8px;"
+        "border:1px solid var(--line);background:var(--panel2);color:var(--ink);cursor:pointer}"
+        ".act:hover{border-color:var(--accent)}"
+        ".act.primary{background:#10361f;border-color:var(--good);color:#bdebcf}"
+        ".act.danger{background:#2a1013;border-color:var(--bad);color:#f3c2c6}"
         # attacker-controlled text: unmistakable red, mono, dotted underline -- the footer's promise.
         ".attacker{color:var(--bad);background:#1a0d0f;border-bottom:1px dotted var(--bad);"
         "border-radius:3px;padding:0 .2em;font-family:var(--mono)}.none{color:var(--faint)}"
@@ -1569,6 +1909,23 @@ def run(*, host: str = BIND_HOST, port: int = BIND_PORT) -> None:
     # unread no matter how configurable `tasks.py` is. A malformed list raises at startup rather
     # than at the moment somebody approves a check.
     from security_agent.core.orchestrator.tasks import allowed_targets_from
+
+    # A store built before the technique key (schema v1) has no `technique` column. The loop's
+    # CaseBuilder migrates it on start, but a person may open the dashboard FIRST, and the queue's
+    # ?technique= filter queries that column directly -- so migrate here too (idempotent, additive,
+    # the same call the loop makes). Without this, `/?technique=xss` on a fresh v1 store would 500.
+    try:
+        from security_agent.capabilities.soc.cases.builder import CaseBuilder
+
+        _mconn = conn_factory()
+        try:
+            CaseBuilder(_mconn).ensure_schema()
+        finally:
+            _mconn.close()
+    except sqlite3.Error:
+        # A missing or unreadable store is reported per-request by the routes, not here; startup
+        # must not crash on it.
+        pass
 
     app = build_app(
         conn_factory=conn_factory,
