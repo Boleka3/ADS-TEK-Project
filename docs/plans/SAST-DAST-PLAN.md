@@ -1,8 +1,8 @@
 # DevSecOps capability — Part B: the SAST / DAST / SCA / secrets / config lanes (v1.2)
 
-> **Read `docs/plans/DEVSECOPS-PLAN.md` (v2.0, Part A) first.** Part A is the master plan for the
+> **Read `docs/plans/DEVSECOPS-PLAN.md` (v3.0, Part A) and `docs/plans/DEVSECOPS-PART-C-COVERAGE.md` (Part C) first.** Part A is the master plan for the
 > DevSecOps capability; this file is its detailed specification of the static and dynamic lanes.
-> **Where Part A and this file differ, Part A wins.** v1.2 = v1.1 with the capability renamed
+> **Where Part A or Part C differs from this file, Part A, then Part C, wins.** v1.2 = v1.1 with the capability renamed
 > (`capabilities/devsecops/`, config `devsecops:`, CLI `security-agent devsecops …`, tables `ds_*`,
 > scan network `ds_scan`, origin `devsecops`). Prose that says "the SAST/DAST capability" means
 > **the SAST/DAST lanes of the DevSecOps capability**. Nothing else in the design changed in v1.2;
@@ -77,9 +77,10 @@ committed, merged, blocked or attacked outside staging.
 | No ground-truth plan beyond "a fixture repo" | A full corpus: our **vulnlab** (two apps, manifest, template split, fix patches, safe look-alikes) + **Juice Shop's own vulnerable-line markers** + NodeGoat/PyGoat held out | Pass bars with no answer key are theatre. |
 | No AI budget | Triage selection policy, **verdict carry-over by exact fingerprint**, a new **BATCH** gateway priority | Hundreds of findings at minutes each would starve the SOC. A live attack must always outrank a code smell. |
 
-### 0.4 The decisions only you can make (recommendations included)
+### 0.4 Decision record (all decided 2026-12-13)
 
-Most of the plan follows from these. **Q1 changes the most**, so settle it first.
+**Boleka approved every recommendation in this table on 2026-12-13.** The "My recommendation" column
+is the decision; the last column records the alternative that was considered.
 
 | # | Decision | My recommendation | If you disagree |
 |---|---|---|---|
@@ -2059,7 +2060,7 @@ report records the real number, so later estimates rest on data.
   describe; **cross-file flows are mostly missed** (free-engine limit, measured in P-S2).
 - **DAST tests only what it reaches.** Unreached routes are untested and listed. Authenticated
   coverage goes only as deep as the test account's role.
-- **No blind/out-of-band detection** (OAST off for local-first).
+- ~~No blind/out-of-band detection~~: **superseded by Part C C-13** (self-hosted OAST on the lab network).
 - **Business logic and access control** (IDOR, workflow abuse) are largely out of reach: pentest
   and people.
 - **Scanners have false positives;** evidence states say how sure we are, and nothing becomes

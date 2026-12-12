@@ -1,15 +1,15 @@
-# DevSecOps capability — Part A: the master plan (v2.0, for approval)
+# DevSecOps capability — Part A: the master plan (v3.0, for approval)
 
 **Status: FOR BOLEKA'S APPROVAL → CTO RATIFICATION. Planning only. No code, scaffolding or
 dependency is added until Boleka confirms CTO approval** (project rule: plan → ratify → build).
 
 | | |
 |---|---|
-| **Date** | 2026-12-11 |
+| **Date** | 2026-12-11 (v2.0) · **2026-12-13 (v3.0: coverage audit; Part C coverage modules; every decision Q1–Q31 made)** |
 | **What it is** | The third capability of the ADS-TEK Security Agent, widened from "SAST/DAST" to **DevSecOps**: SAST, SCA, secrets, config/IaC, DAST (from v1.1), plus **IAST, RASP, HAST** (three-way correlation), **SCA runtime reachability + VEX**, the **LLM's bounded actions**, **pipeline gates**, **threat modelling** and **signed release evidence** |
-| **Documents** | **Part A** (this file): the master plan; it wins wherever it differs from Part B. **Part B**: `docs/plans/SAST-DAST-PLAN.md` v1.2, the detailed specification of the static and dynamic lanes (v1.1, renamed). **Kickoff prompts**: `docs/plans/DEVSECOPS-KICKOFF-PROMPTS.md` |
+| **Documents** | **Part A** (this file): the master plan; it wins wherever it differs from Part B. **Part B**: `docs/plans/SAST-DAST-PLAN.md` v1.2, the detailed specification of the static and dynamic lanes (v1.1, renamed). **Part C**: `docs/plans/DEVSECOPS-PART-C-COVERAGE.md`, the coverage modules C-1 … C-13 that close the gaps found by `docs/plans/SECURITY-COVERAGE-AUDIT-2026-12-13.md`. **Kickoff prompts**: `docs/plans/DEVSECOPS-KICKOFF-PROMPTS.md`. **Precedence:** Part A > Part C > Part B |
 | **Supersedes** | `SAST-DAST-PLAN.md` v1.1 as the top-level plan (v1.1's content continues as Part B) |
-| **References** | `§n` = this file · `B§n` = Part B · `BUILD-SPEC §n` = the build spec |
+| **References** | `§n` = this file · `B§n` = Part B · `C§n` = Part C · `BUILD-SPEC §n` = the build spec |
 | **Model / memory** | qwen3:8b through the existing gateway (32,768 ctx, temp 0, `think:false`); the existing two-tier memory and the MiniLM recall index on Chroma :8001. **No new model.** |
 | **New host ports** | **none**. Every new container is on an internal Docker network; the runtime sensor writes to a mounted folder, not to a port |
 | **New Python dependencies in `.venv/`** | **none**. New third-party code runs only inside pinned containers (the instrumented staging twins and the tool images) |
@@ -46,7 +46,7 @@ the reasoning, so you can defend each one:
    for Node.js and an audit-hook launcher for Python, about the size of one capability module.
    It is **staging-only** code, and it serves **four** features at once (IAST, RASP, runtime
    coverage and SCA runtime reachability). That reuse is what makes it worth the cost.
-2. **It adds time.** v1.1 was ≈ 24–28 Claude Code sessions. v2.0 is ≈ 35–44 (§17). To respect the
+2. **It adds time.** v1.1 was ≈ 24–28 Claude Code sessions; v2.0 was ≈ 35–44; **v3.0, with the Part C coverage modules, is ≈ 46–58** (§17, C§16). To respect the
    breadth directive, the plan has a **milestone M1 after phase D3**: a useful, model-free
    DevSecOps scanner (SAST + SCA + secrets + config + DAST + correlation + reports). If the CTO
    wants to move to another domain at that point, M1 is a complete, honest stopping place.
@@ -98,6 +98,15 @@ so nothing is ambiguous:
 | B§16 phases | §17 | new phases **D3i** and **D3r**; added tasks in D0, D3, D4, D5; milestone M1 |
 | B§17 Combine, B§18 limits, B§19 verify items, B§20 config, B§21 budget | §18–§22 | deltas |
 | B Appendix C | Appendix C | replaced in full |
+| B§8.3/§8.4 "OAST off", B§18 "no blind detection" | C-13 | OAST on, **self-hosted only** on the lab network; public OAST servers forbidden |
+| B§8.10 auth module | C-6, C-7 | extended (registration, password policy, reset, MFA, timeouts, OAuth/OIDC) |
+| B§9.4 lead rules | C-0.4 | new lead rule **(l)** oracle-confirmed probe; rule (h) direct facts extended |
+
+**Part C** (v3.0) adds the coverage modules C-1 … C-13. They close 12 of the 14 gaps found by the
+coverage audit (`docs/plans/SECURITY-COVERAGE-AUDIT-2026-12-13.md`) and turn the 13th
+(organisational practices) into a tracked checklist. The 14th (LLM/AI apps) is deferred by decision,
+with design notes in C-14. Part C follows every rule of Parts A and B; where it specifies a module,
+it wins over Part B.
 
 **Rename (applied throughout Part B v1.2):**
 
@@ -114,12 +123,15 @@ so nothing is ambiguous:
 **Why rename now and not later:** nothing is built yet, so the rename costs one `git mv` in D0. After
 D1 it would touch hundreds of lines, tests and a database migration.
 
-### 0.4 Decisions only you can make
+### 0.4 Decision record: all decisions made
 
-**Part B's Q1–Q15 still stand** (Q1, active DAST on staging, is still the one that changes the most).
-These are the new ones. My recommendation is in each row.
+**Decided by Boleka on 2026-12-13: every recommendation below, and Part B's Q1–Q15, are approved as
+written.** The "Decision" column is now the decision; the last column records the alternative that was
+considered. Three decisions were added on 2026-12-13 after the coverage audit (Q29–Q31, at the end of
+the table). **Nothing in this plan waits on an answer.** Verification items (§20, B§19, C§22) are
+checks with written fallbacks, not open decisions.
 
-| # | Decision | My recommendation | If you disagree |
+| # | Decision | Decision (approved 2026-12-13) | Alternative considered |
 |---|---|---|---|
 | **Q16** | Rename the capability to **DevSecOps** (§0.3) | **Yes** | Keep `sast_dast` as the folder name and call the product "DevSecOps" only in reports (works, but confuses every future reader) |
 | **Q17** | Instrument a **staging twin** of each app (`juice-shop-iast`, `vulnlab-*-iast`) rather than the SOC lab's own Juice Shop | **Yes.** The SOC baseline stays byte-for-byte unchanged | Instrumenting the SOC's Juice Shop saves ≈ 300 MB of memory but changes the system the SOC was validated against |
@@ -134,10 +146,13 @@ These are the new ones. My recommendation is in each row.
 | **Q26** | When RASP detections feed the **SOC** as a new log source | **At Combine C4** (D3r already writes them in an SOC-ready format) | In D3r, as an SOC parser change behind a flag (needs an SOC regression run inside a DevSecOps phase) |
 | **Q27** | The model drafts **security regression tests** for confirmed findings, validated by "fails on the vulnerable build, passes on the fixed one" | **Yes** (vulnlab has fixed twins for exactly this) | Off; reports link to the reproducing HTTP exchange only |
 | **Q28** | Validating **dependency upgrades** by installing the new version | **No in v2.0**: it needs the npm/PyPI registry, which sends dependency names off the Mac. Upgrade proposals are text only | Allowed per repo, recorded as a network fetch; or later through a local package mirror |
+| **Q29** | Passive checks on **live domains** (DNS/email records, TLS certificate, public headers, third-party script changes, `security.txt`) | **Yes, only domains Boleka lists**, starting with `confira.adstek.co`; DNS + GET/HEAD only, no payloads, rate-limited, logged (C-10) | Staging only; those audit rows "not covered" |
+| **Q30** | **LLM/AI application** test pack (OWASP Top 10 for LLM Apps 2025) | **Later**: not in v3.0; reported as "not covered (deferred)"; design notes in C-14 | Include now with garak |
+| **Q31** | **OAuth/OIDC** dynamic testing with a local **Keycloak** | **Yes** (C-7) | Static rules only |
 
 ### 0.5 What it costs and what it saves (no invented numbers)
 
-**Costs:** ≈ 11–16 more Claude Code sessions (§17); ≈ 1.5–2 GB more peak memory during a scan
+**Costs:** ≈ 11–16 more Claude Code sessions than v1.1 for Part A, plus ≈ 11–14 for Part C (§17, C§16); ≈ 1.5–2 GB more peak memory during a scan
 (§22); one more component to maintain (the sensor, ≈ 1–1.5 k lines across Node and Python; my
 estimate).
 
@@ -176,7 +191,11 @@ Everything in B§1.1, plus:
 | **Threat modelling** | STRIDE drafts from the route inventory, reviewed by a person in OWASP Threat Dragon | §12 |
 | **Programme metrics** | SLAs, ageing, escaped defects (misses), AI acceptance, coverage, mapped to OWASP DSOMM activities | §11.6 |
 
-### 1.2 Out of scope (v2.0), said plainly and repeated in report footers
+### 1.2 Out of scope (v3.0), said plainly and repeated in report footers
+
+The complete, reasoned list is in the coverage audit §5. In addition to B§1.2:
+
+- **AI/LLM application security**: deferred by decision Q30 (C-14).
 
 Everything in B§1.2, plus:
 
@@ -222,7 +241,7 @@ short text summary.
 
 ### 2.2 Integration map — every flow in and out of DevSecOps
 
-Flows 1–12 are B§2.1, unchanged (with `origin_capability = "devsecops"`). These are new:
+Flows 1–12 are B§2.1, unchanged (with `origin_capability = "devsecops"`). Flows 25–34 (Part C modules) are in C§15. These are new in Part A:
 
 | # | From → To | What flows | Contract | Built / tested |
 |---|---|---|---|---|
@@ -1322,6 +1341,8 @@ verdict and a sink verdict. Its correctness bar is that every reported gap repro
 
 ## 15. Pass bars: additions to B§13 (proposed; once ratified, locked under BUILD-SPEC §22)
 
+Part C adds integrity bars **I20–I23** and performance bars P-BL, P-HTTP, P-FE, P-UP, P-ID, P-OAUTH, P-DP, P-LOG, P-OAST, P-EXT, P-FLOW (C§17).
+
 BUILD-SPEC §22's rules apply: integrity bars are pass/fail; performance bars are measured on
 **held-out** data; a bar cleared easily is raised after the first baseline; a missed bar is investigated
 and only lowered with a recorded reason; **never silently**.
@@ -1368,6 +1389,8 @@ are gated from day one, because they guarantee a weak model can't do harm.
 
 ## 16. Behaviour scenarios 21–35 (each becomes a test; B§15 holds 1–20)
 
+Part C adds scenarios **36–54** (C§18).
+
 | # | Scenario | Expected, checked by the test |
 |---|---|---|
 | 21 | **IAST anchors a DAST alert.** ZAP alerts SQL injection on Juice Shop's product search | a runtime event for that request at the search route's handler line, verdict `raw`; the DAST finding gets a file:line; with the SAST taint finding: *corroborated · 3 kinds* |
@@ -1397,19 +1420,22 @@ output in `docs/progress/PHASE-D<id>-REPORT.md`; SOC suites green; Boleka's sign
 
 | Phase | Content | Sessions (my estimate; v1.1 in brackets) |
 |---|---|---|
-| **D0** | foundations, core changes, toolchain, ground truth (B§16 D0) **+ §17.2** | 4–5 (3–4) |
+| **D0** | foundations, core changes, toolchain, ground truth (B§16 D0) **+ §17.2 + C§16.1** | 5–6 (3–4) |
 | **D1** | SAST lane (B§16 D1), unchanged | 4–5 |
 | **D2** | DAST lane (B§16 D2) **+ the proxy's `X-ADS-Req` header** | 3–4 |
 | **D2b** | access control, auth, API, client side, TLS, robustness (B§16 D2b), unchanged | 4–5 |
-| **D3** | two-way correlation, diff, `full` pipeline, PR mode, coverage matrix, miss loop (B§16 D3) | 3–4 (3) |
-| **→ M1** | **milestone: a complete, model-free DevSecOps scanner** (SAST, SCA, secrets, config, DAST, correlation, diff, PR mode, coverage). A valid stopping place if the CTO wants breadth elsewhere | — |
+| **D2c** | **HTTP layer, frontend policy, uploads, data protection, local OAST** (C§16.2) | 3–4 (new in v3.0) |
+| **D2d** | **business logic, identity lifecycle, OAuth/OIDC (Keycloak), logging verification** (C§16.3) | 4–5 (new in v3.0) |
+| **D3** | two-way correlation, diff, `full` pipeline, PR mode, coverage matrix, miss loop (B§16 D3) **+ ASVS report** (C§16.4) | 3–4 (3) |
+| **→ M1** | **milestone: a complete, model-free DevSecOps scanner** (SAST, SCA, secrets, config, DAST, all D2c/D2d coverage packs, correlation, diff, PR mode, ASVS report). A valid stopping place if the CTO wants breadth elsewhere | — |
+| **D3x** | **live-domain passive checks** (C§16.5) | 2–3 (new in v3.0) |
 | **D3i** | **runtime sensor, IAST, runtime coverage, SCA runtime reachability, HAST three-way** (§17.3) | 4–5 (new) |
 | **D3r** | **RASP monitor/enforce-run, purple loop** (§17.4) | 2–3 (new) |
-| **D4** | AI (B§16 D4) **+ confirmer, rule author, VEX drafter, test writer, threat modeller** (§17.5) | 5–6 (3) |
+| **D4** | AI (B§16 D4) **+ confirmer, rule author, VEX drafter, test writer, threat modeller** (§17.5) **+ flow drafter** (C§16.6) | 5–6 (3) |
 | **→ M2** | **milestone: evidence-driven triage**, with runtime proof and an acting AI, all model-free paths still working | — |
-| **D5** | human loop, outputs, hand-off, hardening (B§16 D5) **+ gates, exceptions, release bundle, templates, threat-model round trip, metrics, DSOMM** (§17.6) | 6–7 (4) |
+| **D5** | human loop, outputs, hand-off, hardening (B§16 D5) **+ gates, exceptions, release bundle, templates, threat-model round trip, metrics, DSOMM** (§17.6) **+ ASVS attestations, lesson cards, ops checklist, daily live checks** (C§16.7) | 7–8 (4) |
 | **→ M3** | **milestone: full DevSecOps capability standalone**; Combine can start when Boleka starts it | — |
-| | **Total** | **≈ 35–44** (v1.1: 24–28) |
+| | **Total** | **≈ 46–58** (v2.0: 35–44; v1.1: 24–28) |
 
 **Why D3i comes before D4 (AI):** runtime evidence settles many findings deterministically, so it
 shrinks the AI's queue, and the confirmer needs the sensor to have anything to act with. Building the
@@ -1590,6 +1616,8 @@ SOC suites green. Boleka's sign-off → **M3**.
 
 ## 20. Items to verify before relying on them (B§19 holds V1–V19)
 
+Part C adds **V33–V46** (C§22).
+
 | # | Item | Checked in | If it fails |
 |---|---|---|---|
 | V20 | The pinned Juice Shop image: Node version, entrypoint, whether `NODE_OPTIONS --require` is honoured | D0 | wrap the entrypoint in the twin's own `CMD` |
@@ -1609,6 +1637,8 @@ SOC suites green. Boleka's sign-off → **M3**.
 ---
 
 ## 21. Configuration: additions to the `devsecops:` section (B§20)
+
+Part C adds the `devsecops.coverage` section and `scope.external_passive` (C§20, C-10.2).
 
 ```yaml
 devsecops:
@@ -1674,6 +1704,8 @@ the rule to anyone reading it. The loader rejects `false` with a message pointin
 
 ## 22. Resource budget: additions to B§21 (estimates; measured in D3i/D3r, V31)
 
+Part C's containers are sequenced so the peak stays the same (C§23).
+
 | Component | Estimated extra memory | Note |
 |---|---|---|
 | `juice-shop-iast` (twin) | ≈ 0.4–0.6 GB | the plain Juice Shop keeps running for the SOC |
@@ -1688,6 +1720,10 @@ stage keeps waiting for the scan lanes to finish (B `max_concurrent_scans: 1`).
 ---
 
 ## 23. Coverage matrix: additions to B§23
+
+**v3.0:** the full field-by-field audit against OWASP ASVS 5.0, WSTG, SAMM 2 and the operations view is
+`docs/plans/SECURITY-COVERAGE-AUDIT-2026-12-13.md`, and the ASVS requirement backbone (C-1) turns it into a
+per-project report generated from scan data.
 
 ### 23.1 OWASP Top 10:2025: what changes
 
@@ -1738,6 +1774,7 @@ instance is detected. Otherwise it is printed as *claimed, unproven*.
 | "use the LLM's reasoning and acting" | §10 (eight roles, one acting) | I16, P-ACT2, P-RULE, P-RT, P-TM |
 | "logical, flowing well between each other" | §2.2 flows 13–24; §4.2; the reviews in every section | each flow has a contract and a phase |
 | "saves money and effort" | §0.5; §8.3 counter-evidence; §10.9; free tools only (§5) | measured in D3i/D4/D5 reports; no invented numbers |
+| "covers all the main security fields" (v3.0) | coverage audit; Part C C-1 … C-13 | C§17 bars, C§18 scenarios, I22 ASVS honesty |
 | "good accuracy, trusted results" | R10–R13; evidence kinds (§8.1); precision bars ≥ 95% (P-I1, P-H1); human-only VEX/acceptances | the integrity bars I14–I19 |
 
 ### 24.2 Consistency checks run on this document
@@ -1745,7 +1782,8 @@ instance is detected. Otherwise it is printed as *claimed, unproven*.
 - **Ports:** no new host port anywhere; the sensor writes files, twins and `waf-iast` are internal (§4.4).
 - **Dependencies:** none added to `.venv/`; new third-party code only inside pinned containers (§5.1).
 - **Licences:** every addition is Apache-2.0, MIT, ISC or ours (§5.1); no copyleft is linked into the agent.
-- **Local-first:** the only new network fetches are KEV/EPSS through the manual `update-feeds` (§9.2);
+- **Local-first:** the only new network fetches are KEV/EPSS through the manual `update-feeds` (§9.2)
+  and, in v3.0, the C-10 passive checks on listed live domains (decision Q29), confined by I20;
   cosign runs with `--tlog-upload=false`; Threat Dragon desktop stores files locally.
 - **Scope:** every new traffic source (sweep, confirmer, purple replay) goes through the scope proxy
   and `core/scope`; `waf-iast` and the twins are `environment: staging`.
@@ -1829,18 +1867,22 @@ the narrator is enabled (after Boleka compares both outputs).
 
 ## Appendix C: Text to paste **after** approval (not before). Replaces Part B's Appendix C
 
+**Part C Appendix C-A supersedes the "Current build order" text below and adds the local-first, external-check,
+OAST and raw-proxy rules. Paste both; where they overlap, C-A wins.**
+
 **BUILD-SPEC §24, replace the "SAST/DAST — plan first" block with:**
 
 > ### DevSecOps — approved plan
 > Approved by Boleka on `<date>` (CTO ratified `<date>`). The plan is `docs/plans/DEVSECOPS-PLAN.md`
-> (Part A) with `docs/plans/SAST-DAST-PLAN.md` (Part B, the lanes), together **§31** of this spec.
-> Phases D0 → D1 → D2 → D2b → D3 (M1) → D3i → D3r → D4 (M2) → D5 (M3), one at a time, each gated
+> (Part A) with `docs/plans/DEVSECOPS-PART-C-COVERAGE.md` (Part C, the coverage modules) and
+> `docs/plans/SAST-DAST-PLAN.md` (Part B, the lanes), together **§31** of this spec.
+> Phases D0 → D1 → D2 → D2b → D2c → D2d → D3 (M1) → D3x → D3i → D3r → D4 (M2) → D5 (M3), one at a time, each gated
 > with real output in `docs/progress/PHASE-D<id>-REPORT.md` and Boleka's sign-off. Combine starts
 > only after D5 and only when Boleka starts it; its DevSecOps deltas are in Part A §18 and Part B §17.
 
 **CLAUDE.md, "Current build order", replace the SAST/DAST clause with:**
 
-> → DevSecOps **D0 → D1 → D2 → D2b → D3 → D3i → D3r → D4 → D5** per `docs/plans/DEVSECOPS-PLAN.md`
+> → DevSecOps **D0 → D1 → D2 → D2b → D2c → D2d → D3 → D3x → D3i → D3r → D4 → D5** per `docs/plans/DEVSECOPS-PLAN.md`
 > (Part A) and `docs/plans/SAST-DAST-PLAN.md` (Part B) (approved `<date>`; read the sections for your
 > phase and `docs/plans/DEVSECOPS-KICKOFF-PROMPTS.md`) → Combine C0–C5 (only when Boleka starts it).
 
