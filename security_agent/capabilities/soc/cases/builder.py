@@ -35,7 +35,7 @@ from security_agent.core import store
 from security_agent.core.scoring import worse as _worse
 
 SCHEMA_NAME = "soc_cases"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: §12: a rolling 30-minute gap.
 WINDOW_MINUTES = 30
@@ -124,7 +124,11 @@ SCHEMA: tuple[str, ...] = (
         suppressed_overflow INTEGER NOT NULL DEFAULT 0,
         is_honeytoken  INTEGER NOT NULL DEFAULT 0,
         quiet          INTEGER NOT NULL DEFAULT 0,
-        closed_at      TEXT
+        closed_at      TEXT,
+        -- Analyst workflow (§16 console). `assignee` is who owns the case (NULL = unassigned);
+        -- `disposition` is how it was closed (true_positive / false_positive / benign; NULL = open).
+        assignee       TEXT,
+        disposition    TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS cases_key ON cases (source_ip, destination, technique, quiet)",
@@ -187,22 +191,36 @@ class CaseBuilder:
         self.window = timedelta(minutes=window_minutes)
 
     def ensure_schema(self) -> None:
-        # A `cases` table created before the technique key (schema v1) has no `technique` column,
-        # and `apply_schema` runs every statement blindly -- including the technique-keyed index,
-        # which would fail on such a table. So add the column FIRST, idempotently, then apply.
-        self._add_technique_column_if_missing()
+        # An older `cases` table is missing columns a newer version adds, and `apply_schema` runs
+        # every statement blindly -- including the technique-keyed index, which would fail on a table
+        # with no `technique` column. So bring the columns up to date FIRST, idempotently, then
+        # apply. The migration is additive (ADD COLUMN only): no case is ever lost or rewritten.
+        self._migrate_cases_columns()
         store.apply_schema(self.conn, SCHEMA, name=SCHEMA_NAME, version=SCHEMA_VERSION)
 
-    def _add_technique_column_if_missing(self) -> None:
+    #: Columns added after schema v1, with the `ALTER` that adds each. All additive and nullable (or
+    #: defaulted), so a migrated store ends up identical to a freshly created one.
+    #:  v2 -> technique (the §12 case key)   v3 -> assignee, disposition (the §16 analyst workflow)
+    _ADDED_COLUMNS = (
+        ("technique", "ALTER TABLE cases ADD COLUMN technique TEXT NOT NULL DEFAULT 'other'"),
+        ("assignee", "ALTER TABLE cases ADD COLUMN assignee TEXT"),
+        ("disposition", "ALTER TABLE cases ADD COLUMN disposition TEXT"),
+    )
+
+    def _migrate_cases_columns(self) -> None:
         try:
             cols = [r[1] for r in self.conn.execute("PRAGMA table_info(cases)").fetchall()]
         except sqlite3.Error:
             return
-        if cols and "technique" not in cols:
-            with store.transaction(self.conn):
-                self.conn.execute(
-                    "ALTER TABLE cases ADD COLUMN technique TEXT NOT NULL DEFAULT 'other'"
-                )
+        if not cols:
+            return  # no table yet; apply_schema will CREATE it with every column
+        missing = [(name, ddl) for name, ddl in self._ADDED_COLUMNS if name not in cols]
+        if not missing:
+            return
+        with store.transaction(self.conn):
+            for _name, ddl in missing:
+                self.conn.execute(ddl)
+            if any(name == "technique" for name, _ in missing):
                 # Drop the v1 correlation index so `apply_schema` rebuilds it WITH `technique`:
                 # `CREATE INDEX IF NOT EXISTS` is a no-op when the name already exists, so without
                 # this a migrated store keeps the old (source_ip, destination, quiet) index and
@@ -498,4 +516,27 @@ class CaseBuilder:
             raise ValueError(f"unknown evidence state {state!r}; expected {EVIDENCE_STATES}")
         self.conn.execute(
             "UPDATE cases SET evidence_state = ? WHERE case_id = ?", (state, case_id)
+        )
+
+    def set_assignee(self, case_id: int, assignee: str | None) -> None:
+        """Who owns the case (§16 console). ``None`` unassigns it. The agent never assigns itself:
+        this is only ever set from a human action on the dashboard."""
+        self.conn.execute(
+            "UPDATE cases SET assignee = ? WHERE case_id = ?",
+            ((assignee or None), case_id),
+        )
+
+    def close_with_disposition(self, case_id: int, disposition: str, *, at: str) -> None:
+        """Close a case AND record its outcome (§16): true_positive / false_positive / benign.
+
+        Status and disposition are separate fields -- status is where the case is in the workflow,
+        disposition is the analyst's verdict on what it turned out to be -- so a SOC can report a
+        false-positive rate without overloading 'closed'."""
+        from security_agent.capabilities.soc.analyst import DISPOSITIONS
+
+        if disposition not in DISPOSITIONS:
+            raise ValueError(f"unknown disposition {disposition!r}; expected {DISPOSITIONS}")
+        self.conn.execute(
+            "UPDATE cases SET status = 'closed', closed_at = ?, disposition = ? WHERE case_id = ?",
+            (at, disposition, case_id),
         )

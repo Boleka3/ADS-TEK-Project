@@ -1,9 +1,45 @@
 # STATUS — ADS-TEK Security Agent
 
 **Updated:** 2026-12-12 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
-P0, P2 built · P3 started · **`pytest -m unit`: 1,396 passed** · `./scripts/ci.sh --model-free`:
+P0, P2 built · P3 started · **`pytest -m unit`: 1,414 passed** · `./scripts/ci.sh --model-free`:
 **green, and no longer writes to `data/soc.db`** · **`pytest -m staging`: 11 passed against the
 live lab** · 68 rule-test cases
+
+**2026-12-13 — the SOC console: a mature, responsive, analyst-grade dashboard.** Boleka asked for
+the cases/logs view to work like a real SOC tool. He chose (explicit §16 CSP deviation) to allow
+self-hosted JavaScript for it; the XSS defences stay (every field escaped; CSP still blocks inline
+and remote script). `pytest -m unit`: 1,414 passed (+18). Verified live on a fresh clone of the real
+2.7 GB store (full v1→v3 migration), driven in a browser.
+
+- **New analyst data model** — `capabilities/soc/analyst.py` (pure, 11 tests): **MITRE ATT&CK/ATLAS
+  mapping** per technique (the shared language analysts triage in — indicative, tunable), **SLA**
+  policy (Critical 1h / High 4h / Medium 24h / Low 72h; on-track / due-soon / breached), and
+  **dispositions** (true_positive / false_positive / benign — the outcome a SOC reports on). Severity
+  names come from `core.scoring` (the ladder is never re-spelled — a guard test enforces it).
+- **Schema v2→v3** (additive migration, no case rewritten): `cases` gains `assignee` and
+  `disposition`. The migration is generalised (`_migrate_cases_columns`) and still rebuilds the
+  `cases_key` index; a migrated store is identical to a fresh one. Verified on the real store.
+- **Real analyst actions** — the §16 action set gains **assign-to-me / unassign**, **close with a
+  disposition** (true/false positive), and **add note**; `dismiss` now records the `benign`
+  disposition. Each still changes only the agent's own state and records to the ledger — nothing is
+  carried out in the world (§13 recommend-only). Reason required to close/decline/escalate/note;
+  dismiss still needs benign evidence. After a note/assign the console stays on the case.
+- **The console (self-hosted JS, `ui/static/console.js`, no build step, no dependency, nothing
+  fetched remotely)**: instant **text filter**, **click-to-sort** columns (severity by rank, SLA/age
+  by real duration via `data-sortkey`, not by label), **live refresh in place** (fetches the page,
+  swaps only `#queue-live`, so filter/sort/scroll survive — replaces the old full-page meta-refresh),
+  **keyboard nav** (`/` filter, `j`/`k` move, `o`/Enter open, `r` refresh), **clickable rows**. It
+  only reorders server-escaped DOM nodes — it never builds HTML from attacker data.
+- **Mature table**: severity **chips**, status **badges**, coloured **SLA** pills, **technique +
+  ATT&CK id**, **owner**, honeytoken marker; a toolbar with a live indicator; **responsive** (tiles
+  and toolbar wrap, the dense table scrolls on a phone).
+- **CSP** now `script-src 'self'; connect-src 'self'` — the one self-hosted script and its same-origin
+  polling, nothing else: **no inline script, no remote/CDN origin, no eval**, so attacker-written
+  text still cannot execute. The security tests were rewritten to pin this new guarantee.
+- **Verified live**: login → queue renders chips/badges/SLA/ATT&CK/owner on real data; filter
+  ("8 of 53 shown"), sort (alerts descending surfaces the 500-capped cases), and live refresh all
+  work with no console errors; the case page shows the grouped Ownership/Triage/Close/Note action
+  bar; v1→v3 migration applied cleanly to the 2.7 GB clone.
 
 **2026-12-12 (later) — ntfy now also pings HIGH cases, and carries safe context.** Boleka-approved
 §17 amendment. `reason_for` adds a `high` trigger (checked after `critical`, so a Critical case

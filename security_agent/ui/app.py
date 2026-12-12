@@ -40,11 +40,20 @@ from zoneinfo import ZoneInfo
 # imported inside the factory, `async def queue(request: Request)` could not be resolved and
 # FastAPI treated `request` as a QUERY PARAMETER -- every page answered 422 "field required".
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+
+#: The console's self-hosted assets live here (served by the /static route). One small vanilla-JS
+#: file, no build step, no dependency, nothing fetched from the network.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 # Starlette ships with FastAPI, so this adds no dependency the spec does not already list (§20).
 # It is how a blocking call is kept off the event loop -- see `ask_do` for why that matters here.
 from starlette.concurrency import run_in_threadpool
+
+# The severity ladder, from the ONE place it is defined (§ scoring). Imported at module level so the
+# severity-chip table can be built from it rather than re-spelling the names (a guard test forbids a
+# second copy). `scoring` is a leaf module — no import cycle with the UI.
+from security_agent.core.scoring import SEVERITIES as _SEVERITIES_ORDER
 
 #: §7: the Security Agent's dashboard port during the build. 8000 is the pentest dashboard's until
 #: Combine, and taking it now would collide with code we must not touch.
@@ -95,14 +104,22 @@ def _technique_label(slug: str | None) -> str:
     return TECHNIQUE_LABELS.get(str(slug or ""), str(slug or "—"))
 
 
-def _age(from_ts: str | None, now: str) -> str:
-    """A short 'how long ago' for the queue: 3m, 2h, 4d. Robust to odd timestamps."""
+def _age_seconds(from_ts: str | None, now: str) -> int:
+    """Seconds between two stored timestamps, or -1 if either is unparseable. Used as the numeric
+    sort key for the age column (so the JS sorts by real duration, not by the '3m'/'2h' label)."""
     try:
         a = datetime.strptime(str(from_ts)[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
         b = datetime.strptime(str(now)[:26], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
     except (ValueError, TypeError):
+        return -1
+    return max(0, int((b - a).total_seconds()))
+
+
+def _age(from_ts: str | None, now: str) -> str:
+    """A short 'how long ago' for the queue: 3m, 2h, 4d. Robust to odd timestamps."""
+    secs = _age_seconds(from_ts, now)
+    if secs < 0:
         return "—"
-    secs = max(0, int((b - a).total_seconds()))
     if secs < 90:
         return f"{secs}s"
     if secs < 5400:
@@ -166,10 +183,16 @@ def _local_time(ts: str, tz: ZoneInfo) -> str:
 PASSWORD_ENV = "SECURITY_AGENT_UI_PASSWORD"
 USER_ENV = "SECURITY_AGENT_UI_USER"
 
-#: No inline script, no remote anything. An escaping bug then cannot become code execution.
+#: The console runs ONE self-hosted script (`/static/console.js`) for the live, sortable, filterable
+#: analyst view. The CSP is still tight on everything that would let attacker-written text execute:
+#: `script-src 'self'` allows only our own same-origin file -- NO inline script (so an escaping slip
+#: still cannot become XSS, exactly as before) and NO remote/CDN origin. `connect-src 'self'` lets
+#: that script poll this origin for the live refresh and nothing else. Every field is still escaped.
 CSP = (
     "default-src 'none'; "
+    "script-src 'self'; "
     "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
     "form-action 'self'; "
     "base-uri 'none'; "
     "frame-ancestors 'none'"
@@ -208,7 +231,10 @@ def allowed_hosts_for(port: int) -> frozenset[str]:
         "localhost",
     })
 
-#: §16's review-queue actions. Each records a decision and executes nothing.
+#: §16's review-queue actions, plus the analyst-workflow actions the console adds (assign, close
+#: with a disposition, add a note). Each records a decision; none of them touches the WORLD -- the
+#: agent still never blocks, bans or fixes anything (§13 recommend-only). They change only the
+#: agent's own case state (owner, status, disposition) or append a note to the record.
 ACTIONS = (
     "approve_pentest_check",
     "approve_recommendation",
@@ -216,10 +242,25 @@ ACTIONS = (
     "dismiss",
     "one_more_round",
     "promote_tier2",
+    # Analyst workflow (§16 console):
+    "assign_me",
+    "unassign",
+    "close_true_positive",
+    "close_false_positive",
+    "add_note",
 )
 
-#: Actions that §16 says require a reason, and in two cases a pointer to evidence.
-ACTIONS_NEEDING_REASON = frozenset({"decline", "dismiss", "promote_tier2"})
+#: Actions that keep the case in the queue, so after them the console returns to the CASE, not the
+#: top of the queue -- the analyst is still working it.
+ACTIONS_STAY_ON_CASE = frozenset({"assign_me", "unassign", "add_note", "one_more_round"})
+
+#: Actions that require a reason, and the one that also requires a pointer to benign evidence. §16
+#: already required a reason to decline/dismiss/escalate; a disposition and a note are a judgement
+#: too, so they state why.
+ACTIONS_NEEDING_REASON = frozenset({
+    "decline", "dismiss", "promote_tier2",
+    "close_true_positive", "close_false_positive", "add_note",
+})
 ACTIONS_NEEDING_EVIDENCE = frozenset({"dismiss"})
 
 
@@ -421,9 +462,33 @@ def _apply_effect(
     """
     from security_agent.capabilities.soc.cases.builder import CaseBuilder
 
+    if action == "assign_me":
+        CaseBuilder(conn).set_assignee(case_id, user)
+        return Applied(note=f"assigned to {user}")
+
+    if action == "unassign":
+        CaseBuilder(conn).set_assignee(case_id, None)
+        return Applied(note="unassigned")
+
+    if action == "add_note":
+        # The note itself is the `reason`, already recorded by `record_decision`; there is no case
+        # state to change. A note is how an analyst leaves a trail for the next shift.
+        return Applied(note="note added")
+
+    if action == "close_true_positive":
+        CaseBuilder(conn).close_with_disposition(case_id, "true_positive", at=at)
+        return Applied(note="closed — true positive")
+
+    if action == "close_false_positive":
+        CaseBuilder(conn).close_with_disposition(case_id, "false_positive", at=at)
+        return Applied(note="closed — false positive")
+
     if action == "dismiss":
-        CaseBuilder(conn).set_status(case_id, "closed", at=at)
-        return Applied(note="case closed")
+        # §16's "dismiss (benign)": a true-but-not-malicious positive. Recorded as the `benign`
+        # disposition so the SOC's false-positive / benign / true-positive numbers stay meaningful,
+        # not just an undifferentiated "closed".
+        CaseBuilder(conn).close_with_disposition(case_id, "benign", at=at)
+        return Applied(note="closed — benign")
 
     if action == "one_more_round":
         # §16: "Sends the case back to the AI with a question." `triaging` is the status §13's
@@ -614,6 +679,21 @@ def build_app(
     def current(request: Request) -> Session | None:
         return store_sessions.get(request.cookies.get("sa_session"))
 
+    @app.get("/static/{name}")
+    async def static_asset(name: str):
+        """Serve the console's own assets. No login required (it is inert JS/CSS, no data), but the
+        name is strictly validated so this can never read outside the static dir (path traversal)."""
+        if name not in {"console.js"}:
+            return Response("not found", status_code=404)
+        path = STATIC_DIR / name
+        try:
+            body = path.read_text(encoding="utf-8")
+        except OSError:
+            return Response("not found", status_code=404)
+        media = "application/javascript" if name.endswith(".js") else "text/plain"
+        # The global middleware adds the security headers (CSP, nosniff, no-store) to this too.
+        return Response(body, media_type=media)
+
     @app.get("/login", response_class=HTMLResponse)
     async def login_form() -> str:
         if not login_configured():
@@ -692,25 +772,42 @@ def build_app(
                 params,
             ).fetchall()
             now = clock()
-            body = [
-                _status_bar(conn, now, display_tz),
+            overdue_banner = (
+                f'<p class="warn">{len(overdue)} case(s) have been waiting over '
+                f"{REMINDER_AFTER_HOURS} h. Silence never closes a case.</p>" if overdue else ""
+            )
+            # The live region (#queue-live) is what console.js re-fetches and swaps every few
+            # seconds, so the counts and rows update in place without a full-page reload that would
+            # lose the filter, the sort, and the scroll position. The toolbar sits OUTSIDE it so the
+            # instant-filter text survives a refresh. With JS off, this is just static HTML.
+            live = (
+                '<div id="queue-live" data-refresh="' + str(QUEUE_REFRESH_SECONDS) + '">'
+                + _status_bar(conn, now, display_tz)
+                + overdue_banner
+                + _sort_toggle(active_order)
+                + _filter_bar(conn, want_technique, want_severity, active_order)
+                + _queue_table(conn, rows, overdue, session, display_tz, now=now)
+                + "</div>"
+            )
+            body = (
                 '<p><a class="nav" href="/ask" style="margin-left:0">Ask the agent →</a> '
                 '<a class="nav" href="/feed">Live feed →</a> '
                 '<a class="nav" href="/report">Generate a report →</a> '
-                '<small>read-only questions about what it has stored (§18)</small>'
-                f'<small class="meta" style="margin-left:.6rem">· live — this page reloads '
-                f'every {QUEUE_REFRESH_SECONDS}s</small></p>',
-                _sort_toggle(active_order),
-                _filter_bar(conn, want_technique, want_severity, active_order),
-                _queue_table(conn, rows, overdue, session, display_tz, now=now),
-            ]
-            if overdue:
-                body.insert(
-                    1,
-                    f'<p class="warn">{len(overdue)} case(s) have been waiting over '
-                    f"{REMINDER_AFTER_HOURS} h. Silence never closes a case.</p>",
-                )
-            return _page("Review queue", "".join(body), refresh_seconds=QUEUE_REFRESH_SECONDS)
+                '<small>read-only questions about what it has stored (§18)</small></p>'
+                '<div class="toolbar">'
+                '<input id="q-filter" type="search" placeholder="Filter cases…  ( / )" '
+                'autocomplete="off" aria-label="Filter cases">'
+                '<span id="q-count" class="meta"></span>'
+                f'<span class="grow"></span>'
+                f'<span class="meta live-note"><span id="live-dot" class="live-dot"></span> live · '
+                f'every {QUEUE_REFRESH_SECONDS}s · press <kbd>r</kbd> to refresh, '
+                f'<kbd>j</kbd>/<kbd>k</kbd> to move</span>'
+                "</div>"
+                + live
+            )
+            # No meta-refresh: console.js live-updates the region above. (A no-JS client just sees a
+            # static snapshot, which §16's threat model is fine with — it is still fully usable.)
+            return _page("Review queue", body)
         finally:
             conn.close()
 
@@ -911,7 +1008,10 @@ def build_app(
                     _page("Refused", f'<p class="bad">{esc(applied.refused)}</p>'),
                     status_code=400,
                 )
-            return RedirectResponse("/", status_code=303)
+            # Stay on the case for actions that keep it open (assign, note, send-back); otherwise
+            # go back to the queue, where the just-closed/approved case has left the list.
+            dest = f"/case/{int(case_id)}" if action in ACTIONS_STAY_ON_CASE else "/"
+            return RedirectResponse(dest, status_code=303)
         finally:
             conn.close()
 
@@ -1457,39 +1557,101 @@ def _sort_toggle(active_order: str) -> str:
     )
 
 
+#: Severity → (css class, sort rank). Rank 0 is worst, so a numeric sort puts Critical on top. The
+#: severity NAMES come from `core.scoring` (one ladder, never re-spelled here); only the CSS classes,
+#: aligned to that order, live in this module.
+_SEV_CLASS_BY_RANK = ("sev-critical", "sev-high", "sev-medium", "sev-low", "sev-info")
+_SEV_META = {
+    name: (_SEV_CLASS_BY_RANK[i] if i < len(_SEV_CLASS_BY_RANK) else "sev-info", i)
+    for i, name in enumerate(_SEVERITIES_ORDER)
+}
+
+_STATUS_CLASS = {
+    "new": "st-new",
+    "triaging": "st-triaging",
+    "needs_human": "st-needs",
+    "closed": "st-closed",
+}
+
+
+def _sev_chip(severity: str | None) -> str:
+    cls, _rank = _SEV_META.get(str(severity or ""), ("sev-info", 5))
+    return f'<span class="chip {cls}">{esc(severity or "—")}</span>'
+
+
+def _sev_rank(severity: str | None) -> int:
+    return _SEV_META.get(str(severity or ""), ("", 5))[1]
+
+
+def _status_badge(status: str | None) -> str:
+    cls = _STATUS_CLASS.get(str(status or ""), "st-new")
+    label = str(status or "").replace("_", " ")
+    return f'<span class="badge {cls}">{esc(label)}</span>'
+
+
+def _sla_cell(severity: str | None, opened_at: str | None, now: str, *, closed: bool = False) -> str:
+    """The SLA state as a coloured cell with a numeric sort key (age in hours, so a sort surfaces
+    the most-overdue first)."""
+    from security_agent.capabilities.soc.analyst import sla_for
+
+    sla = sla_for(severity, opened_at=opened_at, now=now, closed=closed)
+    cls = {"breached": "sla-breached", "due_soon": "sla-soon",
+           "on_track": "sla-ok", "none": "sla-none"}[sla.state]
+    return (f'<td data-sortkey="{sla.age_hours:.4f}"><span class="sla {cls}">'
+            f'{esc(sla.label)}</span></td>')
+
+
 def _queue_table(conn, rows, overdue, session: Session, tz: ZoneInfo, *, now: str = "") -> str:
     if not rows:
-        return ("<p>No open cases match this view. That is a statement about this queue, "
-                "not about the network.</p>")
+        return ('<p class="empty">No open cases match this view. That is a statement about this '
+                "queue, not about the network.</p>")
+    from security_agent.capabilities.soc.analyst import attack_for
+
+    # data-sort marks a column console.js can sort; the severity and SLA cells carry data-sortkey so
+    # the sort is by real rank/age, not alphabetical. Columns are the ones an analyst triages on.
     out = [
-        "<table><tr><th>case</th><th>technique</th><th>severity</th><th>status</th>"
-        "<th>evidence</th><th>source</th><th>alerts</th><th>age</th><th>last alert</th>"
-        "<th>actions</th></tr>"
+        '<div class="tablewrap"><table id="queue-table"><thead><tr>'
+        '<th data-sort>#</th>'
+        '<th data-sort>severity</th>'
+        '<th data-sort>technique · ATT&amp;CK</th>'
+        '<th data-sort>status</th>'
+        '<th data-sort>SLA</th>'
+        '<th data-sort>source</th>'
+        '<th data-sort>owner</th>'
+        '<th data-sort>alerts</th>'
+        '<th data-sort>age</th>'
+        '<th>actions</th>'
+        '</tr></thead><tbody id="queue-rows">'
     ]
     for row in rows:
-        late = ' class="late"' if row["case_id"] in overdue else ""
         keys = row.keys() if hasattr(row, "keys") else []
+        late = " late" if row["case_id"] in overdue else ""
         technique = row["technique"] if "technique" in keys else "other"
-        honey = " 🍯" if row["is_honeytoken"] else ""
-        # The case id links to its full journey (GET /case/<id>): the alerts, the events behind
-        # them and the triage trail that the queue row only summarises.
+        honey = ' <span title="honeytoken">🍯</span>' if row["is_honeytoken"] else ""
+        attack = attack_for(technique)
+        assignee = (row["assignee"] if "assignee" in keys else None) or ""
+        owner = (f'<span class="owner">{esc(assignee)}</span>' if assignee
+                 else '<span class="none">unassigned</span>')
+        capped = (f' <span class="meta">(+{esc(row["suppressed_overflow"])})</span>'
+                  if row["suppressed_overflow"] else "")
         out.append(
-            f'<tr{late}><td><a class="nav" href="/case/{int(row["case_id"])}">'
+            f'<tr class="qrow{late}" data-href="/case/{int(row["case_id"])}">'
+            f'<td class="mono"><a class="nav" href="/case/{int(row["case_id"])}">'
             f'{esc(row["case_id"])}</a></td>'
-            f"<td>{esc(_technique_label(technique))}{honey}</td>"
-            f"<td>{esc(row['severity'])}</td>"
-            f"<td>{esc(row['status'])}</td>"
-            f"<td>{esc(row['evidence_state'])}</td>"
-            # The source address was chosen by whoever sent the request.
-            f"<td>{attacker_controlled(row['source_ip'])}</td>"
-            f"<td>{esc(row['alert_count'])}"
-            + (f" (+{esc(row['suppressed_overflow'])} capped)" if row["suppressed_overflow"] else "")
-            + "</td>"
-            f"<td>{esc(_age(row['last_alert_at'], now)) if now else ''}</td>"
-            f"<td>{esc(_local_time(row['last_alert_at'], tz))}</td>"
+            f'<td data-sortkey="{_sev_rank(row["severity"])}">{_sev_chip(row["severity"])}</td>'
+            f'<td>{esc(_technique_label(technique))}{honey}'
+            f'<span class="attack">{esc(attack.id)}</span></td>'
+            f"<td>{_status_badge(row['status'])}</td>"
+            + _sla_cell(row["severity"], row["opened_at"] if "opened_at" in keys else None, now)
+            + f"<td>{attacker_controlled(row['source_ip'])}</td>"
+            f"<td>{owner}</td>"
+            f'<td class="mono num" data-sortkey="{int(row["alert_count"])}">'
+            f'{esc(row["alert_count"])}{capped}</td>'
+            f'<td class="mono" data-sortkey="{_age_seconds(row["last_alert_at"], now) if now else 0}">'
+            f'{esc(_age(row["last_alert_at"], now)) if now else ""}</td>'
             f"<td>{_action_form(row['case_id'], session)}</td></tr>"
         )
-    out.append("</table>")
+    out.append("</tbody></table></div>")
     return "".join(out)
 
 
@@ -1651,7 +1813,31 @@ ACTION_LABELS = {
     "promote_tier2": "Escalate (tier 2)",
     "decline": "Decline",
     "dismiss": "Dismiss (benign)",
+    "assign_me": "Assign to me",
+    "unassign": "Unassign",
+    "close_true_positive": "Close — True positive",
+    "close_false_positive": "Close — False positive",
+    "add_note": "Add note",
 }
+
+#: How each action button is coloured: `primary` (accent — the routine forward actions), `danger`
+#: (red — confirming something malicious, or declining), or neutral (everything else).
+_ACTION_KIND = {
+    "approve_recommendation": "primary",
+    "approve_pentest_check": "primary",
+    "assign_me": "primary",
+    "close_true_positive": "danger",
+    "decline": "danger",
+}
+
+#: The action buttons grouped the way an analyst works a case, each group a labelled row.
+_ACTION_GROUPS = (
+    ("Ownership", ("assign_me", "unassign")),
+    ("Triage", ("approve_recommendation", "approve_pentest_check", "one_more_round",
+                "promote_tier2", "decline")),
+    ("Close", ("close_true_positive", "close_false_positive", "dismiss")),
+    ("Note", ("add_note",)),
+)
 
 
 def _action_form(case_id: int, session: Session, *, compact: bool = True) -> str:
@@ -1673,29 +1859,33 @@ def _action_form(case_id: int, session: Session, *, compact: bool = True) -> str
             '<button type="submit">record</button></form>'
         )
 
-    # Front-and-centre: a button per action (same name="action", so the clicked one is submitted).
-    buttons = []
-    for a in ACTIONS:
-        kind = ("primary" if a.startswith("approve")
-                else "danger" if a in ("dismiss", "decline")
-                else "")
-        buttons.append(
-            f'<button type="submit" name="action" value="{esc(a)}" class="act {kind}">'
-            f"{esc(ACTION_LABELS.get(a, a))}</button>"
+    # Front-and-centre: a button per action (same name="action", so the clicked one is submitted),
+    # laid out in the groups an analyst works in — ownership, triage, close, note.
+    groups_html = []
+    for group_label, actions in _ACTION_GROUPS:
+        buttons = "".join(
+            f'<button type="submit" name="action" value="{esc(a)}" '
+            f'class="act {_ACTION_KIND.get(a, "")}">{esc(ACTION_LABELS.get(a, a))}</button>'
+            for a in actions
+        )
+        groups_html.append(
+            f'<div class="act-group"><span class="act-group-l">{esc(group_label)}</span>'
+            f'<div class="act-row">{buttons}</div></div>'
         )
     return (
         f'<form method="post" action="/case/{int(case_id)}/action" class="actions">'
         f'<input type="hidden" name="csrf" value="{esc(session.csrf)}">'
         '<div class="act-inputs">'
-        '<label>Reason <input name="reason" placeholder="required to decline / dismiss / escalate">'
-        "</label>"
+        '<label>Reason / note <input name="reason" '
+        'placeholder="required to decline, close, escalate, or add a note"></label>'
         '<label>Benign evidence <input name="evidence" '
         'placeholder="required to dismiss — what proves it benign"></label>'
         "</div>"
-        '<div class="act-row">' + "".join(buttons) + "</div>"
-        '<p class="meta">The agent only ever recommends — these buttons are where a person decides. '
-        "Decline, dismiss and escalate need a reason; dismiss also needs the evidence that it is "
-        "benign (§16).</p>"
+        + "".join(groups_html)
+        + '<p class="meta">The agent only ever recommends — these buttons are where a person '
+        "decides, and nothing is carried out in the world. Decline, close (any disposition), "
+        "escalate and notes need a reason; dismiss also needs the evidence that it is benign "
+        "(§16).</p>"
         "</form>"
     )
 
@@ -1728,6 +1918,10 @@ def _page(title: str, body: str, *, refresh_seconds: int | None = None) -> str:
         + (f"<meta http-equiv=\"refresh\" content=\"{int(refresh_seconds)}\">"
            if refresh_seconds else "")
         + f"<title>{esc(title)} — ADS-TEK Security Agent</title>"
+        # The one self-hosted script. `defer` so it runs after the DOM is parsed. It progressively
+        # enhances pages that carry its hooks (the queue's live region, sortable tables); on a page
+        # without them it does nothing, and with JS off every page still works as plain HTML+forms.
+        "<script src=\"/static/console.js\" defer></script>"
         "<style>"
         ":root{--bg:#0b0f16;--panel:#131a25;--panel2:#0e141e;--line:#1f2a3a;--ink:#e8edf4;"
         "--dim:#95a3ba;--faint:#5d6b82;--accent:#6ea8fe;--good:#39c07d;--warn:#f0b24a;--bad:#f06a74;"
@@ -1774,6 +1968,60 @@ def _page(title: str, body: str, *, refresh_seconds: int | None = None) -> str:
         # attacker-controlled text: unmistakable red, mono, dotted underline -- the footer's promise.
         ".attacker{color:var(--bad);background:#1a0d0f;border-bottom:1px dotted var(--bad);"
         "border-radius:3px;padding:0 .2em;font-family:var(--mono)}.none{color:var(--faint)}"
+        # --- the console (2026-12-13): toolbar, chips, badges, SLA, sortable/clickable rows -------
+        ".mono{font-family:var(--mono)}.num{text-align:right}"
+        ".empty{color:var(--dim);background:var(--panel2);border:1px solid var(--line);"
+        "border-radius:10px;padding:1rem}"
+        # toolbar above the live table
+        ".toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 12px}"
+        "#q-filter{flex:1 1 260px;max-width:360px;margin:0}"
+        ".live-note{display:flex;align-items:center;gap:6px}"
+        ".live-dot{width:8px;height:8px;border-radius:50%;background:var(--good);display:inline-block;"
+        "box-shadow:0 0 0 0 var(--good)}"
+        ".live-dot.pulse{animation:ping 1.1s ease-out}"
+        "@keyframes ping{0%{box-shadow:0 0 0 0 #39c07d88}100%{box-shadow:0 0 0 7px #39c07d00}}"
+        "kbd{font-family:var(--mono);font-size:10.5px;background:var(--panel2);border:1px solid "
+        "var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;color:var(--dim)}"
+        # sortable headers + clickable rows
+        ".tablewrap{overflow-x:auto;border-radius:12px}"
+        "#queue-table th[data-sort]{cursor:pointer;user-select:none;white-space:nowrap}"
+        "#queue-table th[data-sort]:hover{color:var(--accent)}"
+        "#queue-table th[aria-sort=ascending]::after{content:' ▲';color:var(--accent)}"
+        "#queue-table th[aria-sort=descending]::after{content:' ▼';color:var(--accent)}"
+        ".qrow{cursor:pointer}.qrow:hover{background:#121c2b}"
+        ".qrow.row-sel{background:#15233a;box-shadow:inset 3px 0 0 var(--accent)}"
+        # severity chips
+        ".chip{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;"
+        "letter-spacing:.3px;border:1px solid transparent;white-space:nowrap}"
+        ".sev-critical{background:#2a0e12;color:#ff9aa3;border-color:#f06a7455}"
+        ".sev-high{background:#2a1c0a;color:#f6c477;border-color:#f0b24a55}"
+        ".sev-medium{background:#2a2608;color:#ece08a;border-color:#d9cf5a44}"
+        ".sev-low{background:#0e2130;color:#9fcbe6;border-color:#6ea8fe44}"
+        ".sev-info{background:#161d28;color:var(--dim);border-color:var(--line)}"
+        # status badges
+        ".badge{display:inline-block;font-size:10.5px;text-transform:uppercase;letter-spacing:.4px;"
+        "padding:2px 7px;border-radius:5px;border:1px solid var(--line);color:var(--dim);"
+        "background:var(--panel2);white-space:nowrap}"
+        ".st-needs{color:#f6c477;border-color:#f0b24a55}.st-triaging{color:#9fcbe6;border-color:#6ea8fe55}"
+        ".st-new{color:var(--dim)}.st-closed{color:var(--faint)}"
+        # SLA pill
+        ".sla{font-size:11px;font-family:var(--mono);padding:1px 7px;border-radius:5px;white-space:nowrap}"
+        ".sla-breached{background:#2a0e12;color:#ff9aa3}.sla-soon{background:#2a1c0a;color:#f6c477}"
+        ".sla-ok{background:#0f2418;color:#8fe3b4}.sla-none{color:var(--faint)}"
+        # ATT&CK id next to the technique; owner
+        ".attack{display:inline-block;font-family:var(--mono);font-size:10.5px;color:var(--faint);"
+        "margin-left:6px}.owner{color:var(--ink)}"
+        # grouped action rows on the case page
+        ".act-group{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:.35rem 0}"
+        ".act-group-l{font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--faint);"
+        "min-width:70px}"
+        # verdict/observable panels on the case page
+        ".panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;"
+        "padding:12px 14px;margin:0 0 14px}"
+        # responsive: tiles/toolbar already wrap; the dense table scrolls sideways on a phone
+        "@media(max-width:760px){body{padding:14px 10px 40px}.tile{min-width:72px;padding:6px 9px}"
+        ".tile-v{font-size:16px}#q-filter{max-width:none}.live-note{font-size:10px}"
+        "th,td{padding:7px 8px}}"
         # notices
         ".warn{background:#1a150a;border-left:3px solid var(--warn);color:#f3d9a6;"
         "padding:.6rem .8rem;border-radius:0 8px 8px 0}.bad{color:var(--bad)}"

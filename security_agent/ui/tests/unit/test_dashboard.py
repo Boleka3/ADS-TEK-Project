@@ -119,11 +119,16 @@ def test_a_payload_in_a_case_field_renders_inert(lab) -> None:
 # --- the headers -------------------------------------------------------------------------------
 
 
-def test_the_csp_forbids_script_entirely() -> None:
-    """An escaping mistake must not also be code execution."""
+def test_the_csp_allows_only_our_own_self_hosted_script() -> None:
+    """The console runs one self-hosted script (2026-12-13), so the CSP allows `script-src 'self'`
+    — and NOTHING more: no inline script (so an escaping slip still cannot execute), no remote/CDN
+    origin, no eval. That is the whole point of keeping it 'self' rather than relaxing further."""
     assert "default-src 'none'" in CSP
-    assert "script-src" not in CSP, "with default-src 'none' and no script-src, no script loads"
+    assert "script-src 'self'" in CSP, "the one self-hosted console script is allowed"
+    assert "'unsafe-inline'" not in CSP.split("script-src")[1].split(";")[0], \
+        "inline script must stay forbidden — attacker text must never execute"
     assert "unsafe-eval" not in CSP
+    assert "http://" not in CSP and "https://" not in CSP, "no remote origin is allowed"
 
 
 def test_the_security_headers_are_on_every_response(lab) -> None:
@@ -977,13 +982,22 @@ def test_the_configured_allow_list_reaches_the_approval_path() -> None:
 # login, review-queue and every Ask-answer state.
 
 
-def test_rendered_pages_fetch_no_remote_asset_and_run_no_script(lab, tmp_path) -> None:
+#: The console's one allowed script: self-hosted, same-origin, no inline body. Every page may carry
+#: exactly this tag and nothing else script-shaped.
+SELF_SCRIPT = '<script src="/static/console.js" defer></script>'
+
+
+def test_rendered_pages_fetch_no_remote_asset_and_run_no_inline_script(lab, tmp_path) -> None:
     client, db, _tmp = lab
-    forbidden = ("<script", "<link", "@import", "url(")
+    forbidden = ("<link", "@import", "url(", "http://", "https://")
 
     def clean(where: str, text: str) -> None:
+        # The ONE self-hosted console script is allowed; strip it, then nothing script-shaped may
+        # remain (no inline <script>, no second/remote src) and no remote asset of any kind.
+        stripped = text.replace(SELF_SCRIPT, "")
+        assert "<script" not in stripped, f"only the self-hosted console script is allowed in {where}"
         for bad in forbidden:
-            assert bad not in text, f"{bad!r} must not appear in {where}"
+            assert bad not in stripped, f"{bad!r} must not appear in {where}"
 
     clean("the login page", client.get("/login").text)  # unauthenticated
     page, _csrf = _sign_in(client)
@@ -1005,18 +1019,21 @@ def test_rendered_pages_fetch_no_remote_asset_and_run_no_script(lab, tmp_path) -
 
 
 def test_the_review_queue_auto_refreshes_but_login_and_ask_do_not(lab) -> None:
-    """The live-monitor queue reloads itself (a `<meta http-equiv="refresh">`, not script -- the CSP
-    runs no JavaScript) so an operator watching an attack sees the counts climb. Login and the Ask
-    page must NOT: a reload would wipe a half-typed password or question."""
+    """The live-monitor queue updates in place: console.js re-fetches and swaps the #queue-live
+    region every QUEUE_REFRESH_SECONDS (no full-page reload, so the filter/sort/scroll survive). The
+    hook is a `data-refresh` attribute. Login and the Ask page carry no live region — a refresh
+    would wipe a half-typed password or question. (The old `<meta refresh>` is gone.)"""
     client, _db, _tmp = lab
     assert QUEUE_REFRESH_SECONDS > 0
-    tag = 'http-equiv="refresh"'
 
-    assert tag not in client.get("/login").text, "login must not reload itself"
+    login = client.get("/login").text
+    assert 'id="queue-live"' not in login and 'http-equiv="refresh"' not in login
     page, _csrf = _sign_in(client)
-    assert tag in page.text, "the review queue must auto-refresh for live monitoring"
-    assert f'content="{QUEUE_REFRESH_SECONDS}"' in page.text
-    assert tag not in client.get("/ask").text, "the Ask page must not reload mid-question"
+    assert 'id="queue-live"' in page.text, "the queue needs a live region for console.js to refresh"
+    assert f'data-refresh="{QUEUE_REFRESH_SECONDS}"' in page.text
+    assert 'http-equiv="refresh"' not in page.text, "no meta-refresh; JS updates in place now"
+    ask = client.get("/ask").text
+    assert 'id="queue-live"' not in ask, "the Ask page must not live-refresh mid-question"
 
 
 def test_the_review_queue_can_sort_by_recent_activity(lab) -> None:
@@ -1044,8 +1061,8 @@ def test_the_review_queue_can_sort_by_recent_activity(lab) -> None:
     conn.close()
 
     def case_order(page_text: str) -> list[int]:
-        # the case id is the first <td> of each row, now a link to the case's detail page
-        return [int(n) for n in re.findall(r'<tr[^>]*><td><a [^>]*>(\d+)</a></td>', page_text)]
+        # each queue row carries data-href="/case/N" (the whole row is clickable in the console)
+        return [int(n) for n in re.findall(r'data-href="/case/(\d+)"', page_text)]
 
     _p, _c = _sign_in(client)  # default app = priority order
     priority_ids = case_order(client.get("/").text)
@@ -1087,17 +1104,17 @@ def test_an_unknown_queue_order_falls_back_to_the_default_and_never_reaches_sql(
         conn.close()
 
 
-def test_the_review_queue_shows_last_alert_in_the_configured_timezone(lab) -> None:
+def test_the_case_page_shows_times_in_the_configured_timezone(lab) -> None:
     """Storage/correlation always use UTC (ingest §9); the dashboard displays `ui.timezone`
-    (default UTC) so an operator watching a live attack reads a real wall-clock time, not a raw
-    UTC ISO string they have to convert by hand."""
+    (default UTC) so an operator reads a real wall-clock time, not a raw UTC ISO string. The queue
+    now shows relative age; the absolute wall-clock times live on the case page, so that is where
+    this is pinned."""
     from fastapi.testclient import TestClient
 
     client, db, tmp = lab
-    # default app (no display_timezone passed) renders the fixture case's last_alert_at (NOW,
-    # 2026-12-02T12:00:00Z) as plain UTC.
+    # default app (no display_timezone passed) renders the fixture case's timestamps as plain UTC.
     _p, _c = _sign_in(client)
-    utc_page = client.get("/").text
+    utc_page = client.get("/case/1").text
     assert "2026-12-02 12:00:00 UTC" in utc_page
     assert "2026-12-02T12:00:00.000000Z" not in utc_page  # raw ISO string is gone, not just appended
 
@@ -1111,7 +1128,7 @@ def test_the_review_queue_shows_last_alert_in_the_configured_timezone(lab) -> No
     )
     _sign_in(cairo)
     # Africa/Cairo is UTC+2 year-round (no DST since 2023): 12:00 UTC -> 14:00 EET.
-    assert "2026-12-02 14:00:00 EET" in cairo.get("/").text
+    assert "2026-12-02 14:00:00 EET" in cairo.get("/case/1").text
 
 
 def test_an_unknown_timezone_falls_back_to_utc_instead_of_crashing_the_page(lab) -> None:
@@ -1126,7 +1143,8 @@ def test_an_unknown_timezone_falls_back_to_utc_instead_of_crashing_the_page(lab)
     )
     bad = TestClient(app, base_url=f"http://{BIND_HOST}:{BIND_PORT}")
     _sign_in(bad)
-    page = bad.get("/")
+    assert bad.get("/").status_code == 200           # queue still renders
+    page = bad.get("/case/1")                         # absolute times live on the case page
     assert page.status_code == 200
     assert "2026-12-02 12:00:00 UTC" in page.text
 
@@ -1215,10 +1233,11 @@ def test_the_report_page_runs_no_script_and_fetches_nothing_remote(lab) -> None:
         client.get("/report"),
         client.post("/report", data={"csrf": csrf, "window": "24h", "tier": "engineer"}),
     ):
-        assert "<script" not in page.text
-        assert "<link" not in page.text
-        assert "@import" not in page.text
-        assert "url(" not in page.text
+        stripped = page.text.replace(SELF_SCRIPT, "")
+        assert "<script" not in stripped, "only the self-hosted console script is allowed"
+        assert "<link" not in stripped
+        assert "@import" not in stripped
+        assert "url(" not in stripped
 
 
 def test_a_generated_report_is_saved_where_it_was_told_and_nowhere_else(lab, tmp_path) -> None:
@@ -1518,13 +1537,14 @@ def test_the_status_bar_reports_live_counts(lab) -> None:
         assert label in page.text, f"status bar is missing the {label!r} tile"
 
 
-def test_the_queue_has_technique_and_age_columns(lab) -> None:
+def test_the_queue_has_technique_attack_and_age_columns(lab) -> None:
     client, db, _tmp = lab
     _add_case(db, 2, technique="sql-injection")
     page, _ = _sign_in(client)
-    assert "<th>technique</th>" in page.text
-    assert "<th>age</th>" in page.text
+    assert "technique · ATT&amp;CK" in page.text
+    assert ">age</th>" in page.text
     assert "SQL injection" in page.text, "the technique label must render, not the raw slug"
+    assert "T1190" in page.text, "the ATT&CK id must show next to the technique"
 
 
 def test_the_queue_filters_by_technique(lab) -> None:
@@ -1615,3 +1635,81 @@ def test_the_case_page_has_a_button_per_decision(lab) -> None:
         assert f'name="action" value="{action}"' in page, f"{action} needs its own button"
     assert 'class="actions"' in page
     assert "Benign evidence" in page, "dismiss still needs its evidence input (§16)"
+
+
+# --- the analyst-workflow actions: assign, disposition, note ------------------------------------
+
+
+def _do_action(client, case_id, action, *, reason="", evidence=""):
+    _page, csrf = _sign_in(client)
+    return client.post(
+        f"/case/{case_id}/action",
+        data={"action": action, "csrf": csrf, "reason": reason, "evidence": evidence},
+        follow_redirects=False,
+    )
+
+
+def _case_row(db, case_id):
+    conn = store.connect(db)
+    try:
+        conn.row_factory = __import__("sqlite3").Row
+        return conn.execute("SELECT * FROM cases WHERE case_id=?", (case_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def test_assign_to_me_sets_the_owner_and_stays_on_the_case(lab) -> None:
+    client, db, _tmp = lab
+    resp = _do_action(client, 1, "assign_me")
+    assert resp.status_code == 303 and resp.headers["location"] == "/case/1"
+    assert _case_row(db, 1)["assignee"] == "boleka"
+
+
+def test_unassign_clears_the_owner(lab) -> None:
+    client, db, _tmp = lab
+    _do_action(client, 1, "assign_me")
+    _do_action(client, 1, "unassign")
+    assert _case_row(db, 1)["assignee"] is None
+
+
+def test_close_true_positive_records_status_and_disposition(lab) -> None:
+    client, db, _tmp = lab
+    resp = _do_action(client, 1, "close_true_positive", reason="confirmed SQLi, WAF bypassed")
+    assert resp.status_code == 303 and resp.headers["location"] == "/"
+    row = _case_row(db, 1)
+    assert row["status"] == "closed" and row["disposition"] == "true_positive"
+
+
+def test_close_false_positive_records_its_disposition(lab) -> None:
+    client, db, _tmp = lab
+    _do_action(client, 1, "close_false_positive", reason="rule misfired on a benign query")
+    row = _case_row(db, 1)
+    assert row["status"] == "closed" and row["disposition"] == "false_positive"
+
+
+def test_dismiss_now_records_the_benign_disposition(lab) -> None:
+    client, db, _tmp = lab
+    _do_action(client, 1, "dismiss", reason="authorised scanner", evidence="scan from our IP")
+    row = _case_row(db, 1)
+    assert row["status"] == "closed" and row["disposition"] == "benign"
+
+
+def test_a_disposition_close_requires_a_reason(lab) -> None:
+    client, _db, _tmp = lab
+    resp = _do_action(client, 1, "close_true_positive", reason="")
+    assert resp.status_code == 400, "closing with a disposition must state why"
+
+
+def test_a_note_requires_text_and_is_recorded_in_the_ledger(lab) -> None:
+    client, db, tmp = lab
+    assert _do_action(client, 1, "add_note", reason="").status_code == 400
+    resp = _do_action(client, 1, "add_note", reason="handing off to night shift")
+    assert resp.status_code == 303 and resp.headers["location"] == "/case/1"
+    conn = store.connect(db)
+    try:
+        hit = conn.execute(
+            "SELECT result FROM ledger WHERE action='ui_add_note' AND case_id='1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert hit is not None and "night shift" in hit[0]
