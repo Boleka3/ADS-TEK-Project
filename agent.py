@@ -39,6 +39,7 @@ from tools_registry import (
     discover_forms,
     discover_known_post_endpoints_juiceshop,
     ensure_local_url,
+    form_login,
     is_valid_discovered_url,
     register_and_login_juiceshop,
     resolve_wordlist,
@@ -1029,12 +1030,70 @@ def _execute_tool_step(
     return memory_context_blocks
 
 
+def _apply_authentication(
+    target: str,
+    *,
+    auth_header: str | None,
+    juiceshop_auto_login: bool,
+    username: str | None = None,
+    password: str | None = None,
+    login_url: str | None = None,
+    username_field: str | None = None,
+    password_field: str | None = None,
+    credential_role: str | None = None,
+) -> None:
+    """Resolve one credential for this run and apply it to every tool call.
+
+    Precedence: an explicit username/password form-login (works on any real
+    target) is tried first; if it cannot authenticate, a supplied auth token is
+    the fallback, then Juice Shop auto-login. Nothing is sent on the operator's
+    behalf unless they supplied one of these. The credential value itself
+    (token / cookie / password) is never printed to the run log.
+    """
+    role = f" as {credential_role}" if credential_role else ""
+    if username and password:
+        header = form_login(target, login_url, username, password, username_field, password_field)
+        if header:
+            set_auth_header(header)
+            print(f"Authentication: logged in{role} via form-login; "
+                  "every tool call now carries that session.")
+            return
+        fallback = (
+            "falling back to the supplied auth token." if auth_header
+            else "falling back to Juice Shop auto-login." if juiceshop_auto_login
+            else "continuing unauthenticated."
+        )
+        print(f"Authentication: form-login{role} could not authenticate; {fallback}")
+    if auth_header:
+        set_auth_header(auth_header)
+        print("Authentication: using the supplied auth token for every tool call.")
+        return
+    if juiceshop_auto_login:
+        token_header = register_and_login_juiceshop(target)
+        if token_header:
+            set_auth_header(token_header)
+            print("Authentication: registered a throwaway Juice Shop account and logged in; "
+                  "every tool call now carries that session.")
+        else:
+            print("Authentication: Juice Shop auto-login failed; continuing unauthenticated.")
+        return
+    if not (username and password):
+        print("Authentication: none supplied; tools will only see the unauthenticated surface "
+              "(supply credentials, an auth token, or Juice Shop auto-login to test behind a login).")
+
+
 def run_agent(
     target: str = DEFAULT_TARGET,
     max_steps: int = 10,
     authorized: bool = False,
     auth_header: str | None = None,
     juiceshop_auto_login: bool = False,
+    username: str | None = None,
+    password: str | None = None,
+    login_url: str | None = None,
+    username_field: str | None = None,
+    password_field: str | None = None,
+    credential_role: str | None = None,
     output_dir: Path | None = None,
     interactive_verify: bool = True,
     should_stop: Callable[[], bool] | None = None,
@@ -1076,20 +1135,17 @@ def run_agent(
     # Authenticated testing: without this, every tool only ever sees the small,
     # unauthenticated surface of the app. Confirmed live on Juice Shop: GET
     # /rest/basket/6 returns 401 with no header, 200 with real data with one.
-    if auth_header:
-        set_auth_header(auth_header)
-        print(f"Authentication: using the supplied --auth-header for every tool call.")
-    elif juiceshop_auto_login:
-        token_header = register_and_login_juiceshop(target)
-        if token_header:
-            set_auth_header(token_header)
-            print("Authentication: registered a throwaway Juice Shop account and logged in; "
-                  "every tool call now carries that session.")
-        else:
-            print("Authentication: Juice Shop auto-login failed; continuing unauthenticated.")
-    else:
-        print("Authentication: none supplied; tools will only see the unauthenticated surface "
-              "(pass --auth-header or --juiceshop-auto-login to test behind a login).")
+    _apply_authentication(
+        target,
+        auth_header=auth_header,
+        juiceshop_auto_login=juiceshop_auto_login,
+        username=username,
+        password=password,
+        login_url=login_url,
+        username_field=username_field,
+        password_field=password_field,
+        credential_role=credential_role,
+    )
 
     started_at = utc_now()
     _set_run_id(out_dir, started_at)
@@ -1212,6 +1268,12 @@ def run_full_scan(
     authorized: bool = False,
     auth_header: str | None = None,
     juiceshop_auto_login: bool = False,
+    username: str | None = None,
+    password: str | None = None,
+    login_url: str | None = None,
+    username_field: str | None = None,
+    password_field: str | None = None,
+    credential_role: str | None = None,
     max_actions: int = 500,
     output_dir: Path | None = None,
     should_stop: Callable[[], bool] | None = None,
@@ -1274,20 +1336,17 @@ def run_full_scan(
             "nothing to scan. Confirm the host/port is up and the URL is correct."
         ) from exc
 
-    if auth_header:
-        set_auth_header(auth_header)
-        print("Authentication: using the supplied --auth-header for every tool call.")
-    elif juiceshop_auto_login:
-        token_header = register_and_login_juiceshop(target)
-        if token_header:
-            set_auth_header(token_header)
-            print("Authentication: registered a throwaway Juice Shop account and logged in; "
-                  "every tool call now carries that session.")
-        else:
-            print("Authentication: Juice Shop auto-login failed; continuing unauthenticated.")
-    else:
-        print("Authentication: none supplied; tools will only see the unauthenticated surface "
-              "(pass --auth-header or --juiceshop-auto-login to test behind a login).")
+    _apply_authentication(
+        target,
+        auth_header=auth_header,
+        juiceshop_auto_login=juiceshop_auto_login,
+        username=username,
+        password=password,
+        login_url=login_url,
+        username_field=username_field,
+        password_field=password_field,
+        credential_role=credential_role,
+    )
 
     started_at = utc_now()
     _set_run_id(out_dir, started_at)

@@ -135,6 +135,124 @@ def register_and_login_juiceshop(target: str) -> str | None:
         return None
 
 
+# Response shapes a JWT can appear under, and hidden-field name hints that carry
+# a CSRF/anti-forgery token. Kept generic so one helper serves most real sites'
+# login pages (HTML form-POST or JSON-API) without any per-site code.
+_JWT_JSON_KEYS = ("token", "access_token", "accessToken", "jwt", "id_token", "idToken")
+_CSRF_FIELD_HINTS = ("csrf", "token", "authenticity", "xsrf", "_token")
+
+
+def _extract_jwt(data: Any) -> str | None:
+    """Pull a bearer token out of a decoded JSON login response, if present.
+
+    Checks the common top-level keys plus one level of the usual nesting
+    ({"authentication": {"token": ...}}, {"data": {"token": ...}}, ...).
+    """
+    if isinstance(data, dict):
+        for key in _JWT_JSON_KEYS:
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                return value
+        for container in ("authentication", "data", "result", "user"):
+            nested = data.get(container)
+            if isinstance(nested, dict):
+                found = _extract_jwt(nested)
+                if found:
+                    return found
+    return None
+
+
+def form_login(
+    target: str,
+    login_url: str | None,
+    username: str,
+    password: str,
+    username_field: str | None = None,
+    password_field: str | None = None,
+) -> str | None:
+    """Log into a real site with a username/password and return an auth header line.
+
+    Generic (not Juice-Shop-specific): handles standard HTML form-POST logins and
+    JSON-API logins. Returns an "Authorization: Bearer <jwt>" line when the
+    response carries a token, else a "Cookie: <session>" line when the login set
+    session cookies, else None. Scope-locked to the target origin, so credentials
+    are never sent to another host. Never raises and never logs the credentials;
+    on anything unexpected it returns None and the run simply continues
+    unauthenticated. SSO/OAuth-redirect logins and MFA are out of reach here —
+    use an auth token (CURRENT_AUTH_HEADER) for those.
+    """
+    if not username or not password:
+        return None
+    base = target.rstrip("/")
+    # Resolve the login endpoint. An operator-supplied one must be on the target
+    # origin; otherwise find the first same-origin POST form carrying a
+    # password-type field (a real login form) and borrow its action + field names.
+    if login_url:
+        if not is_valid_discovered_url(login_url, target):
+            return None
+        post_url = login_url
+        form_page_url = login_url
+    else:
+        post_url = None
+        form_page_url = base
+        try:
+            for form in discover_forms(base):
+                fields = form.get("fields") or []
+                if any("pass" in f.lower() for f in fields):
+                    post_url = form["url"]
+                    if username_field is None:
+                        username_field = next(
+                            (f for f in fields if any(h in f.lower() for h in ("user", "email", "login", "name"))),
+                            None,
+                        )
+                    if password_field is None:
+                        password_field = next((f for f in fields if "pass" in f.lower()), None)
+                    break
+        except Exception:
+            post_url = None
+        if not post_url:
+            return None
+    user_key = username_field or "username"
+    pass_key = password_field or "password"
+
+    session = requests.Session()
+    # Fetch the login page first so any CSRF/anti-forgery hidden token and the
+    # initial cookies are captured and replayed on the POST.
+    hidden: dict[str, str] = {}
+    try:
+        page = session.get(form_page_url, timeout=REQUEST_TIMEOUT)
+        for match in re.finditer(r"<input[^>]*type=[\"']hidden[\"'][^>]*>", page.text, re.IGNORECASE):
+            tag = match.group(0)
+            name_m = re.search(r"name=[\"']([^\"']+)[\"']", tag, re.IGNORECASE)
+            if not name_m or not any(h in name_m.group(1).lower() for h in _CSRF_FIELD_HINTS):
+                continue
+            value_m = re.search(r"value=[\"']([^\"']*)[\"']", tag, re.IGNORECASE)
+            hidden[name_m.group(1)] = value_m.group(1) if value_m else ""
+    except Exception:
+        pass
+
+    body = {user_key: username, pass_key: password, **hidden}
+    # Try a JSON body first (modern APIs), then a classic form-encoded POST.
+    for kwargs in ({"json": body}, {"data": body}):
+        try:
+            resp = session.post(post_url, timeout=REQUEST_TIMEOUT, allow_redirects=True, **kwargs)
+        except Exception:
+            continue
+        if resp.status_code >= 400:
+            continue
+        try:
+            token = _extract_jwt(resp.json())
+        except Exception:
+            token = None
+        if token:
+            return f"Authorization: Bearer {token}"
+        cookies = session.cookies.get_dict()
+        if cookies:
+            cookie_line = "; ".join(f"{name}={value}" for name, value in cookies.items())
+            return f"Cookie: {cookie_line}"
+    return None
+
+
 # --------------------------------------------------------------------------
 # POST-body discovery: real pentest tools only ever tested GET query-string
 # parameters, which structurally cannot find anything behind a form submission

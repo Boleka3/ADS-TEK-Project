@@ -496,8 +496,19 @@ function openNewScan() {
   const steps = h("input", { class: "input", type: "number", min: "1", max: "30", value: "10" });
   const actions = h("input", { class: "input", type: "number", min: "1", max: "5000", value: "500" });
   const authHdr = h("input", { class: "input", placeholder: "Authorization: Bearer …" });
+  const username = h("input", { class: "input", placeholder: "user@example.com", autocomplete: "off" });
+  const password = h("input", { class: "input", type: "password", placeholder: "••••••••", autocomplete: "new-password" });
+  const loginUrl = h("input", { class: "input", placeholder: "(optional) https://host/rest/user/login" });
+  const userField = h("input", { class: "input", placeholder: "(optional) field name, e.g. email" });
+  const passField = h("input", { class: "input", placeholder: "(optional) field name, e.g. password" });
+  const role = h("select", { class: "input" }, [
+    h("option", { value: "", text: "Role — label only (optional)" }),
+    h("option", { value: "user", text: "User" }),
+    h("option", { value: "admin", text: "Admin" }),
+  ]);
   const juice = h("input", { type: "checkbox", checked: true });
   const authorized = h("input", { type: "checkbox" });
+  const grid2 = (kids) => h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:8px" }, kids);
   const budgetField = h("div", { class: "field" }, [h("label", { text: "Max steps (agent)" }), steps, h("div", { class: "hint", text: "Upper bound on LLM-chosen actions." })]);
   const actionsField = h("div", { class: "field", style: "display:none" }, [h("label", { text: "Max actions (full)" }), actions, h("div", { class: "hint", text: "Safety ceiling for the deterministic sweep." })]);
   modeAgent.addEventListener("change", () => { budgetField.style.display = ""; actionsField.style.display = "none"; });
@@ -511,14 +522,21 @@ function openNewScan() {
     ])]),
     budgetField, actionsField,
     h("div", { class: "field" }, [h("label", { class: "check" }, [juice, h("span", {}, "Juice Shop auto-login (register a throwaway account)")])]),
-    h("div", { class: "field" }, [h("label", { text: "Auth header (optional)" }), authHdr]),
+    h("div", { class: "field" }, [
+      h("label", { text: "Login credentials (optional)" }),
+      h("div", { class: "hint", text: "Log in with a username/password to test the authenticated surface (user or admin). Works for standard form & JSON-API logins; sent only to the target, never stored or logged." }),
+      grid2([username, password]),
+      grid2([role, loginUrl]),
+      grid2([userField, passField]),
+    ]),
+    h("div", { class: "field" }, [h("label", { text: "Auth token / header (optional — SSO/MFA fallback)" }), authHdr, h("div", { class: "hint", text: "For SSO/MFA or any flow auto-login can’t handle: paste a live session token from your browser’s devtools, e.g. Authorization: Bearer eyJ…" })]),
     h("div", { class: "field" }, [h("label", { class: "check" }, [authorized, h("span", {}, [h("b", { text: "I am authorized to actively test this host." }), " Required for any non-loopback target."])])]),
   ]);
   const submit = h("button", { class: "btn btn--primary", value: "default" }, [icon("plus"), "Launch scan"]);
   submit.addEventListener("click", async (ev) => {
     ev.preventDefault();
     const mode = modeFull.checked ? "full" : "agent";
-    const payload = { target: target.value.trim(), mode, max_steps: +steps.value, max_actions: +actions.value, authorized: authorized.checked, juiceshop_auto_login: juice.checked, auth_header: authHdr.value.trim() || null };
+    const payload = { target: target.value.trim(), mode, max_steps: +steps.value, max_actions: +actions.value, authorized: authorized.checked, juiceshop_auto_login: juice.checked, auth_header: authHdr.value.trim() || null, username: username.value.trim() || null, password: password.value || null, login_url: loginUrl.value.trim() || null, username_field: userField.value.trim() || null, password_field: passField.value.trim() || null, credential_role: role.value || null };
     submit.disabled = true; submit.replaceChildren(h("span", { class: "spin" }), document.createTextNode(" Launching…"));
     try { const job = await api("/scans", { method: "POST", body: JSON.stringify(payload) }); closeDialog(); notify("Scan launched", "Run " + job.job_id.slice(0, 8) + " is queued.", "ok"); location.hash = "#/scan/" + job.job_id; }
     catch (e) { submit.disabled = false; submit.replaceChildren(icon("plus"), document.createTextNode(" Launch scan")); notify("Could not start scan", e.message, "err"); }
