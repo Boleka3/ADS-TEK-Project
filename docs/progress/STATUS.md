@@ -1,9 +1,103 @@
 # STATUS — ADS-TEK Security Agent
 
-**Updated:** 2026-12-10 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
-P0, P2 built · P3 started · **`pytest -m unit`: 1,377 passed** · `./scripts/ci.sh --model-free`:
+**Updated:** 2026-12-12 · **Phases:** S0 done · **P1 PASSED — signed off by Boleka 2026-12-05** ·
+P0, P2 built · P3 started · **`pytest -m unit`: 1,414 passed** · `./scripts/ci.sh --model-free`:
 **green, and no longer writes to `data/soc.db`** · **`pytest -m staging`: 11 passed against the
 live lab** · 68 rule-test cases
+
+**2026-12-13 — the SOC console: a mature, responsive, analyst-grade dashboard.** Boleka asked for
+the cases/logs view to work like a real SOC tool. He chose (explicit §16 CSP deviation) to allow
+self-hosted JavaScript for it; the XSS defences stay (every field escaped; CSP still blocks inline
+and remote script). `pytest -m unit`: 1,414 passed (+18). Verified live on a fresh clone of the real
+2.7 GB store (full v1→v3 migration), driven in a browser.
+
+- **New analyst data model** — `capabilities/soc/analyst.py` (pure, 11 tests): **MITRE ATT&CK/ATLAS
+  mapping** per technique (the shared language analysts triage in — indicative, tunable), **SLA**
+  policy (Critical 1h / High 4h / Medium 24h / Low 72h; on-track / due-soon / breached), and
+  **dispositions** (true_positive / false_positive / benign — the outcome a SOC reports on). Severity
+  names come from `core.scoring` (the ladder is never re-spelled — a guard test enforces it).
+- **Schema v2→v3** (additive migration, no case rewritten): `cases` gains `assignee` and
+  `disposition`. The migration is generalised (`_migrate_cases_columns`) and still rebuilds the
+  `cases_key` index; a migrated store is identical to a fresh one. Verified on the real store.
+- **Real analyst actions** — the §16 action set gains **assign-to-me / unassign**, **close with a
+  disposition** (true/false positive), and **add note**; `dismiss` now records the `benign`
+  disposition. Each still changes only the agent's own state and records to the ledger — nothing is
+  carried out in the world (§13 recommend-only). Reason required to close/decline/escalate/note;
+  dismiss still needs benign evidence. After a note/assign the console stays on the case.
+- **The console (self-hosted JS, `ui/static/console.js`, no build step, no dependency, nothing
+  fetched remotely)**: instant **text filter**, **click-to-sort** columns (severity by rank, SLA/age
+  by real duration via `data-sortkey`, not by label), **live refresh in place** (fetches the page,
+  swaps only `#queue-live`, so filter/sort/scroll survive — replaces the old full-page meta-refresh),
+  **keyboard nav** (`/` filter, `j`/`k` move, `o`/Enter open, `r` refresh), **clickable rows**. It
+  only reorders server-escaped DOM nodes — it never builds HTML from attacker data.
+- **Mature table**: severity **chips**, status **badges**, coloured **SLA** pills, **technique +
+  ATT&CK id**, **owner**, honeytoken marker; a toolbar with a live indicator; **responsive** (tiles
+  and toolbar wrap, the dense table scrolls on a phone).
+- **CSP** now `script-src 'self'; connect-src 'self'` — the one self-hosted script and its same-origin
+  polling, nothing else: **no inline script, no remote/CDN origin, no eval**, so attacker-written
+  text still cannot execute. The security tests were rewritten to pin this new guarantee.
+- **Verified live**: login → queue renders chips/badges/SLA/ATT&CK/owner on real data; filter
+  ("8 of 53 shown"), sort (alerts descending surfaces the 500-capped cases), and live refresh all
+  work with no console errors; the case page shows the grouped Ownership/Triage/Close/Note action
+  bar; v1→v3 migration applied cleanly to the 2.7 GB clone.
+
+**2026-12-12 (later) — ntfy now also pings HIGH cases, and carries safe context.** Boleka-approved
+§17 amendment. `reason_for` adds a `high` trigger (checked after `critical`, so a Critical case
+still reads "critical"; the floor is High — Medium/Low/Info still never ping unless the evidence
+says the attack succeeded). High pings at "default" ntfy priority, below honeytoken/Critical's
+"high", so the phone still ranks them. Each ping now carries the **technique** (a FIXED label from a
+closed set — "SQL injection", "XSS", "WAF rule hit", … — never attacker text) and the **alert
+count**, e.g. *"A High case opened. Case 41 (High). XSS, 5 alerts. Details on the dashboard."* IPs,
+URLs, payloads, usernames and log text still never leave the Mac (§17), and `assert_safe` re-checks
+every finished message — a test asserts every technique label passes it. `pytest -m unit`: 1,396
+passed (+5).
+
+**2026-12-12 — the four fixes Boleka asked for: real-time ntfy, per-technique cases, richer case
+detail, a reworked dashboard. `pytest -m unit`: 1,391 passed (+14). Verified live on a clone of the
+real 2.7 GB store (53 cases, 306 k alerts, 50 real verdicts).**
+
+- **§12 case key now includes the TECHNIQUE (Boleka-approved amendment, 2026-12-10).** Was
+  `source_ip + destination + 30-min window`, so a whole pentest scan from one IP collapsed into one
+  500-alert case. Now `source_ip + destination + technique + window`: SQLi, XSS, path-traversal, a
+  scanner, etc. from the same address are SEPARATE, each small enough to act on, and still linked as
+  a kill chain (linking never merges). `technique_of()` classifies from the rule title/tags, then
+  the CRS numeric id range. **Schema v1→v2**: `CaseBuilder.ensure_schema` adds the `technique`
+  column idempotently and rebuilds the `cases_key` index to include it (a migrated store is now
+  indistinguishable from a fresh one). **Forward-only: the 53 existing legacy cases keep showing
+  "Other"** — they were built before the split and are NOT back-filled (a single technique onto a
+  case that genuinely mixed several would be a fabrication). New alerts build per-technique cases.
+- **Real-time ntfy (§17).** Critical/honeytoken pings fired only inside triage, which is model-paced
+  (3 cases a pass) — so under a flood a Critical ping arrived minutes late or never. `detect_once`
+  now pings every touched case the INSTANT it opens, deciding the reason from the case's own fields
+  (no model). Dedup is unchanged (the ledger's `ntfy_ping` row, one per case), so triage never
+  double-pings. Proven with the REAL builder in `test_notifying.py`: a Critical case opens already
+  carrying Critical severity (open-then-attach), pings once, and a second pass pings zero.
+- **Richer case detail.** The case page now leads with an **Agent verdict** panel — verdict,
+  evidence state, how many searches ran / came back empty, the model's reasoning, and the
+  recommended actions — read from the latest `verdict` ledger row (keys matched against the real
+  store). Untriaged cases say "Not triaged yet" rather than showing blanks. A **linked cases**
+  section puts the kill chain / quiet-predecessor / same-source-honeytoken one click away. Reason
+  and recommendations go through `attacker_controlled` (escaped + labelled) like all stored text.
+- **Dashboard rework (§16).** A live **status bar** (open cases, Critical open, honeytokens, AI
+  backlog, waiting-for-you, alerts stored, last ntfy ping, last ingest); **technique + age** columns
+  and a honeytoken 🍯 marker in the queue; **technique/severity filters** (plain links, validated
+  against a fixed allow-list before SQL — a bogus `?technique=' OR 1=1` falls back to "all", never
+  reaches SQL); and **front-and-centre decision buttons** (one per action, Approve green,
+  Decline/Dismiss red) replacing the in-cell dropdown on the detail page.
+  - **`# TEMPORARY:` — none.** Two correctness points found and fixed during review: (1) the queue's
+    `?technique=` filter would 500 on an un-migrated v1 store (no column) — `run()` now runs
+    `CaseBuilder.ensure_schema()` at dashboard startup, so the page is safe whether the dashboard or
+    the loop starts first; (2) the ntfy tile read the DASHBOARD's env via `notify.enabled()`, which
+    is a different process from the loop that holds `NTFY_TOPIC` — it would say "off" while the loop
+    pinged. It now reads the ledger (`ntfy_ping` rows: `ok` = sent, `empty` = wanted-but-off),
+    showing the last ping the loop actually SENT. Both confirmed on the clone.
+- **Verified on a clone, not the live store.** Cloned `data/soc.db` (APFS copy; nothing had it
+  open), migrated the clone, and drove the real dashboard against it: `/`, `/feed`, `/case/<id>`,
+  `/?technique=xss`, `/?severity=Critical` all 200; `ensure_schema` twice = idempotent; the verdict
+  panel populated from real data (e.g. case 2: escalate / corroborated / 4 run, 1 empty); the status
+  bar showed the real last sent ping (2026-12-10 13:32 UTC). The live `data/soc.db` is migrated
+  automatically the next time the loop or dashboard starts (additive, the call the loop already
+  makes).
 
 **2026-12-10 — GitHub Actions was red on every push; two real bugs fixed; dashboard live feed → 200
 log lines.**

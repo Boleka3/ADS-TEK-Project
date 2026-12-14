@@ -36,6 +36,36 @@ class ScanRequest(BaseModel):
         default=False,
         description="Default Juice Shop target only: register a throwaway account and log in.",
     )
+    username: str | None = Field(
+        default=None,
+        description="Username/email to log in with (any real target). Combined with "
+        "`password` to obtain an authenticated session before scanning.",
+    )
+    password: str | None = Field(
+        default=None,
+        description="Password for `username`. Sent only to the target origin, never "
+        "logged, and never persisted to disk.",
+    )
+    login_url: str | None = Field(
+        default=None,
+        description="Login endpoint the credentials are POSTed to (e.g. "
+        "https://host/rest/user/login). Must be on the target origin. If omitted, "
+        "the first same-origin login form on the target is used.",
+        examples=["http://127.0.0.1:3000/rest/user/login"],
+    )
+    username_field: str | None = Field(
+        default=None,
+        description="Form/JSON field name for the username (default guessed, e.g. "
+        '"email" or "username").',
+    )
+    password_field: str | None = Field(
+        default=None, description='Form/JSON field name for the password (default "password").'
+    )
+    credential_role: Literal["user", "admin"] | None = Field(
+        default=None,
+        description="Label only, recorded in the run log to note which role the "
+        "supplied credentials belong to. Does not change tool behaviour.",
+    )
 
 
 class JobSummary(BaseModel):

@@ -35,13 +35,68 @@ from security_agent.core import store
 from security_agent.core.scoring import worse as _worse
 
 SCHEMA_NAME = "soc_cases"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 #: §12: a rolling 30-minute gap.
 WINDOW_MINUTES = 30
 
 #: §12: a case holds at most this many alerts; the rest are counted and summarised.
 FLOOD_CAP = 500
+
+#: Boleka's amendment to §12 (2026-12-10): the correlation key is `source_ip` + `destination` +
+#: **technique**, not just `source_ip` + `destination`. One attacker hammering one site from one
+#: address used to collapse into ONE case holding every technique (the pentest scan became a single
+#: 500-alert case). Splitting on technique turns that into "SQLi from X", "XSS from X",
+#: "path-traversal from X" -- smaller cases a person can actually act on, each still kill-chain
+#: LINKED to the others from the same address so the whole story is one click away.
+#:
+#: The family is derived from the alert, in priority order, by what the rule is ABOUT (its title and
+#: tags) and, for coraza/CRS alerts that carry a numeric rule id, by the CRS id range.
+_CRS_FAMILY = {
+    "913": "scanner",          # scanner / tool detection
+    "930": "path-traversal",   # LFI
+    "931": "path-traversal",   # RFI (grouped with traversal)
+    "932": "command-injection",  # RCE
+    "933": "command-injection",  # PHP injection (grouped with RCE)
+    "941": "xss",
+    "942": "sql-injection",
+    "943": "session-fixation",
+    "949": "crs",              # the CRS anomaly/blocking rule
+}
+
+TECHNIQUES = (
+    "honeytoken", "sql-injection", "xss", "path-traversal", "command-injection",
+    "prompt-injection", "scanner", "session-fixation", "crs", "other",
+)
+
+
+def technique_of(rule_id: str | None, rule_title: str | None, tags: str | None = "") -> str:
+    """The attack family a single alert belongs to — the third part of the case key.
+
+    Keyword match on the rule's title and tags first (the SOC's own Sigma rules are named for what
+    they catch), then the CRS numeric id range for coraza alerts. Deterministic and side-effect
+    free, so it can be used both when building cases and when displaying them."""
+    hay = f"{rule_title or ''} {tags or ''}".lower()
+    if "honeytoken" in hay:
+        return "honeytoken"
+    if "prompt injection" in hay or "prompt-injection" in hay:
+        return "prompt-injection"
+    if "traversal" in hay or "lfi" in hay or "/etc/passwd" in hay:
+        return "path-traversal"
+    if "command inj" in hay or "command-inj" in hay or "rce" in hay or "attack.t1059" in hay:
+        return "command-injection"
+    if "sql" in hay:
+        return "sql-injection"
+    if "xss" in hay or "scripting" in hay or "cross-site script" in hay:
+        return "xss"
+    if "scanner" in hay or "user agent" in hay or "user-agent" in hay:
+        return "scanner"
+    digits = "".join(ch for ch in str(rule_id or "") if ch.isdigit())
+    if len(digits) >= 3 and digits[:3] in _CRS_FAMILY:
+        return _CRS_FAMILY[digits[:3]]
+    if digits:  # some other numeric WAF/CRS rule we do not have a specific family for
+        return "crs"
+    return "other"
 
 #: Workflow position. Separate from evidence state, on purpose.
 STATUSES = ("new", "triaging", "needs_human", "closed")
@@ -58,6 +113,7 @@ SCHEMA: tuple[str, ...] = (
         case_id        INTEGER PRIMARY KEY AUTOINCREMENT,
         source_ip      TEXT    NOT NULL,
         destination    TEXT    NOT NULL,
+        technique      TEXT    NOT NULL DEFAULT 'other',
         opened_at      TEXT    NOT NULL,
         last_alert_at  TEXT    NOT NULL,
         status         TEXT    NOT NULL DEFAULT 'new',
@@ -68,10 +124,14 @@ SCHEMA: tuple[str, ...] = (
         suppressed_overflow INTEGER NOT NULL DEFAULT 0,
         is_honeytoken  INTEGER NOT NULL DEFAULT 0,
         quiet          INTEGER NOT NULL DEFAULT 0,
-        closed_at      TEXT
+        closed_at      TEXT,
+        -- Analyst workflow (§16 console). `assignee` is who owns the case (NULL = unassigned);
+        -- `disposition` is how it was closed (true_positive / false_positive / benign; NULL = open).
+        assignee       TEXT,
+        disposition    TEXT
     )
     """,
-    "CREATE INDEX IF NOT EXISTS cases_key ON cases (source_ip, destination, quiet)",
+    "CREATE INDEX IF NOT EXISTS cases_key ON cases (source_ip, destination, technique, quiet)",
     "CREATE INDEX IF NOT EXISTS cases_status ON cases (status)",
     """
     CREATE TABLE IF NOT EXISTS case_alerts (
@@ -131,7 +191,43 @@ class CaseBuilder:
         self.window = timedelta(minutes=window_minutes)
 
     def ensure_schema(self) -> None:
+        # An older `cases` table is missing columns a newer version adds, and `apply_schema` runs
+        # every statement blindly -- including the technique-keyed index, which would fail on a table
+        # with no `technique` column. So bring the columns up to date FIRST, idempotently, then
+        # apply. The migration is additive (ADD COLUMN only): no case is ever lost or rewritten.
+        self._migrate_cases_columns()
         store.apply_schema(self.conn, SCHEMA, name=SCHEMA_NAME, version=SCHEMA_VERSION)
+
+    #: Columns added after schema v1, with the `ALTER` that adds each. All additive and nullable (or
+    #: defaulted), so a migrated store ends up identical to a freshly created one.
+    #:  v2 -> technique (the §12 case key)   v3 -> assignee, disposition (the §16 analyst workflow)
+    _ADDED_COLUMNS = (
+        ("technique", "ALTER TABLE cases ADD COLUMN technique TEXT NOT NULL DEFAULT 'other'"),
+        ("assignee", "ALTER TABLE cases ADD COLUMN assignee TEXT"),
+        ("disposition", "ALTER TABLE cases ADD COLUMN disposition TEXT"),
+    )
+
+    def _migrate_cases_columns(self) -> None:
+        try:
+            cols = [r[1] for r in self.conn.execute("PRAGMA table_info(cases)").fetchall()]
+        except sqlite3.Error:
+            return
+        if not cols:
+            return  # no table yet; apply_schema will CREATE it with every column
+        missing = [(name, ddl) for name, ddl in self._ADDED_COLUMNS if name not in cols]
+        if not missing:
+            return
+        with store.transaction(self.conn):
+            for _name, ddl in missing:
+                self.conn.execute(ddl)
+            if any(name == "technique" for name, _ in missing):
+                # Drop the v1 correlation index so `apply_schema` rebuilds it WITH `technique`:
+                # `CREATE INDEX IF NOT EXISTS` is a no-op when the name already exists, so without
+                # this a migrated store keeps the old (source_ip, destination, quiet) index and
+                # never matches a freshly built one. Correctness does not depend on it -- `_case_for`
+                # filters `technique` explicitly in its WHERE -- but a migrated store should be
+                # indistinguishable from a new one.
+                self.conn.execute("DROP INDEX IF EXISTS cases_key")
 
     # -- building ------------------------------------------------------------------------------
 
@@ -141,7 +237,7 @@ class CaseBuilder:
         rows = self.conn.execute(
             """
             SELECT a.id, a.request_id, a.source_ip, a.rule_id, a.rule_title, a.severity,
-                   a.detected_at, e.destination_domain AS destination
+                   a.tags, a.detected_at, e.destination_domain AS destination
             FROM alerts a
             JOIN events e ON e.id = a.event_id
             WHERE a.id NOT IN (SELECT alert_id FROM case_alerts)
@@ -152,11 +248,13 @@ class CaseBuilder:
         for row in rows:
             source_ip = row["source_ip"] or "unknown"
             destination = row["destination"] or "unknown"
-            is_honeytoken = "honeytoken" in (row["rule_title"] or "").lower()
+            technique = technique_of(row["rule_id"], row["rule_title"], row["tags"])
+            is_honeytoken = technique == "honeytoken"
 
             case_id, opened = self._case_for(
                 source_ip=source_ip,
                 destination=destination,
+                technique=technique,
                 at=row["detected_at"],
                 now=now,
                 is_honeytoken=is_honeytoken,
@@ -178,12 +276,14 @@ class CaseBuilder:
         *,
         source_ip: str,
         destination: str,
+        technique: str,
         at: str,
         now: str,
         is_honeytoken: bool,
         result: CaseResult,
     ) -> tuple[int, bool]:
-        """The open case for this key inside the window, or a new one."""
+        """The open case for this key (source_ip + destination + technique) inside the window, or a
+        new one."""
         if is_honeytoken:
             # §12: a honeytoken hit ALWAYS opens its own high-priority case. It is never folded
             # into a noisy case about the same address, where it would be one line among 500.
@@ -196,16 +296,20 @@ class CaseBuilder:
             if existing and _parse(at) - _parse(existing["last_alert_at"]) <= self.window:
                 return int(existing["case_id"]), False
             case_id = self._open(
-                source_ip, destination, at, is_honeytoken=True, priority=HONEYTOKEN_PRIORITY
+                source_ip, destination, "honeytoken", at,
+                is_honeytoken=True, priority=HONEYTOKEN_PRIORITY,
             )
             self._link_same_source(case_id, source_ip, destination, now=now, result=result)
             return case_id, True
 
+        # The case key now includes the technique (Boleka's §12 amendment): SQLi and XSS from the
+        # same address are SEPARATE cases, each small enough to act on, and linked as a kill chain.
         existing = self.conn.execute(
             "SELECT case_id, last_alert_at FROM cases "
-            "WHERE source_ip = ? AND destination = ? AND quiet = 0 AND is_honeytoken = 0 "
+            "WHERE source_ip = ? AND destination = ? AND technique = ? "
+            "AND quiet = 0 AND is_honeytoken = 0 "
             "ORDER BY case_id DESC LIMIT 1",
-            (source_ip, destination),
+            (source_ip, destination, technique),
         ).fetchone()
         if existing:
             gap = _parse(at) - _parse(existing["last_alert_at"])
@@ -216,28 +320,30 @@ class CaseBuilder:
             self.conn.execute(
                 "UPDATE cases SET quiet = 1 WHERE case_id = ?", (existing["case_id"],)
             )
-            case_id = self._open(source_ip, destination, at)
+            case_id = self._open(source_ip, destination, technique, at)
             self._link(case_id, int(existing["case_id"]), "quiet_predecessor", now, result)
             return case_id, True
 
-        return self._open(source_ip, destination, at), True
+        return self._open(source_ip, destination, technique, at), True
 
     def _open(
         self,
         source_ip: str,
         destination: str,
+        technique: str,
         at: str,
         *,
         is_honeytoken: bool = False,
         priority: int = DEFAULT_PRIORITY,
     ) -> int:
         cursor = self.conn.execute(
-            "INSERT INTO cases (source_ip, destination, opened_at, last_alert_at, status, "
-            "evidence_state, is_honeytoken, priority, severity) "
-            "VALUES (?, ?, ?, ?, 'new', 'observed', ?, ?, ?)",
+            "INSERT INTO cases (source_ip, destination, technique, opened_at, last_alert_at, "
+            "status, evidence_state, is_honeytoken, priority, severity) "
+            "VALUES (?, ?, ?, ?, ?, 'new', 'observed', ?, ?, ?)",
             (
                 source_ip,
                 destination,
+                technique,
                 at,
                 at,
                 1 if is_honeytoken else 0,
@@ -410,4 +516,27 @@ class CaseBuilder:
             raise ValueError(f"unknown evidence state {state!r}; expected {EVIDENCE_STATES}")
         self.conn.execute(
             "UPDATE cases SET evidence_state = ? WHERE case_id = ?", (state, case_id)
+        )
+
+    def set_assignee(self, case_id: int, assignee: str | None) -> None:
+        """Who owns the case (§16 console). ``None`` unassigns it. The agent never assigns itself:
+        this is only ever set from a human action on the dashboard."""
+        self.conn.execute(
+            "UPDATE cases SET assignee = ? WHERE case_id = ?",
+            ((assignee or None), case_id),
+        )
+
+    def close_with_disposition(self, case_id: int, disposition: str, *, at: str) -> None:
+        """Close a case AND record its outcome (§16): true_positive / false_positive / benign.
+
+        Status and disposition are separate fields -- status is where the case is in the workflow,
+        disposition is the analyst's verdict on what it turned out to be -- so a SOC can report a
+        false-positive rate without overloading 'closed'."""
+        from security_agent.capabilities.soc.analyst import DISPOSITIONS
+
+        if disposition not in DISPOSITIONS:
+            raise ValueError(f"unknown disposition {disposition!r}; expected {DISPOSITIONS}")
+        self.conn.execute(
+            "UPDATE cases SET status = 'closed', closed_at = ?, disposition = ? WHERE case_id = ?",
+            (at, disposition, case_id),
         )

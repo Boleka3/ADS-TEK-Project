@@ -11,12 +11,15 @@ notifications off").
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
 from security_agent.capabilities.soc import notifying as N
 from security_agent.capabilities.soc.cases.builder import CaseBuilder
 from security_agent.capabilities.soc.detection.engine import SCHEMA as DET
-from security_agent.capabilities.soc.event_store import EventStore
+from security_agent.capabilities.soc.event_store import Event, EventStore
 from security_agent.core import store
 from security_agent.core.ledger import Ledger, ResultKind
 from security_agent.core.notify import PING_REASONS, UnsafeNotification, assert_safe
@@ -65,8 +68,10 @@ class Spy:
         self.calls: list[dict] = []
         self.sent = sent
 
-    def __call__(self, case_id, *, reason, severity, ledger=None, at=None):
-        self.calls.append({"case_id": case_id, "reason": reason, "severity": severity})
+    def __call__(self, case_id, *, reason, severity, technique=None, alert_count=None,
+                 ledger=None, at=None):
+        self.calls.append({"case_id": case_id, "reason": reason, "severity": severity,
+                           "technique": technique, "alert_count": alert_count})
         return self.sent
 
 
@@ -86,6 +91,51 @@ def test_a_critical_case_pings() -> None:
     assert N.reason_for(_case(severity="Critical")) == "critical"
 
 
+def test_a_high_case_pings(tmp_path) -> None:
+    """Boleka's 2026-12-12 amendment: High-severity cases ping too, not only Critical."""
+    assert N.reason_for(_case(severity="High")) == "high"
+    assert "high" in N.TRIGGERS
+
+
+def test_critical_still_wins_over_high() -> None:
+    """High is checked AFTER Critical, so a Critical case still reads 'critical', not 'high'."""
+    assert N.reason_for(_case(severity="Critical")) == "critical"
+
+
+def test_a_medium_case_still_does_not_ping() -> None:
+    """The floor stays at High: Medium/Low/Info do not ping (unless the evidence says it succeeded)."""
+    assert N.reason_for(_case(severity="Medium")) is None
+    assert N.reason_for(_case(severity="Low")) is None
+
+
+def test_the_ping_carries_a_safe_technique_label_and_count(tmp_path) -> None:
+    """The enrichment Boleka asked for: a FIXED technique label and the alert count reach the
+    pinger, so a ping reads 'SQL injection, N alerts' -- but still no IP/URL/payload (§17)."""
+    conn, ledger = _lab(tmp_path)
+    case = _case(severity="High", technique="sql-injection", alert_count=12)
+    _insert_case(conn, case)
+    spy = Spy()
+    N.ping_for_case(conn, case=case, verdict=None, ledger=ledger, at=NOW, pinger=spy)
+    assert spy.calls[0]["technique"] == "SQL injection"
+    assert spy.calls[0]["alert_count"] == 12
+
+    # And the real rendered message carries them while staying safe.
+    from security_agent.core.notify import Ping, assert_safe
+    text = Ping(reason="high", case_id=3, severity="High",
+                technique="SQL injection", alert_count=12).render()
+    assert "A High case opened" in text and "SQL injection" in text and "12 alerts" in text
+    assert_safe(text)  # must not trip §17's forbidden patterns
+
+
+def test_every_ping_technique_label_is_safe() -> None:
+    """None of the fixed labels may trip a §17 forbidden-pattern (no slashes, paths, payloads)."""
+    from security_agent.core.notify import Ping, assert_safe
+    for slug in N.PING_TECHNIQUE_LABELS:
+        label = N.ping_technique_label(slug)
+        assert_safe(Ping(reason="high", case_id=1, severity="High",
+                         technique=label, alert_count=3).render())
+
+
 def test_a_likely_successful_attack_pings() -> None:
     """§17's third trigger: "an attack LIKELY SUCCEEDED (success corroborated or verified)"."""
     for state in ("corroborated", "verified"):
@@ -93,7 +143,9 @@ def test_a_likely_successful_attack_pings() -> None:
 
 
 def test_an_ordinary_case_does_not_ping() -> None:
-    assert N.reason_for(_case()) is None
+    """"Ordinary" now means below High: since Boleka's amendment, High and above ping, so an
+    ordinary case is Medium or lower with no succeeded-evidence."""
+    assert N.reason_for(_case(severity="Medium")) is None
 
 
 def test_a_dismissed_case_does_not_ping_whatever_its_severity() -> None:
@@ -151,6 +203,75 @@ def test_the_ping_is_keyed_on_the_ledgers_case_column(tmp_path) -> None:
     ledger.append(actor="core/notify", action="ntfy_ping", input="case 3 (honeytoken)",
                   case="3", result="sent", result_kind=ResultKind.OK, at=NOW)
     assert N.already_pinged(conn, 3) is True
+
+
+# --- §17 real-time: the ping fires as the case OPENS, not only in model-paced triage ------------
+
+
+def _alert(conn, events: EventStore, *, at: str, ip: str, rule_id: str, title: str,
+           severity: str) -> None:
+    """One real alert+event, so `builder.build` opens a real case we can ping (not a hand-inserted
+    row). Mirrors the proven helper in test_case_builder."""
+    raw = json.dumps({"at": at, "ip": ip})
+    rid = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    events.insert(Event.model_validate({
+        "@timestamp": at, "event.original_time": at, "event.dataset": "nginx.access",
+        "http.request.id": rid, "source.ip": ip, "destination.domain": "staging",
+        "url.path": "/search", "raw.line": raw,
+        "raw.sha256": hashlib.sha256(raw.encode()).hexdigest(), "raw.masked": False,
+        "ingest.source": "t", "ingest.offset": 1, "ingest.time": at,
+    }))
+    event_id = conn.execute("SELECT id FROM events WHERE request_id = ?", (rid,)).fetchone()["id"]
+    conn.execute(
+        "INSERT INTO alerts (event_id, request_id, source_ip, rule_id, rule_title, rule_version, "
+        "rule_sha256, severity, source, detected_at, run_id) "
+        "VALUES (?, ?, ?, ?, ?, 'v1', 'x', ?, 'sigma', ?, 1)",
+        (event_id, rid, ip, rule_id, title, severity, at),
+    )
+    conn.commit()
+
+
+def test_a_critical_case_pings_the_instant_it_opens(tmp_path) -> None:
+    """The fix §17 needed: a Critical case used to ping only inside triage (model-paced, 3 cases a
+    pass), so under a flood a Critical ping arrived minutes late or never. detect_once now pings as
+    the case OPENS. This exercises the REAL builder, so it also proves a freshly opened case already
+    carries its Critical severity (open-then-attach) by the time we read it — the gap the advisor
+    flagged."""
+    conn, ledger = _lab(tmp_path)
+    events = EventStore(conn)
+    _alert(conn, events, at=NOW, ip="203.0.113.5", rule_id="rule-sqli",
+           title="SQL injection strings in the URI", severity="Critical")
+
+    builder = CaseBuilder(conn)
+    with store.transaction(conn):
+        cases = builder.build(now=NOW)
+    assert cases.touched, "the Critical alert must open a case"
+
+    spy = Spy()
+    pinged = 0
+    for case_id in sorted(cases.touched):
+        case = builder.case(case_id)
+        assert case["severity"] == "Critical", "severity must be set at open, before any triage"
+        if N.ping_for_case(conn, case=case, verdict=None, ledger=ledger, at=NOW,
+                           pinger=spy).get("pinged"):
+            pinged += 1
+            # Stand in for the ledger row `notify.ping` writes (the spy does not touch the ledger).
+            ledger.append(actor="core/notify", action="ntfy_ping", input=f"case {case_id}",
+                          case=str(case_id), result="sent", result_kind=ResultKind.OK, at=NOW)
+
+    assert pinged == 1, "one Critical case opened → exactly one ping"
+    assert spy.calls[0]["reason"] == "critical"
+
+    # A SECOND pass (re-ingest, re-build) must not ping again: the dedup is the ledger.
+    with store.transaction(conn):
+        builder.build(now=NOW)
+    again = 0
+    for case_id in sorted(cases.touched):
+        if N.ping_for_case(conn, case=builder.case(case_id), verdict=None, ledger=ledger, at=NOW,
+                           pinger=spy).get("pinged"):
+            again += 1
+    assert again == 0, "§17: one ping per case, even across passes"
+    assert len(spy.calls) == 1
 
 
 def test_an_unreadable_ledger_suppresses_the_ping(tmp_path) -> None:
